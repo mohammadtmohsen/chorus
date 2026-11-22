@@ -77,8 +77,9 @@ export const TRANSCRIPT_DISPOSITION: Record<ChorusEventType, 'render' | 'ignore'
    * `diff.updated` — the Changes panel reads git, not the log. 15.7 MB here.
    * `file.change.proposed` — superseded by `file.change.completed`, which is
    * the one that says what actually happened.
-   * `conversation.created` / `conversation.renamed` — session metadata; the
-   * tab and the history sheet draw these.
+   * `conversation.created` / `conversation.renamed` /
+   * `conversation.titleSuggested` — session metadata; the tab and the history
+   * sheet draw these.
    * `repo.changed.byUser` — the panel's own state, and what the e2e log
    * assertions read from raw history.
    */
@@ -88,6 +89,7 @@ export const TRANSCRIPT_DISPOSITION: Record<ChorusEventType, 'render' | 'ignore'
   'file.change.proposed': 'ignore',
   'conversation.created': 'ignore',
   'conversation.renamed': 'ignore',
+  'conversation.titleSuggested': 'ignore',
   'repo.changed.byUser': 'ignore',
   // The status strip draws these from `TranscriptState.task`, which a page cannot cut.
   'task.opened': 'ignore',

@@ -12391,6 +12391,32 @@ html.continuous-row .zoom-badge {
   white-space: nowrap;
 }
 
+.conversation-dock-tab:has(.conversation-dock-tab-suggestion) .conversation-dock-tab-main {
+  padding-right: calc(var(--step) * 2);
+}
+
+.conversation-dock-tab-suggestion {
+  flex: 0 1000 auto;
+  min-width: 0;
+  height: 100%;
+  margin-right: 28px;
+  padding: 0 calc(var(--step) * 1.5);
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  outline: none;
+}
+
+.conversation-dock-tab-suggestion:hover,
+.conversation-dock-tab-suggestion:focus-visible {
+  color: var(--text-primary);
+}
+
 /*
  * A waiting conversation tab says so in colour, exactly as its project tab does.
  *

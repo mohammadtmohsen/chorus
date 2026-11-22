@@ -96,6 +96,8 @@ const listed = (
   pendingQuestionIds: [],
   draft: '',
   planning: false,
+  titlePinned: false,
+  suggestedTitle: null,
   ...extra,
 })
 

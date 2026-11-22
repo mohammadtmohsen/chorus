@@ -210,6 +210,10 @@ export function collectLines(
       case 'conversation.renamed':
         break
 
+      /* A label the namer offered for the tab; no turn can act on it. */
+      case 'conversation.titleSuggested':
+        break
+
       /*
        * Whose room this is does not change what the other agent needs to know.
        *

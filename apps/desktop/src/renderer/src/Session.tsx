@@ -135,6 +135,8 @@ export interface SessionInfo {
   readonly cwd: string
   readonly profileId: string
   readonly title: string
+  readonly titlePinned?: boolean | undefined
+  readonly suggestedTitle?: string | null | undefined
   readonly starting?: boolean | undefined
   readonly restarting?: boolean | undefined
 }

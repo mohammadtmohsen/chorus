@@ -58,6 +58,12 @@ export function ConversationColumn(props: {
   const canEnd = props.sessions.some(
     (candidate) => candidate.projectId === props.projectId && candidate.conversationId !== tabId
   )
+  const suggestedTitle =
+    session?.titlePinned === true &&
+    typeof session.suggestedTitle === 'string' &&
+    session.suggestedTitle !== session.title
+      ? session.suggestedTitle
+      : null
 
   /*
    * What a drop here would do, for the highlight. Read off the live drag rather
@@ -112,8 +118,9 @@ export function ConversationColumn(props: {
                  * the box and an abandoned edit leaves no state behind.
                  *
                  * **Empty is not rejected here.** `renameConversation` in main
-                 * treats a blank field as a request for the folder name back
-                 * (runtime.ts), trims, and no-ops when the name is unchanged —
+                 * treats a blank field as a request for the agent's name back,
+                 * or the folder's when there is none (runtime.ts), trims, and
+                 * no-ops when the name is unchanged —
                  * so it decides, and `App`'s rename applies the title main
                  * returns rather than the one that was typed. A second guard
                  * here would be a second rule to keep in step with that one.
@@ -204,6 +211,19 @@ export function ConversationColumn(props: {
                     */}
                     <TabState conversationIds={[session.conversationId]} />
                   </button>
+                  {suggestedTitle !== null && (
+                    <button
+                      type="button"
+                      className="conversation-dock-tab-suggestion"
+                      aria-label={t('conversation.useSuggestedTitle', { title: suggestedTitle })}
+                      title={t('conversation.useSuggestedTitle', { title: suggestedTitle })}
+                      onClick={() => {
+                        props.onRename(session.conversationId, '')
+                      }}
+                    >
+                      {suggestedTitle}
+                    </button>
+                  )}
                   {/*
                     **Ends the session, and does not merely close the tab.**
 

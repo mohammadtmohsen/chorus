@@ -77,6 +77,7 @@ import {
   type AppNote,
   type AsideSummary,
   type ConversationSummary,
+  type ConversationTitleState,
   type KeptNote,
   type LiveState,
   type RunCommands,
@@ -420,7 +421,7 @@ export const NAMER_INSTRUCTIONS = [
   'messages one at a time, in the order they are sent. After each one, reply',
   'with a title naming the topic the conversation is on right now.',
   '',
-  'A message may start with "Current title:" and the title the tab shows now.',
+  'A message may start with "Current title:" and the title you last gave.',
   'If the topic has not changed, repeat that title exactly.',
   '',
   'Your entire reply is the title. One line, at most six words, no quotes, no',
@@ -474,6 +475,10 @@ export interface PromotedConversation {
   readonly cwd: string
   readonly title: string
   readonly unread: number
+}
+
+interface ConversationTitle extends ConversationTitleState {
+  readonly title: string
 }
 
 interface DormantAgent {
@@ -990,6 +995,8 @@ interface RestoredConversations {
     pendingQuestionIds: string[]
     draft: string
     planning: boolean
+    titlePinned: boolean
+    suggestedTitle: string | null
   }[]
   workspace: WorkspaceSnapshot | null
 }
@@ -2134,6 +2141,8 @@ export class ChorusRuntime {
     pendingQuestionIds: string[]
     draft: string
     planning: boolean
+    titlePinned: boolean
+    suggestedTitle: string | null
     starting: true
   } {
     return {
@@ -2148,6 +2157,7 @@ export class ChorusRuntime {
       pendingQuestionIds: [],
       draft: starting.draft,
       planning: false,
+      ...this.titleState(starting.conversationId),
       starting: true,
     }
   }
@@ -3648,6 +3658,8 @@ export class ChorusRuntime {
       pendingQuestionIds: string[]
       draft: string
       planning: boolean
+      titlePinned: boolean
+      suggestedTitle: string | null
     }[] = []
 
     for (const { projectId, conversation: entry } of saved) {
@@ -3666,6 +3678,7 @@ export class ChorusRuntime {
           ...this.pendingDecisions(entry.conversationId),
           draft: open.draft,
           planning: open.planning,
+          ...this.titleState(entry.conversationId),
         })
         continue
       }
@@ -3701,6 +3714,7 @@ export class ChorusRuntime {
         // Never restored: a mode is a property of a running session, and a
         // relaunch is a new one.
         planning: false,
+        ...this.titleState(entry.conversationId),
       })
     }
 
@@ -4340,6 +4354,8 @@ export class ChorusRuntime {
     pendingQuestionIds: string[]
     draft: string
     planning: boolean
+    titlePinned: boolean
+    suggestedTitle: string | null
     starting?: boolean
   }[] {
     const ready = [...this.active.entries()].map(([conversationId, open]) => ({
@@ -4353,6 +4369,7 @@ export class ChorusRuntime {
       ...this.pendingDecisions(conversationId),
       draft: open.draft,
       planning: open.planning,
+      ...this.titleState(conversationId),
     }))
     return [
       ...ready,
@@ -4467,6 +4484,8 @@ export class ChorusRuntime {
     unread: number
     pendingApprovalIds: string[]
     pendingQuestionIds: string[]
+    titlePinned: boolean
+    suggestedTitle: string | null
     starting?: boolean
   }> {
     const starting = this.starting.get(conversationId)
@@ -4482,6 +4501,7 @@ export class ChorusRuntime {
         title: open.title,
         unread: this.unreadSince(conversationId, open.lastSeenSeq),
         ...this.pendingDecisions(conversationId),
+        ...this.titleState(conversationId),
       }
     }
 
@@ -4533,6 +4553,7 @@ export class ChorusRuntime {
        * is most likely to have been left waiting.
        */
       ...this.pendingDecisions(conversationId),
+      ...this.titleState(conversationId),
     }
   }
 
@@ -5210,13 +5231,6 @@ export class ChorusRuntime {
    * nothing next to the turn it describes, so it must not delay delivery, must
    * not fail a send, and must not surface an error anywhere the person can see
    * one — the whole path swallows into a log line.
-   *
-   * **It renames over a name you typed, by decision rather than by oversight.**
-   * The alternative was considered and refused: a conversation that keeps its
-   * hand-typed name forever stops tracking the topic the moment you touch it,
-   * which is the opposite of what this exists for. If that turns out to be
-   * wrong, the fix is a flag on the conversation set by `renameConversation`
-   * and read here, not a change to what the namer does.
    */
   private nameTopic(conversationId: string, message: string): void {
     if (this.closing || this.closingConversations.has(conversationId) || message.trim() === '')
@@ -5241,10 +5255,12 @@ export class ChorusRuntime {
           held.sessions.size > 0
         )
           return
+        const asked = this.titleState(conversationId)
+        const current = asked.suggestedTitle ?? (asked.titlePinned ? null : conversation.title)
         const text =
-          conversation.title === folderName(conversation.cwd)
+          current === null || current === folderName(conversation.cwd)
             ? message
-            : `Current title: ${conversation.title}\n\n${message}`
+            : `Current title: ${current}\n\n${message}`
 
         for (const agentId of NAMER_ORDER) {
           if (this.isClosing() || this.namers.get(conversationId) !== held) return
@@ -5276,8 +5292,17 @@ export class ChorusRuntime {
             }
 
             if (this.active.get(conversationId) !== conversation) return
-            if (title === conversation.title) return
-            this.renameConversation(conversationId, title)
+            const state = this.titleState(conversationId)
+            if (title !== state.suggestedTitle) {
+              this.store.append({
+                conversationId,
+                actor: 'system',
+                payload: { type: 'conversation.titleSuggested', title },
+              })
+            }
+            if (!state.titlePinned && title !== conversation.title) {
+              this.applyTitle(conversation, title, false)
+            }
             return
           } finally {
             await this.closeNamerSession(session)
@@ -5459,17 +5484,35 @@ export class ChorusRuntime {
     await Promise.all(sessions.map((session) => this.closeNamerSession(session)))
   }
 
-  renameConversation(conversationId: string, title: string): { title: string } {
+  renameConversation(conversationId: string, title: string): ConversationTitle {
     const conversation = this.require(conversationId)
+    const typed = title.trim()
+    if (typed !== '') return this.applyTitle(conversation, typed, true)
     // Emptying the field is a request for the default back, not for no name.
-    const next = title.trim() === '' ? folderName(conversation.cwd) : title.trim()
-    if (next === conversation.title) return { title: next }
+    const { suggestedTitle } = this.titleState(conversationId)
+    return this.applyTitle(conversation, suggestedTitle ?? folderName(conversation.cwd), false)
+  }
 
-    this.store.append({
-      conversationId,
-      actor: 'system',
-      payload: { type: 'conversation.renamed', title: next, previousTitle: conversation.title },
-    })
+  private titleState(conversationId: string): ConversationTitleState {
+    return this.store.conversationTitle(conversationId)
+  }
+
+  private applyTitle(
+    conversation: ActiveConversation,
+    next: string,
+    pinned: boolean
+  ): ConversationTitle {
+    const { conversationId } = conversation
+    const previous = conversation.title
+    if (next !== previous || pinned !== this.titleState(conversationId).titlePinned) {
+      this.store.append({
+        conversationId,
+        actor: 'system',
+        payload: { type: 'conversation.renamed', title: next, previousTitle: previous, pinned },
+      })
+    }
+    if (next === previous) return { title: next, ...this.titleState(conversationId) }
+
     conversation.title = next
     this.rememberOpen()
     /*
@@ -5488,7 +5531,7 @@ export class ChorusRuntime {
       const adapter = this.adapters.get(participant.agentId)
       void adapter?.renameSession?.(participant.session.sessionRef, next, conversation.cwd)
     }
-    return { title: next }
+    return { title: next, ...this.titleState(conversationId) }
   }
 
   /** What a conversation is called right now. */

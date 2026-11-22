@@ -741,6 +741,14 @@ export const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 26,
+    name: 'a-name-you-typed-stays',
+    up: `
+      ALTER TABLE conversations ADD COLUMN title_pinned INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE conversations ADD COLUMN suggested_title TEXT;
+    `,
+  },
 ]
 
 export interface MigrationResult {

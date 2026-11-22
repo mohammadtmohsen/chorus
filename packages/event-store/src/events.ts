@@ -453,6 +453,12 @@ export const ChorusEventPayload = z.discriminatedUnion('type', [
     type: z.literal('conversation.renamed'),
     title: z.string(),
     previousTitle: z.string(),
+    pinned: z.boolean().optional(),
+  }),
+
+  z.object({
+    type: z.literal('conversation.titleSuggested'),
+    title: z.string(),
   }),
 
   /**

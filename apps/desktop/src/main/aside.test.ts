@@ -1724,6 +1724,53 @@ describe('naming a conversation', () => {
     expect(runtime.conversationTitle(conversationId)).toBe('Existing title')
     expect(titles()).toEqual(['Existing title'])
   })
+
+  it('keeps a typed name, records the namer’s suggestion, and takes it back when cleared', async () => {
+    expect(runtime.renameConversation(conversationId, 'My name')).toEqual({
+      title: 'My name',
+      titlePinned: true,
+      suggestedTitle: null,
+    })
+
+    await runtime.send(conversationId, '@codex fix the parser')
+    await flush()
+    const first = namerOf(fakes.claude)[0]
+    expect(first?.sent.at(-1)?.text).not.toMatch(/^Current title:/)
+    first?.emit({ type: 'message.completed', itemRef: 'n1', text: 'Parser fix' })
+    first?.emit({ type: 'turn.completed', turnRef: 't1', status: 'completed' })
+    await flush()
+    expect(titles()).toEqual(['My name'])
+    expect(runtime.conversationTitle(conversationId)).toBe('My name')
+
+    await runtime.send(conversationId, '@codex and the lexer too')
+    await flush()
+    const second = namerOf(fakes.claude)[1]
+    expect(second?.sent.at(-1)?.text).toMatch(/^Current title: Parser fix\n\n/)
+    second?.emit({ type: 'message.completed', itemRef: 'n2', text: 'Lexer and parser' })
+    second?.emit({ type: 'turn.completed', turnRef: 't2', status: 'completed' })
+    await flush()
+    expect(titles()).toEqual(['My name'])
+
+    await runtime.close()
+    runtime = ChorusRuntime.open(
+      testHostPorts(dataPath),
+      silent,
+      new Map<AgentId, AgentAdapter>([['codex', new FakeAdapter({ id: 'codex' })]])
+    )
+    const { sessions } = await runtime.restoreOpenConversations()
+    expect(sessions.find((s) => s.conversationId === conversationId)).toMatchObject({
+      title: 'My name',
+      titlePinned: true,
+      suggestedTitle: 'Lexer and parser',
+    })
+
+    expect(runtime.renameConversation(conversationId, '')).toEqual({
+      title: 'Lexer and parser',
+      titlePinned: false,
+      suggestedTitle: 'Lexer and parser',
+    })
+    expect(titles()).toEqual(['My name', 'Lexer and parser'])
+  })
 })
 
 describe('project reads from an aside', () => {

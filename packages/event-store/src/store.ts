@@ -493,6 +493,11 @@ export interface ConversationSummary {
   readonly messages: number
 }
 
+export interface ConversationTitleState {
+  readonly titlePinned: boolean
+  readonly suggestedTitle: string | null
+}
+
 /** One aside, as the badge on its source reply needs it. */
 export interface AsideSummary {
   readonly id: string
@@ -1923,6 +1928,17 @@ export class EventStore {
       updatedAt: row.updatedAt,
       messages: row.messages,
     }))
+  }
+
+  conversationTitle(conversationId: string): ConversationTitleState {
+    const row = this.db
+      .prepare(
+        `SELECT title_pinned AS pinned, suggested_title AS suggested
+           FROM conversations
+          WHERE id = @id`
+      )
+      .get({ id: conversationId }) as { pinned: number; suggested: string | null } | undefined
+    return { titlePinned: row?.pinned === 1, suggestedTitle: row?.suggested ?? null }
   }
 
   /**

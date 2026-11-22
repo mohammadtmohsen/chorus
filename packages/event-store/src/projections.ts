@@ -302,7 +302,17 @@ export function applyToProjections(db: Database, event: StoredEvent): void {
     }
 
     case 'conversation.renamed':
-      db.prepare('UPDATE conversations SET title = @title WHERE id = @id').run({
+      db.prepare(
+        'UPDATE conversations SET title = @title, title_pinned = @pinned WHERE id = @id'
+      ).run({
+        id: base.conversationId,
+        title: payload.title,
+        pinned: payload.pinned === true ? 1 : 0,
+      })
+      break
+
+    case 'conversation.titleSuggested':
+      db.prepare('UPDATE conversations SET suggested_title = @title WHERE id = @id').run({
         id: base.conversationId,
         title: payload.title,
       })

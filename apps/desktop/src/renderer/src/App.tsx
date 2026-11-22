@@ -363,16 +363,23 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
   useEffect(
     () =>
       window.chorus.onEvents((events) => {
-        const renames = events.filter((event) => event.type === 'conversation.renamed')
-        if (renames.length === 0) return
+        const naming = events.filter(
+          (event) =>
+            event.type === 'conversation.renamed' || event.type === 'conversation.titleSuggested'
+        )
+        if (naming.length === 0) return
         updateSessions((current) =>
-          current.map((session) => {
-            const latest = renames
+          current.map((session) =>
+            naming
               .filter((event) => event.conversationId === session.conversationId)
-              .at(-1)
-            const title = latest?.payload['title']
-            return typeof title === 'string' ? { ...session, title } : session
-          })
+              .reduce((named, event) => {
+                const title = event.payload['title']
+                if (typeof title !== 'string') return named
+                return event.type === 'conversation.renamed'
+                  ? { ...named, title, titlePinned: event.payload['pinned'] === true }
+                  : { ...named, suggestedTitle: title }
+              }, session)
+          )
         )
       }),
     [updateSessions]
@@ -1513,10 +1520,12 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
       if (stillStarting(conversationId)) return
       window.chorus
         .renameConversation({ conversationId, title })
-        .then(({ title: applied }) => {
+        .then(({ title: applied, titlePinned, suggestedTitle }) => {
           updateSessions((current) =>
             current.map((session) =>
-              session.conversationId === conversationId ? { ...session, title: applied } : session
+              session.conversationId === conversationId
+                ? { ...session, title: applied, titlePinned, suggestedTitle }
+                : session
             )
           )
         })

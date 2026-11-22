@@ -699,6 +699,8 @@ export const OpenSessionSchema = z.object({
   draft: z.string().default(''),
   /** Reading and reasoning, executing nothing. Never survives a restart. */
   planning: z.boolean().default(false),
+  titlePinned: z.boolean().default(false),
+  suggestedTitle: z.string().nullable().default(null),
   starting: z.boolean().optional(),
 })
 
@@ -1100,6 +1102,8 @@ export const IPC_CONTRACT = {
        */
       pendingApprovalIds: z.array(z.string()).default([]),
       pendingQuestionIds: z.array(z.string()).default([]),
+      titlePinned: z.boolean().default(false),
+      suggestedTitle: z.string().nullable().default(null),
       starting: z.boolean().optional(),
     }),
   },
@@ -1306,7 +1310,11 @@ export const IPC_CONTRACT = {
   /** Names a conversation. An empty name asks for the folder's name back. */
   'conversation:rename': {
     request: z.object({ conversationId: z.string(), title: z.string() }),
-    response: z.object({ title: z.string() }),
+    response: z.object({
+      title: z.string(),
+      titlePinned: z.boolean(),
+      suggestedTitle: z.string().nullable(),
+    }),
   },
 
   /*
