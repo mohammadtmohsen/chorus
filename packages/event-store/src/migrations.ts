@@ -1,10 +1,11 @@
+import { z } from 'zod'
 import type { Database } from './port.js'
 
 /**
  * Numbered, forward-only, run inside a transaction at startup.
  *
  * Adding a migration means appending to this array. Never edit a shipped one —
- * a database that already applied version N will not re-run it.
+ * a database that already applied it will not re-run it.
  */
 export interface Migration {
   readonly version: number
@@ -755,7 +756,30 @@ export interface MigrationResult {
   readonly from: number
   readonly to: number
   readonly applied: readonly string[]
+  readonly alreadyPresent: readonly string[]
   readonly backedUpTo: string | null
+}
+
+const LEDGER = `
+  CREATE TABLE IF NOT EXISTS schema_migrations (
+    name       TEXT    PRIMARY KEY,
+    version    INTEGER NOT NULL,
+    applied_at INTEGER NOT NULL
+  );
+`
+
+const ALREADY_PRESENT = /duplicate column name|already exists/
+
+const LedgerRows = z.array(z.object({ name: z.string() }))
+
+function recordedMigrations(db: Database): Set<string> | null {
+  const ledger = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'")
+    .get()
+  if (ledger === undefined) return null
+  return new Set(
+    LedgerRows.parse(db.prepare('SELECT name FROM schema_migrations').all()).map((row) => row.name)
+  )
 }
 
 export function currentVersion(db: Database): number {
@@ -774,25 +798,51 @@ export function migrate(
   onBeforeMigrate?: (from: number) => string | null
 ): MigrationResult {
   const from = currentVersion(db)
-  const pending = MIGRATIONS.filter((m) => m.version > from)
+  const ledger = recordedMigrations(db)
+  const recorded = ledger ?? new Set(MIGRATIONS.filter((m) => m.version <= from).map((m) => m.name))
+  const pending = MIGRATIONS.filter((m) => !recorded.has(m.name))
 
-  if (pending.length === 0) {
-    return { from, to: from, applied: [], backedUpTo: null }
+  if (pending.length === 0 && ledger !== null) {
+    return { from, to: from, applied: [], alreadyPresent: [], backedUpTo: null }
   }
 
   // Snapshot before touching a database that already holds data. A failed
   // migration on an empty database costs nothing; on a real one it costs
   // everything.
-  const backedUpTo = from > 0 ? (onBeforeMigrate?.(from) ?? null) : null
+  const backedUpTo = pending.length > 0 && from > 0 ? (onBeforeMigrate?.(from) ?? null) : null
 
+  const applied: string[] = []
+  const alreadyPresent: string[] = []
   const run = db.transaction(() => {
-    for (const m of pending) {
-      db.exec(m.up)
-      db.exec(`PRAGMA user_version = ${String(m.version)}`)
+    db.exec(LEDGER)
+    const record = db.prepare(
+      'INSERT OR IGNORE INTO schema_migrations (name, version, applied_at) VALUES (@name, @version, @at)'
+    )
+    const at = Date.now()
+    if (ledger === null) {
+      for (const m of MIGRATIONS) {
+        if (recorded.has(m.name)) record.run({ name: m.name, version: m.version, at })
+      }
     }
+    for (const m of pending) {
+      db.exec('SAVEPOINT migration')
+      try {
+        db.exec(m.up)
+        db.exec('RELEASE migration')
+        applied.push(m.name)
+      } catch (error) {
+        db.exec('ROLLBACK TO migration')
+        db.exec('RELEASE migration')
+        if (!(error instanceof Error) || !ALREADY_PRESENT.test(error.message)) throw error
+        alreadyPresent.push(m.name)
+      }
+      record.run({ name: m.name, version: m.version, at })
+    }
+    const to = Math.max(from, ...pending.map((m) => m.version))
+    db.exec(`PRAGMA user_version = ${String(to)}`)
+    return to
   })
-  run()
+  const to = run()
 
-  const to = pending.at(-1)?.version ?? from
-  return { from, to, applied: pending.map((m) => m.name), backedUpTo }
+  return { from, to, applied, alreadyPresent, backedUpTo }
 }

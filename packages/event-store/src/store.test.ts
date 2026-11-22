@@ -51,6 +51,70 @@ describe('migrations', () => {
     expect(migration.backedUpTo).toBeNull()
     fresh.close()
   })
+
+  const PINNED = 'a-name-you-typed-stays'
+
+  const ledger = (): string[] =>
+    (
+      db.prepare('SELECT name FROM schema_migrations ORDER BY name').all() as { name: string }[]
+    ).map((row) => row.name)
+
+  const conversationColumns = (): string[] =>
+    (
+      db.prepare("SELECT name FROM pragma_table_info('conversations')").all() as { name: string }[]
+    ).map((row) => row.name)
+
+  it('writes the ledger for an up-to-date database that has none, running nothing', () => {
+    db.exec('DROP TABLE schema_migrations')
+    let called = false
+    const { migration } = EventStore.open(db, () => {
+      called = true
+      return null
+    })
+    expect(migration.applied).toEqual([])
+    expect(migration.alreadyPresent).toEqual([])
+    expect(called).toBe(false)
+    expect(ledger()).toEqual(MIGRATIONS.map((m) => m.name).sort())
+    expect(currentVersion(db)).toBe(MIGRATIONS.at(-1)?.version)
+  })
+
+  it('runs a migration the ledger lacks even when user_version is already past its number', () => {
+    const ahead = Math.max(...MIGRATIONS.map((m) => m.version)) + 5
+    db.exec(`DELETE FROM schema_migrations WHERE name = '${PINNED}'`)
+    db.exec('ALTER TABLE conversations DROP COLUMN suggested_title')
+    db.exec('ALTER TABLE conversations DROP COLUMN title_pinned')
+    db.exec(`PRAGMA user_version = ${String(ahead)}`)
+    let backedUpFrom: number | null = null
+    const { migration } = EventStore.open(db, (from) => {
+      backedUpFrom = from
+      return null
+    })
+    expect(migration.applied).toEqual([PINNED])
+    expect(conversationColumns()).toEqual(
+      expect.arrayContaining(['title_pinned', 'suggested_title'])
+    )
+    expect(ledger()).toContain(PINNED)
+    expect(backedUpFrom).toBe(ahead)
+    expect(currentVersion(db)).toBe(ahead)
+  })
+
+  it('records a migration whose columns already exist instead of failing startup', () => {
+    db.exec(`DELETE FROM schema_migrations WHERE name = '${PINNED}'`)
+    const { migration } = EventStore.open(db)
+    expect(migration.applied).toEqual([])
+    expect(migration.alreadyPresent).toEqual([PINNED])
+    expect(ledger()).toContain(PINNED)
+    expect(conversationColumns().filter((name) => name === 'title_pinned')).toHaveLength(1)
+  })
+
+  it('still stops startup on any other failure, leaving the ledger as it was', () => {
+    db.exec(`DELETE FROM schema_migrations WHERE name = '${PINNED}'`)
+    db.exec('DROP TABLE conversations')
+    const before = currentVersion(db)
+    expect(() => EventStore.open(db)).toThrow(/no such table: conversations/)
+    expect(ledger()).not.toContain(PINNED)
+    expect(currentVersion(db)).toBe(before)
+  })
 })
 
 describe('append', () => {
