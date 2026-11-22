@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { AgentIdSchema } from '@chorus/shared'
 import { z } from 'zod'
 import {
+  ProjectLayoutSlice,
   WorkspaceSnapshot,
   type WorkspaceSnapshot as WorkspaceSnapshotType,
 } from '../shared/workspace-layout.js'
@@ -69,6 +70,13 @@ export const OpenProject = z.object({
 })
 export type OpenProject = z.infer<typeof OpenProject>
 
+export const ClosedProject = z.object({
+  projectId: z.string(),
+  conversations: z.array(OpenConversation),
+  layout: ProjectLayoutSlice.nullable().default(null),
+})
+export type ClosedProject = z.infer<typeof ClosedProject>
+
 /**
  * Version 1, in a new file, and neither number is a mistake.
  *
@@ -85,14 +93,16 @@ export const OpenProjectsFile = z.object({
   version: z.literal(1),
   projects: z.array(OpenProject),
   workspace: WorkspaceSnapshot.nullable(),
+  closed: z.array(ClosedProject).default([]),
 })
 
 export interface OpenProjectsState {
   readonly projects: OpenProject[]
   readonly workspace: WorkspaceSnapshotType | null
+  readonly closed?: ClosedProject[]
 }
 
-const EMPTY: OpenProjectsState = { projects: [], workspace: null }
+const EMPTY: OpenProjectsState = { projects: [], workspace: null, closed: [] }
 
 function path(userDataPath: string): string {
   return join(userDataPath, 'open-projects.json')
@@ -102,7 +112,11 @@ function path(userDataPath: string): string {
 export function parseOpenProjects(value: unknown): OpenProjectsState {
   const parsed = OpenProjectsFile.safeParse(value)
   return parsed.success
-    ? { projects: parsed.data.projects, workspace: parsed.data.workspace }
+    ? {
+        projects: parsed.data.projects,
+        workspace: parsed.data.workspace,
+        closed: parsed.data.closed,
+      }
     : EMPTY
 }
 
@@ -122,7 +136,16 @@ export function writeOpenProjects(userDataPath: string, state: OpenProjectsState
     const temp = `${target}.tmp`
     writeFileSync(
       temp,
-      `${JSON.stringify({ version: 1, projects: state.projects, workspace: state.workspace }, null, 2)}\n`,
+      `${JSON.stringify(
+        {
+          version: 1,
+          projects: state.projects,
+          workspace: state.workspace,
+          closed: state.closed ?? [],
+        },
+        null,
+        2
+      )}\n`,
       'utf8'
     )
     renameSync(temp, target)

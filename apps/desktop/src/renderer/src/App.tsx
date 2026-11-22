@@ -36,6 +36,7 @@ import {
   detachedSnapshot,
   mergeSlice,
   onScreenConversations,
+  reconcileConversationGroups,
   returnTab,
   sliceOf,
   virtualIndex,
@@ -293,6 +294,63 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
     setSessions(next)
   }, [])
 
+  const bringingBack = useRef(new Map<string, Promise<number>>())
+  const bringBackProject = useCallback(
+    (projectId: string): Promise<number> => {
+      const pending = bringingBack.current.get(projectId)
+      if (pending !== undefined) return pending
+      const work = window.chorus
+        .reopenProject({ projectId })
+        .then(({ sessions: kept, layout }) => {
+          const returning = kept.filter(
+            (session) =>
+              !sessionsRef.current.some((open) => open.conversationId === session.conversationId)
+          )
+          if (returning.length === 0) return 0
+          for (const session of returning) {
+            closedIds.current.delete(session.conversationId)
+            if (session.draft === '') continue
+            carries.current.set(session.conversationId, {
+              view: EMPTY_VIEW,
+              draft: session.draft,
+              attached: [],
+              following: true,
+              scrollTop: 0,
+            })
+          }
+          const ids = [
+            ...sessionsRef.current.filter((session) => session.projectId === projectId),
+            ...returning,
+          ].map((session) => session.conversationId)
+          updateSessions((current) => [...current, ...returning])
+          useWorkspaceStore.setState((state) => {
+            const slice = layout ?? sliceOf(state, projectId)
+            return mergeSlice(workspaceSnapshot(state), projectId, {
+              ...slice,
+              conversationGroups:
+                reconcileConversationGroups(slice.conversationGroups, ids) ?? undefined,
+            })
+          })
+          const store = useWorkspaceStore.getState()
+          store.openProject(projectId)
+          for (const session of returning) {
+            store.seedPendingDecisions(session.conversationId, {
+              approvalIds: session.pendingApprovalIds,
+              questionIds: session.pendingQuestionIds,
+              unread: session.unread,
+            })
+          }
+          return returning.length
+        })
+        .finally(() => {
+          bringingBack.current.delete(projectId)
+        })
+      bringingBack.current.set(projectId, work)
+      return work
+    },
+    [updateSessions]
+  )
+
   /**
    * Puts a conversation from the history list on screen.
    *
@@ -313,6 +371,15 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
         return
       }
       const reopened = await window.chorus.reopenConversation({ conversationId })
+      if (reopened.draft !== '') {
+        carries.current.set(reopened.conversationId, {
+          view: EMPTY_VIEW,
+          draft: reopened.draft,
+          attached: [],
+          following: true,
+          scrollTop: 0,
+        })
+      }
       updateSessions((current) => [...current, reopened])
       useWorkspaceStore.getState().openProject(reopened.projectId)
       useWorkspaceStore.getState().adoptConversation(reopened.projectId, reopened.conversationId)
@@ -326,8 +393,9 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
         approvalIds: reopened.pendingApprovalIds,
         questionIds: reopened.pendingQuestionIds,
       })
+      await bringBackProject(reopened.projectId)
     },
-    [updateSessions]
+    [updateSessions, bringBackProject]
   )
 
   /*
@@ -1039,7 +1107,7 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
   )
 
   const finishCloseProject = useCallback(
-    (projectId: string): Promise<void> => {
+    (projectId: string, remember = false): Promise<void> => {
       const existing = closingProjects.current.get(projectId)
       if (existing !== undefined) return existing
       const closing = sessionsRef.current.filter((session) => session.projectId === projectId)
@@ -1049,7 +1117,30 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
       setError(null)
       const work = Promise.resolve()
         .then(async () => {
-          await window.chorus.closeProject({ projectId })
+          if (remember) {
+            await Promise.all(
+              closing.flatMap((session) => {
+                const read = draftReaders.current.get(session.conversationId)
+                return read === undefined
+                  ? []
+                  : [
+                      window.chorus.rememberDraft({
+                        conversationId: session.conversationId,
+                        draft: read(),
+                      }),
+                    ]
+              })
+            )
+          }
+          await window.chorus.closeProject(
+            remember
+              ? {
+                  projectId,
+                  remember,
+                  layout: sliceOf(useWorkspaceStore.getState(), projectId),
+                }
+              : { projectId }
+          )
           removeClosedProject(projectId)
           await closeDetachedProject(projectId)
           await refreshProjects()
@@ -1190,17 +1281,17 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
         .filter((session) => session.projectId === projectId)
         .flatMap((session) => {
           const loss = wouldLose(session.conversationId)
-          return loss === null ? [] : [loss]
+          return loss === null || (loss.working.length === 0 && loss.decisions === 0) ? [] : [loss]
         })
       if (losses.length === 0) {
-        void finishCloseProject(projectId)
+        void finishCloseProject(projectId, true)
         return
       }
       setConfirmingEnd({
         target: { kind: 'project', id: projectId },
         working: [...new Set(losses.flatMap((loss) => loss.working))],
         decisions: losses.reduce((total, loss) => total + loss.decisions, 0),
-        draft: losses.some((loss) => loss.draft),
+        draft: false,
       })
     },
     [wouldLose, finishCloseProject]
@@ -1296,9 +1387,14 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
    * result and not a dead end: the strip's `+` starts a conversation there, and
    * that is the one control whose whole job is to say so.
    */
-  const showProject = useCallback((projectId: string) => {
-    useWorkspaceStore.getState().openProject(projectId)
-  }, [])
+  const showProject = useCallback(
+    (projectId: string) => {
+      useWorkspaceStore.getState().openProject(projectId)
+      if (sessionsRef.current.some((session) => session.projectId === projectId)) return
+      void bringBackProject(projectId).catch(fail(setError))
+    },
+    [bringBackProject]
+  )
 
   const detachProject = useCallback(
     (projectId: string) => {
@@ -1378,15 +1474,16 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
 
   const openAdopted = useCallback(
     async (project: { readonly id: string; readonly created: boolean }) => {
+      const restored = await bringBackProject(project.id)
       const listed = await refreshProjects()
       // A folder that was already a project opens rather than announcing itself;
       // a new one starts its first conversation, because an empty project has
       // nothing to show and Add Project is not a filing exercise.
-      if (project.created || listed.every((p) => p.openConversations === 0)) {
+      if (restored === 0 && (project.created || listed.every((p) => p.openConversations === 0))) {
         startIn(project.id)
       }
     },
-    [refreshProjects, startIn]
+    [refreshProjects, startIn, bringBackProject]
   )
 
   useEffect(
@@ -1866,7 +1963,7 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
           onConfirm={() => {
             const { target } = confirmingEnd
             setConfirmingEnd(null)
-            if (target.kind === 'project') void finishCloseProject(target.id)
+            if (target.kind === 'project') void finishCloseProject(target.id, true)
             else void finishEnd(target.id)
           }}
         />

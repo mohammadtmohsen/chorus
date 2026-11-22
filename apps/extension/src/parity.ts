@@ -43,6 +43,7 @@ export const PARITY: Record<keyof ChorusApi, Parity> = {
   closeConversation: 'engine',
   closeEmptyProject: 'vscode',
   closeProject: 'engine',
+  reopenProject: 'engine',
   closeTask: 'engine',
   closeWorkbench: 'vscode',
   commentOnGit: 'waived',

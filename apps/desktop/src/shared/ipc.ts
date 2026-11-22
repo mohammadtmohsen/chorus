@@ -7,7 +7,7 @@ import {
 } from '@chorus/shared'
 import { z } from 'zod'
 import { TaskBundleShape } from './task-progress.js'
-import { NOTE_SIZE, WorkspaceSnapshot } from './workspace-layout.js'
+import { NOTE_SIZE, ProjectLayoutSlice, WorkspaceSnapshot } from './workspace-layout.js'
 import type { WorkbenchShellApi } from './workbench-ipc.js'
 import type { DetachedWindowApi } from './detached-window-ipc.js'
 import type { BrowserApi } from './browser-ipc.js'
@@ -1102,6 +1102,7 @@ export const IPC_CONTRACT = {
        */
       pendingApprovalIds: z.array(z.string()).default([]),
       pendingQuestionIds: z.array(z.string()).default([]),
+      draft: z.string().default(''),
       titlePinned: z.boolean().default(false),
       suggestedTitle: z.string().nullable().default(null),
       starting: z.boolean().optional(),
@@ -1695,8 +1696,21 @@ export const IPC_CONTRACT = {
    * picker is still allowed to answer.
    */
   'project:close': {
-    request: z.object({ projectId: z.string().min(1) }).strict(),
+    request: z
+      .object({
+        projectId: z.string().min(1),
+        remember: z.boolean().optional(),
+        layout: ProjectLayoutSlice.optional(),
+      })
+      .strict(),
     response: z.object({ ok: z.literal(true) }),
+  },
+  'project:reopen': {
+    request: z.object({ projectId: z.string().min(1) }).strict(),
+    response: z.object({
+      sessions: z.array(OpenSessionSchema),
+      layout: ProjectLayoutSlice.nullable(),
+    }),
   },
   'conversation:close': {
     request: z.object({ conversationId: z.string() }),
@@ -2566,6 +2580,9 @@ export interface ChorusApi
   ) => Promise<IpcResponse<'conversation:send'>>
   readonly interrupt: (request: IpcRequest<'conversation:interrupt'>) => Promise<{ ok: true }>
   readonly closeProject: (request: IpcRequest<'project:close'>) => Promise<{ ok: true }>
+  readonly reopenProject: (
+    request: IpcRequest<'project:reopen'>
+  ) => Promise<IpcResponse<'project:reopen'>>
   readonly closeConversation: (request: IpcRequest<'conversation:close'>) => Promise<{ ok: true }>
   readonly restoreConversations: () => Promise<IpcResponse<'conversation:restore'>>
   readonly readActiveSessions: () => Promise<IpcResponse<'conversation:active'>>

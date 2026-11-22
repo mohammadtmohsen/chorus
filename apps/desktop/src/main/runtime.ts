@@ -137,6 +137,7 @@ import {
   openConversations,
   readOpenProjects,
   writeOpenProjects,
+  type ClosedProject,
   type OpenConversation,
   type OpenProjectsState,
 } from './open-projects.js'
@@ -176,7 +177,7 @@ import type { ConsoleReadRequest, ConsoleRunRequest } from './browser-console.js
 import { resolveShell } from './shell.js'
 import { AdbReverse, readRememberedDevices, writeRememberedDevices } from './adb-reverse.js'
 import { LogcatService } from './logcat.js'
-import type { WorkspaceSnapshot } from '../shared/workspace-layout.js'
+import type { ProjectLayoutSlice, WorkspaceSnapshot } from '../shared/workspace-layout.js'
 import { sdkExecutablePath, spawnSpec } from './command.js'
 import { resolveCommand } from './which.js'
 import {
@@ -1040,6 +1041,11 @@ export class ChorusRuntime {
   private readonly projectClosures = new Map<string, Promise<void>>()
   private readonly closingProjects = new Set<string>()
   private readonly closedProjects = new Set<string>()
+  private kept: Map<string, ClosedProject> | undefined
+  private readonly projectReopens = new Map<
+    string,
+    Promise<{ sessions: RestoredConversations['sessions']; layout: ProjectLayoutSlice | null }>
+  >()
   private readonly namerOwners = new WeakMap<AgentSession, string>()
   private readonly backgroundWork = new WeakMap<ConversationService, number>()
   private readonly seating = new WeakMap<ActiveConversation, Map<AgentId, Promise<Participant>>>()
@@ -3555,10 +3561,15 @@ export class ChorusRuntime {
     })
   }
 
-  closeProject(projectId: string, editorCleanup?: () => Promise<void>): Promise<void> {
+  closeProject(
+    projectId: string,
+    editorCleanup?: () => Promise<void>,
+    keep?: { readonly layout: ProjectLayoutSlice | null }
+  ): Promise<void> {
     const pending = this.projectClosures.get(projectId)
     if (pending !== undefined) return pending
     if (this.closedProjects.has(projectId)) return Promise.resolve()
+    if (keep !== undefined) this.keepProjectChats(projectId, keep.layout)
     this.closingProjects.add(projectId)
     const work = this.finishCloseProject(projectId, editorCleanup).finally(() => {
       this.projectClosures.delete(projectId)
@@ -3604,6 +3615,98 @@ export class ChorusRuntime {
     this.closingProjects.delete(projectId)
     this.closedProjects.add(projectId)
     this.log.info('project work stopped; owned processes exited', { projectId })
+  }
+
+  private keptProjects(): Map<string, ClosedProject> {
+    if (this.kept === undefined) {
+      const saved = this.ports.openProjects?.read() ?? readOpenProjects(this.userDataPath)
+      this.kept = new Map((saved.closed ?? []).map((project) => [project.projectId, project]))
+    }
+    return this.kept
+  }
+
+  private keepProjectChats(projectId: string, layout: ProjectLayoutSlice | null): void {
+    const open =
+      this.snapshotOpenProjects().projects.find((project) => project.projectId === projectId)
+        ?.conversations ?? []
+    const earlier = this.keptProjects().get(projectId)
+    const conversations = [
+      ...(earlier?.conversations ?? []).filter(
+        (entry) => !open.some((current) => current.conversationId === entry.conversationId)
+      ),
+      ...open,
+    ]
+    if (conversations.length === 0) return
+    this.keptProjects().set(projectId, {
+      projectId,
+      conversations,
+      layout: layout ?? earlier?.layout ?? null,
+    })
+    this.rememberOpen()
+  }
+
+  private takeKeptConversation(projectId: string, conversationId: string): OpenConversation | null {
+    const kept = this.keptProjects().get(projectId)
+    const entry = kept?.conversations.find(
+      (candidate) => candidate.conversationId === conversationId
+    )
+    if (kept === undefined || entry === undefined) return null
+    const rest = kept.conversations.filter((candidate) => candidate !== entry)
+    if (rest.length === 0) this.keptProjects().delete(projectId)
+    else this.keptProjects().set(projectId, { ...kept, conversations: rest })
+    return entry
+  }
+
+  reopenProject(
+    projectId: string
+  ): Promise<{ sessions: RestoredConversations['sessions']; layout: ProjectLayoutSlice | null }> {
+    const pending = this.projectReopens.get(projectId)
+    if (pending !== undefined) return pending
+    const work = this.finishReopenProject(projectId).finally(() => {
+      this.projectReopens.delete(projectId)
+    })
+    this.projectReopens.set(projectId, work)
+    return work
+  }
+
+  private async finishReopenProject(
+    projectId: string
+  ): Promise<{ sessions: RestoredConversations['sessions']; layout: ProjectLayoutSlice | null }> {
+    const kept = this.keptProjects().get(projectId)
+    if (kept === undefined) return { sessions: [], layout: null }
+    this.projects.resolveAgentCwd(projectId)
+    this.keptProjects().delete(projectId)
+    const sessions: RestoredConversations['sessions'] = []
+    for (const entry of kept.conversations) {
+      let conversation = this.active.get(entry.conversationId) ?? null
+      if (conversation === null) {
+        try {
+          conversation = await this.reopen(projectId, entry, this.deferRestoredAgents)
+        } catch (error) {
+          this.log.warn('a kept chat could not be reopened', {
+            conversationId: entry.conversationId,
+            projectId,
+            reason: error instanceof Error ? error.message : String(error),
+          })
+        }
+      }
+      if (conversation === null) continue
+      sessions.push({
+        conversationId: entry.conversationId,
+        participants: this.roster(conversation),
+        profileId: conversation.profile.id,
+        projectId: conversation.projectId,
+        cwd: conversation.cwd,
+        title: conversation.title,
+        unread: this.unreadSince(entry.conversationId, conversation.lastSeenSeq),
+        ...this.pendingDecisions(entry.conversationId),
+        draft: conversation.draft,
+        planning: conversation.planning,
+        ...this.titleState(entry.conversationId),
+      })
+    }
+    this.rememberOpen()
+    return { sessions, layout: kept.layout }
   }
 
   openProject(projectId: string): void {
@@ -4190,6 +4293,7 @@ export class ChorusRuntime {
         conversations,
       })),
       workspace: this.workspaceSnapshot,
+      closed: [...this.keptProjects().values()],
     }
   }
 
@@ -4484,6 +4588,7 @@ export class ChorusRuntime {
     unread: number
     pendingApprovalIds: string[]
     pendingQuestionIds: string[]
+    draft: string
     titlePinned: boolean
     suggestedTitle: string | null
     starting?: boolean
@@ -4501,6 +4606,7 @@ export class ChorusRuntime {
         title: open.title,
         unread: this.unreadSince(conversationId, open.lastSeenSeq),
         ...this.pendingDecisions(conversationId),
+        draft: open.draft,
         ...this.titleState(conversationId),
       }
     }
@@ -4523,18 +4629,22 @@ export class ChorusRuntime {
      */
     const agents = summary.agents.filter((id): id is AgentId => this.adapters.has(id as AgentId))
 
-    const conversation = await this.reopen(summary.projectId, {
-      conversationId,
-      agents,
-      profileId: DEFAULT_PROFILE_ID,
-      title: summary.title,
-      // Nothing to resume: those threads ended with their sessions.
-      sessionRefs: {},
-      draft: '',
-      // Opened in order to be read, so it starts caught up rather than shouting
-      // about every message it already contains.
-      lastSeenSeq: this.store.lastSeq(),
-    })
+    const kept = this.takeKeptConversation(summary.projectId, conversationId)
+    const conversation = await this.reopen(
+      summary.projectId,
+      kept ?? {
+        conversationId,
+        agents,
+        profileId: DEFAULT_PROFILE_ID,
+        title: summary.title,
+        // Nothing to resume: those threads ended with their sessions.
+        sessionRefs: {},
+        draft: '',
+        // Opened in order to be read, so it starts caught up rather than shouting
+        // about every message it already contains.
+        lastSeenSeq: this.store.lastSeq(),
+      }
+    )
     if (conversation === null) throw new Error('That conversation could not be reopened.')
 
     this.rememberOpen()
@@ -4553,6 +4663,7 @@ export class ChorusRuntime {
        * is most likely to have been left waiting.
        */
       ...this.pendingDecisions(conversationId),
+      draft: conversation.draft,
       ...this.titleState(conversationId),
     }
   }
@@ -5978,6 +6089,7 @@ export class ChorusRuntime {
    * rooms to make it possible would be destroying the thing being recovered.
    */
   async forgetProject(projectId: string): Promise<{ forgotten: boolean }> {
+    if (this.keptProjects().delete(projectId)) this.rememberOpen()
     this.terminals.refuseShells(projectId)
     for (const starting of [...this.starting.values()]) {
       if (starting.projectId === projectId) this.cancelStarting(starting)

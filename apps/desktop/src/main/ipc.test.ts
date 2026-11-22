@@ -961,7 +961,7 @@ describe('project:close', () => {
       expect(closeEditor).not.toHaveBeenCalled()
       preparation.resolve()
       await Promise.resolve()
-      expect(closeProject).toHaveBeenCalledWith('p1', expect.any(Function))
+      expect(closeProject).toHaveBeenCalledWith('p1', expect.any(Function), undefined)
       expect(closeEditor).toHaveBeenCalledWith(target)
       agents.resolve()
       await Promise.resolve()

@@ -76,6 +76,7 @@ describe('open project persistence', () => {
         consoleWidths: {},
         webTabs: NO_WEB_TABS,
       },
+      closed: [],
     })
   })
 
@@ -318,6 +319,7 @@ describe('open project persistence', () => {
     expect(parseOpenProjects(file(null, [{ ...conversation, lastSeenSeq: -1 }]))).toEqual({
       projects: [],
       workspace: null,
+      closed: [],
     })
   })
 
@@ -328,13 +330,14 @@ describe('open project persistence', () => {
         projects: [{ conversations: [conversation] }],
         workspace: null,
       })
-    ).toEqual({ projects: [], workspace: null })
+    ).toEqual({ projects: [], workspace: null, closed: [] })
   })
 
   it('falls back safely when the note is malformed', () => {
     expect(parseOpenProjects({ version: 1, projects: 'nope' })).toEqual({
       projects: [],
       workspace: null,
+      closed: [],
     })
   })
 
@@ -348,6 +351,6 @@ describe('open project persistence', () => {
         sessions: [{ ...conversation, cwd: '/tmp/project' }],
         workspace: null,
       })
-    ).toEqual({ projects: [], workspace: null })
+    ).toEqual({ projects: [], workspace: null, closed: [] })
   })
 })

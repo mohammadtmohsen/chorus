@@ -272,6 +272,7 @@ export function createChorusApi(transport: ShellTransport): ChorusApi {
     sendMessage: invoke('conversation:send'),
     interrupt: invoke('conversation:interrupt'),
     closeProject: invoke('project:close'),
+    reopenProject: invoke('project:reopen'),
     closeConversation: invoke('conversation:close'),
     restoreConversations: () => invoke('conversation:restore')({}),
     readActiveSessions: () => invoke('conversation:active')({}),

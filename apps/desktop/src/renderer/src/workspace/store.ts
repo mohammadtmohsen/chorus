@@ -266,7 +266,11 @@ export interface WorkspaceActions {
    */
   seedPendingDecisions: (
     conversationId: string,
-    pending: { readonly approvalIds: readonly string[]; readonly questionIds: readonly string[] }
+    pending: {
+      readonly approvalIds: readonly string[]
+      readonly questionIds: readonly string[]
+      readonly unread?: number
+    }
   ) => void
   /**
    * Puts one of a project's conversations on screen — what the dock does.
@@ -854,6 +858,7 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
                 ...current,
                 approvalIds: [...pending.approvalIds],
                 questionIds: [...pending.questionIds],
+                ...(pending.unread === undefined ? {} : { unread: pending.unread }),
               },
             },
           }

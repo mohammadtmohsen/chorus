@@ -534,12 +534,16 @@ export function buildHandlers(runtime: ChorusRuntime, ports: IpcHost): IpcHandle
     'app:fetchNoteImage': (request: { address: string }) =>
       ports.images.fetchNoteImage(ports.getPath('userData'), request.address),
 
-    'project:close': async (request: { projectId: string }) => {
+    'project:close': async (request: IpcRequest<'project:close'>) => {
       const project = runtime.projects.get(request.projectId)
       if (project === null) throw new Error('That project is no longer registered.')
       const place = { host: project.host, root: project.canonicalRoot }
       await ports.prepareProjectClose(place)
-      await runtime.closeProject(request.projectId, () => ports.closeProject(place))
+      await runtime.closeProject(
+        request.projectId,
+        () => ports.closeProject(place),
+        request.remember === true ? { layout: request.layout ?? null } : undefined
+      )
       for (const window of ports.clients()) {
         if (!window.isGone()) {
           window.send(PROJECT_CLOSED_PUSH_CHANNEL, { projectId: request.projectId })
@@ -547,6 +551,9 @@ export function buildHandlers(runtime: ChorusRuntime, ports: IpcHost): IpcHandle
       }
       return OK
     },
+
+    'project:reopen': (request: IpcRequest<'project:reopen'>) =>
+      runtime.reopenProject(request.projectId),
 
     'conversation:close': async (request: { conversationId: string }) => {
       await runtime.closeConversation(request.conversationId)

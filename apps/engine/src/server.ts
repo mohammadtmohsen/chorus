@@ -423,6 +423,13 @@ export async function serveEngine(
         peer.projectIds.add(parsed.data.projectId)
       }
     }
+    if (channel === 'project:reopen') {
+      const reopened = IPC_CONTRACT['project:reopen'].response.parse(result)
+      for (const session of reopened.sessions) {
+        peer.state.conversationIds.add(session.conversationId)
+        peer.projectIds.add(session.projectId)
+      }
+    }
     if (channel === 'conversation:close') {
       const request = IPC_CONTRACT['conversation:close'].request.parse(raw)
       peer.state.conversationIds.delete(request.conversationId)
@@ -435,6 +442,7 @@ export async function serveEngine(
       channel === 'conversation:awaitStart' ||
       channel === 'conversation:close' ||
       channel === 'project:close' ||
+      channel === 'project:reopen' ||
       channel === 'project:forget'
     )
       peer.state.remember(runtime)
