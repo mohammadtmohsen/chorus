@@ -189,8 +189,8 @@ describe('startRemoteServer', () => {
     })
 
   const launcherOf = (register: string): string => {
-    const encoded = /\$launcher = '([A-Za-z0-9+/=]+)'/.exec(register)?.[1] ?? ''
-    return Buffer.from(encoded, 'base64').toString('utf16le')
+    const literal = /-Encoding UTF8 -Value '((?:[^']|'')*)'/.exec(register)?.[1] ?? ''
+    return literal.replace(/''/g, "'")
   }
 
   it('reattaches to a live server holding this token, without uploading or starting', async () => {
@@ -246,8 +246,20 @@ describe('startRemoteServer', () => {
     const register = scripts[2] ?? ''
     expect(register).toContain('New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive')
     expect(register).toContain("Register-ScheduledTask -TaskName 'Chorus Workbench Server'")
-    expect(register).toContain('-EncodedCommand $launcher')
     expect(register.indexOf('Remove-Item')).toBeLessThan(register.indexOf('Start-ScheduledTask'))
+  })
+
+  it('runs the task from a launcher file, never an encoded command, which Kaspersky refuses to launch', async () => {
+    const { host, scripts } = recordingHost([notRunning, cleared, ok(''), listening])
+    await start(host)
+    const register = scripts[2] ?? ''
+    const launcherFile = `${REMOTE_BASE}\\server-launcher.ps1`
+    expect(register).toContain(`Set-Content -LiteralPath '${launcherFile}' -Encoding UTF8 -Value '`)
+    expect(register).toContain(
+      `-Command "& ([scriptblock]::Create((Get-Content -Raw -LiteralPath ''${launcherFile}'')))"`
+    )
+    expect(register).not.toContain('-EncodedCommand')
+    expect(register.indexOf('Set-Content')).toBeLessThan(register.indexOf('Register-ScheduledTask'))
   })
 
   it('launches the local server arguments plus auto-shutdown, quoted for Windows', async () => {

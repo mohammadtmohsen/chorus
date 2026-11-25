@@ -12,7 +12,6 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { dirname, join, win32 } from 'node:path'
 import { app } from 'electron'
 import {
-  encodedPowerShell,
   powerShellLiteral,
   type RemoteHost,
   type RemoteResult,
@@ -183,6 +182,7 @@ export interface RemoteServerLayout {
   readonly stdoutLog: string
   readonly stderrLog: string
   readonly reapLog: string
+  readonly launcherFile: string
 }
 
 export function remoteServerLayout(serverDir: string): RemoteServerLayout {
@@ -197,6 +197,7 @@ export function remoteServerLayout(serverDir: string): RemoteServerLayout {
     stdoutLog: win32.join(base, 'server.out.log'),
     stderrLog: win32.join(base, 'server.err.log'),
     reapLog: win32.join(base, 'server.reap.log'),
+    launcherFile: win32.join(base, 'server-launcher.ps1'),
   }
 }
 
@@ -383,6 +384,7 @@ function launcherScript(layout: RemoteServerLayout, port: number): string {
   const commandLine = remoteServerArguments(layout, port).map(windowsArgument).join(' ')
   const node = win32.join(layout.serverDir, 'node.exe')
   return [
+    "$ErrorActionPreference = 'Stop'",
     `$out = ${powerShellLiteral(layout.stdoutLog)}`,
     `$err = ${powerShellLiteral(layout.stderrLog)}`,
     `$server = Start-Process -WindowStyle Hidden -WorkingDirectory ${powerShellLiteral(layout.serverDir)} \``,
@@ -416,11 +418,14 @@ function launcherScript(layout: RemoteServerLayout, port: number): string {
 function registerScript(layout: RemoteServerLayout, launcher: string): string {
   const task = powerShellLiteral(REMOTE_SERVER_TASK)
   const logs = `${powerShellLiteral(layout.stdoutLog)}, ${powerShellLiteral(layout.stderrLog)}`
+  const launcherFile = powerShellLiteral(layout.launcherFile)
+  const runLauncher = `& ([scriptblock]::Create((Get-Content -Raw -LiteralPath ${launcherFile})))`
+  const taskArguments = `-NoProfile -NonInteractive -WindowStyle Hidden -Command "${runLauncher}"`
   return [
     `Remove-Item -LiteralPath ${logs} -Force -ErrorAction SilentlyContinue`,
-    `$launcher = ${powerShellLiteral(encodedPowerShell(launcher))}`,
+    `Set-Content -LiteralPath ${launcherFile} -Encoding UTF8 -Value ${powerShellLiteral(launcher)}`,
     "$powershell = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'",
-    '$arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $launcher"',
+    `$arguments = ${powerShellLiteral(taskArguments)}`,
     '$action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments',
     '$me = (whoami).Trim()',
     '$principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive',
