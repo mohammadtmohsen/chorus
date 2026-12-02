@@ -174,12 +174,12 @@ async function attach(target) {
 
 const openDriveView = async (app) => {
   const pressed = await app.evaluate(`(() => {
-    const button = document.querySelector('[data-rail-drive]')
-    if (button === null) return false
-    if (button.getAttribute('aria-pressed') !== 'true') button.click()
+    const tab = document.querySelector('[data-drive-tab]')
+    if (tab === null) return false
+    if (tab.getAttribute('aria-selected') !== 'true') tab.click()
     return true
   })()`)
-  if (!pressed) throw new Error('the rail has no Drive button')
+  if (!pressed) throw new Error('the strip has no Drive tab')
   await app.until(`document.querySelector('.drive-stage') !== null`, {
     timeout: 20_000,
     label: 'the Drive stage mounted',
@@ -217,9 +217,12 @@ const ready = async (drive) => {
 
 const closeDriveView = (app) =>
   app.evaluate(`(() => {
-    const button = document.querySelector('[data-rail-drive]')
-    if (button?.getAttribute('aria-pressed') === 'true') button.click()
-    return true
+    if (document.querySelector('[data-drive-tab]')?.getAttribute('aria-selected') !== 'true') return true
+    const back =
+      document.querySelector('[data-workspace-tab]') ??
+      document.querySelector('[data-rail-project]')
+    back?.click()
+    return back !== null
   })()`)
 
 const PROJECT_ID = 'drive-e2e-project'
@@ -350,10 +353,14 @@ try {
   app = await start()
 
   if (only.has('ui')) {
-    step('Drive opens from the rail')
+    step('Drive opens from its tab, the first tab in the strip')
     check(
-      'AC1 the rail shows a Drive button',
-      await app.evaluate(`document.querySelector('[data-rail-drive]') !== null`)
+      'AC1 the Drive tab is the first tab in its strip, and the rail has no Drive button',
+      await app.evaluate(`(() => {
+        const tab = document.querySelector('[data-drive-tab]')
+        const first = tab?.closest('.workspace-tab-strip')?.querySelector('.workspace-tab')
+        return tab !== null && first?.contains(tab) === true && document.querySelector('[data-rail-drive]') === null
+      })()`)
     )
     drive = await openDriveView(app)
     await drive.send('Network.enable')
@@ -738,13 +745,13 @@ try {
     const shellCall = await app.evaluate(`window.chorus.setDriveGeometry !== undefined`)
     check('AC1 the shell exposes only Drive geometry', shellCall === true)
 
-    step('Closing and reopening the rail button')
+    step('Leaving Drive through a project, and coming back through its tab')
     await closeDriveView(app)
     await app.until(`document.querySelector('.drive-stage') === null`, {
       timeout: 10_000,
       label: 'the Drive stage unmounted',
     })
-    check('AC1 pressing again closes Drive', true)
+    check('AC1 a project brings you back from Drive', true)
     drive.close()
     drive = await openDriveView(app)
     check(

@@ -103,6 +103,7 @@ function EditorResizeDivider(props: {
 
 export interface LayoutViewProps {
   readonly webTabsPaneId?: string | null
+  readonly driveTabPaneId?: string | null
   readonly webShowing?: boolean
   readonly node: WorkspaceLayoutNode
   readonly path: readonly number[]

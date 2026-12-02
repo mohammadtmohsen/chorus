@@ -15577,7 +15577,13 @@ svg.web-tab-icon {
 .drive-stage {
   position: absolute;
   z-index: 4;
-  inset: 3px;
+  inset: var(--pane-header) 0 0;
   overflow: hidden;
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
   background: var(--bg-canvas);
+}
+
+.drive-tab {
+  min-width: 0;
 }

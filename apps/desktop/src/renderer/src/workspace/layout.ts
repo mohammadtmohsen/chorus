@@ -81,6 +81,13 @@ export function normalizeWebTabs(webTabs: WebTabsState): WebTabsState {
   return { tabs, activeId, showing }
 }
 
+export function topLeftPaneId(node: WorkspaceLayoutNode | null): string | null {
+  if (node === null) return null
+  if (node.kind === 'leaf') return node.paneId
+  const child = node.children.at(0)
+  return child === undefined ? null : topLeftPaneId(child)
+}
+
 export function topRightPaneId(node: WorkspaceLayoutNode | null): string | null {
   if (node === null) return null
   if (node.kind === 'leaf') return node.paneId

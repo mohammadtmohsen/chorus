@@ -60,6 +60,7 @@ import {
   splitTab,
   splitWithSession,
   tabLocation,
+  topLeftPaneId,
   topRightPaneId,
   virtualIndex,
   withColumnWidths,
@@ -121,6 +122,23 @@ function withActive(tabs: string[], activeTabId: string | null): WorkspaceSnapsh
     sidebarWidth: SIDEBAR_WIDTH.default,
   }
 }
+
+describe('Drive tab placement', () => {
+  it('selects the top-left leaf through rows, columns and nested branches', () => {
+    expect(topLeftPaneId(null)).toBeNull()
+    expect(topLeftPaneId(leaf('single'))).toBe('single')
+    expect(topLeftPaneId(row('left', 'right'))).toBe('left')
+    expect(topLeftPaneId(column('top', 'bottom'))).toBe('top')
+    expect(
+      topLeftPaneId({
+        kind: 'branch',
+        orientation: 'row',
+        sizes: [1, 1],
+        children: [column('top-left', 'bottom-left'), leaf('right')],
+      })
+    ).toBe('top-left')
+  })
+})
 
 describe('web tab placement and coverage', () => {
   it('selects the top-right leaf through rows, columns and nested branches', () => {

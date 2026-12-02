@@ -463,11 +463,10 @@ describe('Workspace project shortcuts while Drive is open', () => {
       expect(press('~', terminal).defaultPrevented).toBe(true)
       expect(useWorkspaceStore.getState().terminals['p1']?.tabs).toHaveLength(1)
 
-      const drive = view.container.querySelector<HTMLButtonElement>('[data-rail-drive]')
-      if (drive === null) throw new Error('missing Drive rail button')
-      drive.focus()
-      fireEvent.click(drive)
-      expect(document.activeElement).toBe(drive)
+      expect(view.container.querySelector('[data-rail-drive]')).toBeNull()
+      act(() => {
+        useWorkspaceStore.getState().showDrive()
+      })
       expect(useWorkspaceStore.getState().driveOpen).toBe(true)
       expect(press('w').defaultPrevented).toBe(false)
       expect(press('\\').defaultPrevented).toBe(false)

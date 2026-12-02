@@ -1,8 +1,6 @@
 {
   "drive": {
-    "title": "Drive",
-    "open": "Open Drive",
-    "close": "Close Drive"
+    "title": "Drive"
   },
   "languageModels": {
     "tokenEstimate": "Token counts are estimates (characters divided by four).",

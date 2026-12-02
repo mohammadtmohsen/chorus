@@ -276,11 +276,11 @@ describe('which conversations count as on screen', () => {
   it('counts covered conversations as unread while preserving detached reports behind Drive', () => {
     seed()
     const state = useWorkspaceStore.getState()
-    state.toggleDrive()
+    state.showDrive()
     state.ingestEvents([said('c1'), said('c9')], ['c9'])
     expect(unread('c1')).toBe(1)
     expect(unread('c9')).toBe(0)
-    state.toggleDrive()
+    state.showProjects()
     state.ingestEvents([{ ...said('c1'), seq: 2 }])
     expect(unread('c1')).toBe(0)
   })

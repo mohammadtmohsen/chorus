@@ -7,6 +7,7 @@ import { TabState } from './TabState.js'
 import { TabJoin } from './TabJoin.js'
 import type { LayoutViewProps } from './EditorPane.js'
 import { WebTabStrip } from './WebTabStrip.js'
+import { DriveTab } from './DriveTab.js'
 
 /**
  * The last segment of a root, by either platform's separator.
@@ -80,6 +81,7 @@ export function PaneTabStrip(
 
   return (
     <div className="workspace-tab-strip" data-tab-strip role="tablist">
+      {capabilities.drive && props.driveTabPaneId === props.paneId && <DriveTab />}
       <div className="workspace-tabs">
         {/*
           A tab is a **project**, and this strip was still resolving it as a

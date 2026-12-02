@@ -221,7 +221,7 @@ export interface WorkspaceRuntime {
 }
 
 export interface WorkspaceActions {
-  toggleDrive: () => void
+  showDrive: () => void
   addWebTab: (show: boolean) => string
   insertWebTab: (id: string, index: number, show: boolean) => void
   closeWebTab: (id: string) => void
@@ -689,9 +689,9 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
       planning: {},
       startedProjects: {},
       detached: {},
-      toggleDrive: () => {
+      showDrive: () => {
         set((state) => ({
-          driveOpen: !state.driveOpen,
+          driveOpen: true,
           webTabs: state.webTabs.showing ? { ...state.webTabs, showing: false } : state.webTabs,
         }))
       },
