@@ -12,6 +12,7 @@ export default tseslint.config(
       '!apps/extension/build/**',
       '**/coverage/**',
       '**/node_modules/**',
+      '.workbench-cache/**',
       // Spike harnesses kept beside their plan as evidence. They drive a live
       // agent and are not part of any build, so they are outside the project
       // service the type-aware rules need.
