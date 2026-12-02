@@ -1,3 +1,4 @@
+import { DRIVE_GEOMETRY_CHANNEL, DriveGeometry, DriveGeometryReply } from './drive-ipc.js'
 import {
   BROWSER_CONTRACT,
   BROWSER_FRAME_CHANNEL,
@@ -350,6 +351,10 @@ export function createChorusApi(transport: ShellTransport): ChorusApi {
     readBrowserDownloads: () => invokeBrowser('browser:downloads')({}),
     actOnBrowserDownload: invokeBrowser('browser:download'),
     setBrowserGeometry: invokeBrowser('browser:geometry'),
+    setDriveGeometry: async (request) =>
+      DriveGeometryReply.parse(
+        await transport.invoke(DRIVE_GEOMETRY_CHANNEL, DriveGeometry.parse(request))
+      ),
     setBrowserDevtoolsGeometry: invokeBrowser('browser:devtoolsGeometry'),
     addBrowserFavorite: invokeBrowser('browser:favoriteAdd'),
     removeBrowserFavorite: invokeBrowser('browser:favoriteRemove'),

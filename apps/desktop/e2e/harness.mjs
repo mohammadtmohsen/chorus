@@ -572,6 +572,14 @@ function builtMode() {
  * necessary.
  */
 export function ensureBuilt(mode = 'production') {
+  execFileSync(
+    'pnpm',
+    ['exec', 'turbo', 'run', 'build', '--filter=@chorus/engine', '--filter=@chorus/drive'],
+    {
+      cwd: join(APP, '../..'),
+      stdio: 'inherit',
+    }
+  )
   /*
    * The oldest environment decides, not the newest file anywhere under `out/`.
    * One stale output is a stale app however fresh the other two are.

@@ -1,4 +1,9 @@
 {
+  "drive": {
+    "title": "Drive",
+    "open": "Open Drive",
+    "close": "Close Drive"
+  },
   "languageModels": {
     "tokenEstimate": "Token counts are estimates (characters divided by four).",
     "unsupportedTools": "This Chorus model cannot use tools.",

@@ -2,6 +2,7 @@ import type { AgentId, ApprovalId, UserInputId } from '@chorus/shared'
 import type { ApprovalDecision } from './approval.js'
 import type { BrowserConsoleAccess } from './browser-tools.js'
 import type { EditorPlace } from './editor-edit.js'
+import type { DriveAccess } from './drive-tools.js'
 import type { NoteAccess } from './note-tools.js'
 import type { ProgressReporter } from './progress-tools.js'
 import type { ProjectReader } from './project-tools.js'
@@ -150,6 +151,7 @@ export interface SessionOpts {
   readonly project?: ProjectReader
   readonly progress?: ProgressReporter
   readonly note?: NoteAccess
+  readonly drive?: DriveAccess
   readonly browser?: BrowserConsoleAccess
 }
 

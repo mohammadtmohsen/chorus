@@ -37,6 +37,8 @@ import { useUsage, type UsageReading } from './useUsage.js'
  */
 
 export interface QuickRailProps {
+  readonly driveOpen?: boolean
+  readonly onToggleDrive?: () => void
   readonly sessions: readonly SessionInfo[]
   readonly brand?: React.ReactNode
   readonly starting: boolean
@@ -313,6 +315,32 @@ export function QuickRail(props: QuickRailProps): React.JSX.Element {
       */}
       <ul className="quick-rail-group quick-rail-group--foot">
         <RailUsage />
+        {capabilities.drive && (
+          <li>
+            <button
+              type="button"
+              className="rail-item"
+              data-rail-drive
+              aria-pressed={props.driveOpen === true}
+              aria-label={props.driveOpen === true ? t('drive.close') : t('drive.open')}
+              title={props.driveOpen === true ? t('drive.close') : t('drive.open')}
+              onClick={props.onToggleDrive}
+            >
+              <svg
+                width="22"
+                height="22"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                aria-hidden="true"
+              >
+                <path d="M3 7h7l2 2h9v11H3V7Z" />
+                <path d="M3 7V4h7l2 3h8v2" />
+              </svg>
+            </button>
+          </li>
+        )}
         {capabilities.globalTerminal && (
           <li>
             <button

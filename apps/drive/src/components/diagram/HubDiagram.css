@@ -1,0 +1,21 @@
+.hub-diagram-root {
+  background: var(--color-background);
+  color: var(--color-textPrimary);
+
+  overflow: hidden;
+
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+}
+
+.hub-diagram-root .excalidraw,
+.hub-diagram-root .excalidraw-container {
+  width: 100%;
+  height: 100%;
+}
+
+.excalidraw .color-picker__top-picks {
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  justify-content: flex-start;
+}

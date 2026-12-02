@@ -45,6 +45,7 @@ describe('the extension accounts for every ChorusApi method', () => {
       'replyToGitThread',
       'resolveGitThread',
       'setBrowserDevtoolsGeometry',
+      'setDriveGeometry',
       'syncGit',
     ])
   })

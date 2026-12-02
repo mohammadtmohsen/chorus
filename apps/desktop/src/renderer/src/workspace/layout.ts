@@ -971,11 +971,12 @@ export function onScreenConversations(
     readonly panes: Record<string, WorkspacePane>
     readonly conversationGroups: Record<string, ConversationArrangement>
     readonly webTabs: WebTabsState
+    readonly driveOpen?: boolean
   },
   reported: readonly string[] = []
 ): ReadonlySet<string> {
   const showing = new Set(reported)
-  if (state.webTabs.showing) return showing
+  if (state.driveOpen === true || state.webTabs.showing) return showing
   for (const pane of Object.values(state.panes)) {
     const projectId = pane.activeTabId
     if (projectId === null) continue

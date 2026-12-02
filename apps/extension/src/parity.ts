@@ -191,6 +191,7 @@ export const PARITY: Record<keyof ChorusApi, Parity> = {
   setAppNoteSize: 'engine',
   setBadge: 'port',
   setBrowserGeometry: 'vscode',
+  setDriveGeometry: 'waived',
   setBrowserDevtoolsGeometry: 'waived',
   setConversationNoteText: 'engine',
   setConversationNoteView: 'engine',

@@ -183,6 +183,7 @@ const EMPTY_PULSE: SessionPulse = {
  * never subscribed to and render a value that has since moved on.
  */
 export interface WorkspaceRuntime {
+  readonly driveOpen: boolean
   readonly hydrated: boolean
   readonly pulses: Readonly<Record<string, SessionPulse>>
   /**
@@ -220,6 +221,7 @@ export interface WorkspaceRuntime {
 }
 
 export interface WorkspaceActions {
+  toggleDrive: () => void
   addWebTab: (show: boolean) => string
   insertWebTab: (id: string, index: number, show: boolean) => void
   closeWebTab: (id: string) => void
@@ -680,12 +682,19 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
 
     return {
       ...EMPTY_WORKSPACE,
+      driveOpen: false,
       hydrated: false,
       pulses: {},
       ideByConversation: {},
       planning: {},
       startedProjects: {},
       detached: {},
+      toggleDrive: () => {
+        set((state) => ({
+          driveOpen: !state.driveOpen,
+          webTabs: state.webTabs.showing ? { ...state.webTabs, showing: false } : state.webTabs,
+        }))
+      },
       addWebTab: (show) => {
         if (get().webTabs.tabs.length >= WEB_TABS_MAX) return ''
         const id = crypto.randomUUID()
@@ -701,6 +710,7 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
           const tabs = [...current.tabs]
           tabs.splice(Math.max(0, Math.min(index, tabs.length)), 0, { id })
           return {
+            driveOpen: show ? false : state.driveOpen,
             webTabs: normalizeWebTabs({
               tabs,
               activeId: show ? id : current.activeId,
@@ -739,14 +749,15 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
       activateWebTab: (id) => {
         set((state) =>
           state.webTabs.tabs.some((tab) => tab.id === id)
-            ? { webTabs: { ...state.webTabs, activeId: id, showing: true } }
+            ? { driveOpen: false, webTabs: { ...state.webTabs, activeId: id, showing: true } }
             : state
         )
       },
       showProjects: () => {
-        set((state) =>
-          state.webTabs.showing ? { webTabs: { ...state.webTabs, showing: false } } : state
-        )
+        set((state) => ({
+          driveOpen: false,
+          webTabs: state.webTabs.showing ? { ...state.webTabs, showing: false } : state.webTabs,
+        }))
       },
       hydrate: (
         saved,
@@ -813,6 +824,7 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
        * what goes in rather than a rewrite of the algebra.
        */
       openProject: (projectId, paneId) => {
+        set({ driveOpen: false })
         if (get().detached[projectId] !== undefined) {
           get().showProjects()
           void window.chorus.focusProjectWindow({ projectId })
@@ -832,6 +844,7 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
         )
       },
       activateTab: (paneId, projectId) => {
+        set({ driveOpen: false })
         update((current) =>
           activateTab(
             {
@@ -876,6 +889,7 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
        * which are live.
        */
       showConversation: (projectId, conversationId) => {
+        set({ driveOpen: false })
         set((state) => ({
           webTabs: state.webTabs.showing ? { ...state.webTabs, showing: false } : state.webTabs,
           conversationGroups: editArrangement(state, projectId, (arrangement) => {

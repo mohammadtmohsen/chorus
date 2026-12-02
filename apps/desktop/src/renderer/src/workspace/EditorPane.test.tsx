@@ -9,6 +9,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { ConversationArrangement } from '../../../shared/workspace-layout.js'
 import type { SessionInfo } from '../Session.js'
 import { EditorPane } from './EditorPane.js'
+import { Workspace } from './Workspace.js'
+import { EMPTY_WORKSPACE } from './layout.js'
+import { setRunningPlatform } from '../shortcuts.js'
 import { useWorkspaceStore } from './store.js'
 
 vi.mock('react-i18next', () => ({
@@ -18,6 +21,11 @@ vi.mock('./PaneTabStrip.js', () => ({ PaneTabStrip: () => null }))
 vi.mock('./PaneWorkbench.js', () => ({ PaneWorkbench: () => null }))
 vi.mock('../BrowserPanel.js', () => ({ BrowserPanel: () => null }))
 vi.mock('./ProjectNotes.js', () => ({ ProjectNotes: () => null }))
+vi.mock('./DriveStage.js', () => ({ DriveStage: () => null }))
+vi.mock('./useUsage.js', () => ({ useUsage: () => [] }))
+vi.mock('../TerminalPanel.js', () => ({
+  TerminalPanel: () => <div className="terminal-panel terminal-panel--global" tabIndex={0} />,
+}))
 vi.mock('../TrafficPanel.js', () => ({ TrafficPanel: () => null }))
 vi.mock('../GitPanel.js', () => ({ GitPanel: () => null }))
 vi.mock('../ProjectTerminalPane.js', () => ({ ProjectTerminalPane: () => null }))
@@ -365,4 +373,121 @@ it('keeps overlays and toast popups inside a host without native views', () => {
     if (descriptor === undefined) Reflect.deleteProperty(window, 'chorus')
     else Object.defineProperty(window, 'chorus', descriptor)
   }
+})
+
+describe('Workspace project shortcuts while Drive is open', () => {
+  afterEach(() => {
+    setRunningPlatform('darwin')
+    useWorkspaceStore.setState({
+      ...EMPTY_WORKSPACE,
+      driveOpen: false,
+      conversationGroups: {},
+    })
+  })
+
+  it.each(['darwin', 'win32'] as const)(
+    'guards hidden projects on %s while retaining the earlier global terminal shortcuts',
+    (platform) => {
+      setRunningPlatform(platform)
+      const initial = {
+        ...EMPTY_WORKSPACE,
+        driveOpen: false,
+        layout: { kind: 'leaf' as const, paneId: 'pane-1' },
+        panes: { 'pane-1': { id: 'pane-1', tabs: ['p1', 'p2'], activeTabId: 'p1' } },
+        focusedPaneId: 'pane-1',
+        conversationGroups: { p1: twoColumns },
+      }
+      useWorkspaceStore.setState(initial)
+      const close = vi.fn()
+      const settings: ComponentProps<typeof Workspace> = {
+        ...props([session('source'), session('replacement')]),
+        sessions: [session('source'), session('replacement')],
+        railBrand: null,
+        starting: false,
+        onNewSession: () => undefined,
+        onEnd: () => undefined,
+        onCloseProject: close,
+        closingProjects: [],
+        onReorderSessions: () => undefined,
+        onMoveProject: () => undefined,
+        onDetachProject: () => undefined,
+        onOpenSettings: () => undefined,
+        onOpenHistory: () => undefined,
+        profiles: [],
+        installed: [],
+        onChooseProjectProfile: () => Promise.resolve(),
+        onRelocateProject: () => Promise.resolve(),
+        onForgetProject: () => Promise.resolve(),
+        onAddProject: () => Promise.resolve(),
+        onAddRemoteProject: () => undefined,
+        onOpenProject: () => undefined,
+        home: '/tmp',
+        onChooseProfile: () => Promise.resolve(),
+      }
+      const view = render(
+        <HostContext.Provider
+          value={{
+            capabilities: { ...DESKTOP_CAPABILITIES, nativeBrowserViews: false },
+            views: { PaneWorkbench: null, Probe: null },
+          }}
+        >
+          <Workspace {...settings} />
+        </HostContext.Provider>
+      )
+      const primary = platform === 'darwin' ? { metaKey: true } : { ctrlKey: true }
+      const press = (key: string, modifiers: KeyboardEventInit = {}): KeyboardEvent => {
+        const event = new KeyboardEvent('keydown', {
+          key,
+          bubbles: true,
+          cancelable: true,
+          ...primary,
+          ...modifiers,
+        })
+        act(() => {
+          ;(document.activeElement ?? document).dispatchEvent(event)
+        })
+        return event
+      }
+
+      expect(press('w').defaultPrevented).toBe(true)
+      expect(close).toHaveBeenCalledTimes(1)
+      expect(close).toHaveBeenCalledWith('p1')
+      expect(press('ArrowRight', { altKey: true, shiftKey: true }).defaultPrevented).toBe(true)
+      expect(useWorkspaceStore.getState().panes['pane-1']?.tabs).toEqual(['p2', 'p1'])
+      expect(press('\\').defaultPrevented).toBe(true)
+      expect(Object.keys(useWorkspaceStore.getState().panes)).toHaveLength(2)
+      act(() => {
+        useWorkspaceStore.setState(initial)
+      })
+      const terminal = { ctrlKey: true, metaKey: false, shiftKey: true, code: 'Backquote' }
+      expect(press('~', terminal).defaultPrevented).toBe(true)
+      expect(useWorkspaceStore.getState().terminals['p1']?.tabs).toHaveLength(1)
+
+      const drive = view.container.querySelector<HTMLButtonElement>('[data-rail-drive]')
+      if (drive === null) throw new Error('missing Drive rail button')
+      drive.focus()
+      fireEvent.click(drive)
+      expect(document.activeElement).toBe(drive)
+      expect(useWorkspaceStore.getState().driveOpen).toBe(true)
+      expect(press('w').defaultPrevented).toBe(false)
+      expect(press('\\').defaultPrevented).toBe(false)
+      expect(press('ArrowRight', { altKey: true, shiftKey: true }).defaultPrevented).toBe(false)
+      expect(close).toHaveBeenCalledTimes(1)
+      expect(useWorkspaceStore.getState().panes['pane-1']?.tabs).toEqual(['p1', 'p2'])
+      expect(Object.keys(useWorkspaceStore.getState().panes)).toHaveLength(1)
+      press('~', terminal)
+      expect(useWorkspaceStore.getState().terminals['p1']?.tabs).toHaveLength(1)
+
+      expect(press('j', { shiftKey: true }).defaultPrevented).toBe(true)
+      expect(useWorkspaceStore.getState().globalTerminal.open).toBe(true)
+      const global = view.container.querySelector<HTMLElement>('.terminal-panel--global')
+      if (global === null) throw new Error('missing global terminal')
+      global.focus()
+      const count = useWorkspaceStore.getState().globalTerminal.tabs.length
+      press('~', terminal)
+      expect(useWorkspaceStore.getState().globalTerminal.tabs).toHaveLength(count + 1)
+      expect(useWorkspaceStore.getState().terminals['p1']?.tabs).toHaveLength(1)
+      expect(useWorkspaceStore.getState().driveOpen).toBe(true)
+    }
+  )
 })

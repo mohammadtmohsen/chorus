@@ -88,6 +88,8 @@ export default defineConfig({
             'adapter-codex',
             'agent-protocol',
             'event-store',
+            'drive-protocol',
+            'drive-store',
             'orchestrator',
             'shared',
             'workspace',
@@ -140,6 +142,7 @@ export default defineConfig({
           index: resolve(__dirname, 'src/preload/index.ts'),
           workbench: resolve(__dirname, 'src/preload/workbench.ts'),
           browser: resolve(__dirname, 'src/preload/browser.ts'),
+          drive: resolve(__dirname, 'src/preload/drive.ts'),
           devtools: resolve(__dirname, 'src/preload/devtools.ts'),
         },
         /*

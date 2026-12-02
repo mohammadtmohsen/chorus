@@ -638,9 +638,14 @@ describe('the chorus_transcript tool', () => {
       ...BASE,
       project: readerOf(fresh()),
       transcript: history([]),
+      drive: { read: () => ({ ok: false, code: 'internal', message: 'Unavailable' }) },
     })
     const tools = requests(connections[0], 'thread/start')[0]?.['dynamicTools'] as Message[]
-    expect(tools.map((tool) => tool['name'])).toEqual(['chorus_project', 'chorus_transcript'])
+    expect(tools.map((tool) => tool['name'])).toEqual([
+      'chorus_project',
+      'chorus_transcript',
+      'chorus_drive',
+    ])
     expect((tools[1]?.['tools'] as Message[]).map((tool) => [tool['type'], tool['name']])).toEqual([
       ['function', 'read_transcript'],
     ])

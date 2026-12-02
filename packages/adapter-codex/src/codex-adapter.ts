@@ -9,6 +9,7 @@ import type {
   AgentSession,
   ApprovalDecision,
   BrowserConsoleAccess,
+  DriveAccess,
   ForkOpts,
   HealthStatus,
   ModelChoice,
@@ -29,6 +30,13 @@ import {
   browserToolNames,
   readOnlyBrowser,
   runBrowserTool,
+  DRIVE_NAMESPACE_DESCRIPTION,
+  DRIVE_TOOL_DESCRIPTIONS,
+  DRIVE_TOOL_INPUT_SCHEMAS,
+  DRIVE_TOOL_NAMESPACE,
+  driveToolNames,
+  readOnlyDrive,
+  runDriveTool,
   NOTE_NAMESPACE_DESCRIPTION,
   NOTE_TOOL_DESCRIPTIONS,
   NOTE_TOOL_INPUT_SCHEMAS,
@@ -229,6 +237,23 @@ const noteDynamicTools = (access: NoteAccess) => ({
   })),
 })
 
+const driveFor = (opts: SessionOpts, writable = true): DriveAccess | undefined => {
+  if (opts.drive === undefined) return undefined
+  return opts.toolPolicy === 'readOnly' || !writable ? readOnlyDrive(opts.drive) : opts.drive
+}
+
+const driveDynamicTools = (access: DriveAccess) => ({
+  type: 'namespace' as const,
+  name: DRIVE_TOOL_NAMESPACE,
+  description: DRIVE_NAMESPACE_DESCRIPTION,
+  tools: driveToolNames(access).map((name) => ({
+    type: 'function' as const,
+    name,
+    description: DRIVE_TOOL_DESCRIPTIONS[name],
+    inputSchema: DRIVE_TOOL_INPUT_SCHEMAS[name],
+  })),
+})
+
 const browserFor = (opts: SessionOpts, writable = true): BrowserConsoleAccess | undefined => {
   if (opts.browser === undefined) return undefined
   return opts.toolPolicy === 'readOnly' || !writable ? readOnlyBrowser(opts.browser) : opts.browser
@@ -254,15 +279,18 @@ const dynamicToolsFor = (
   | typeof PROGRESS_DYNAMIC_TOOLS
   | ReturnType<typeof noteDynamicTools>
   | ReturnType<typeof browserDynamicTools>
+  | ReturnType<typeof driveDynamicTools>
 )[] => {
   const note = noteFor(opts)
   const browser = browserFor(opts)
+  const drive = driveFor(opts)
   return [
     ...(opts.project === undefined ? [] : [PROJECT_DYNAMIC_TOOLS]),
     ...(opts.transcript === undefined ? [] : [TRANSCRIPT_DYNAMIC_TOOLS]),
     ...(progressFor(opts) === undefined ? [] : [PROGRESS_DYNAMIC_TOOLS]),
     ...(note === undefined ? [] : [noteDynamicTools(note)]),
     ...(browser === undefined ? [] : [browserDynamicTools(browser)]),
+    ...(drive === undefined ? [] : [driveDynamicTools(drive)]),
   ]
 }
 
@@ -271,6 +299,7 @@ const wantsTools = (opts: SessionOpts): boolean =>
   opts.transcript !== undefined ||
   progressFor(opts) !== undefined ||
   opts.note !== undefined ||
+  opts.drive !== undefined ||
   opts.browser !== undefined
 
 function refusedCapability(error: unknown): boolean {
@@ -380,7 +409,8 @@ export class CodexSession implements AgentSession {
     private readonly transcript?: TranscriptReader,
     private readonly progress?: ProgressReporter,
     private readonly note?: NoteAccess,
-    private readonly browser?: BrowserConsoleAccess
+    private readonly browser?: BrowserConsoleAccess,
+    private readonly drive?: DriveAccess
   ) {
     this.rpc.onNotification((method, params) => {
       this.ingest(method, params)
@@ -737,6 +767,10 @@ export class CodexSession implements AgentSession {
       const result = runNoteTool(this.note, tool, call['arguments'])
       return toolReply(result.text, result.ok)
     }
+    if (call['namespace'] === DRIVE_TOOL_NAMESPACE && typeof tool === 'string') {
+      const result = runDriveTool(this.drive, tool, call['arguments'])
+      return toolReply(result.text, result.ok)
+    }
     if (call['namespace'] === BROWSER_TOOL_NAMESPACE && typeof tool === 'string') {
       const result = await runBrowserTool(this.browser, tool, call['arguments'])
       return toolReply(result.text, result.ok)
@@ -1002,7 +1036,8 @@ export class CodexAdapter implements AgentAdapter {
       opts.transcript,
       progressFor(opts),
       noteFor(opts),
-      browserFor(opts)
+      browserFor(opts),
+      driveFor(opts)
     )
     if (opts.transcript !== undefined) {
       session.transcriptTool = registered ? 'registered' : 'unavailable'
@@ -1040,7 +1075,8 @@ export class CodexAdapter implements AgentAdapter {
       opts.transcript,
       progressFor(opts),
       noteFor(opts),
-      browserFor(opts)
+      browserFor(opts),
+      driveFor(opts)
     )
     if (opts.transcript !== undefined) {
       session.transcriptTool = experimental ? 'unconfirmed' : 'unavailable'
@@ -1109,7 +1145,8 @@ export class CodexAdapter implements AgentAdapter {
       opts.transcript,
       opts.persist === true ? progressFor(opts) : undefined,
       noteFor(opts, opts.persist === true),
-      browserFor(opts, opts.persist === true)
+      browserFor(opts, opts.persist === true),
+      driveFor(opts, opts.persist === true)
     )
     if (opts.transcript !== undefined) {
       session.transcriptTool = experimental ? 'unconfirmed' : 'unavailable'

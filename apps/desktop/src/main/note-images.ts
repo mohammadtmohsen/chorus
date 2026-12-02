@@ -1,3 +1,4 @@
+import { DRIVE_SCHEME } from '@chorus/drive-protocol'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { dialog, protocol } from 'electron'
@@ -10,16 +11,20 @@ export {
 } from './note-image-store.js'
 
 /**
- * Declares the scheme before the app is ready, which is the only time it can be.
+ * Declares Chorus’s note-image and Drive schemes before the app is ready.
  *
  * `standard` so the URL parses with a host and a path rather than as an opaque
- * blob, and `secure` so a page on it is not treated as mixed content. No
- * `supportFetchAPI` and no `corsEnabled`: an `<img>` needs neither, and every
- * privilege granted here is one the renderer could reach for later.
+ * blob, and `secure` so a page on it is not treated as mixed content. Note images
+ * need neither fetch nor CORS privileges. Drive also needs fetch and streaming
+ * for its local assets and file content.
  */
-export function registerNoteImageScheme(): void {
+export function registerChorusSchemes(): void {
   protocol.registerSchemesAsPrivileged([
     { scheme: NOTE_IMAGE_SCHEME, privileges: { standard: true, secure: true } },
+    {
+      scheme: DRIVE_SCHEME,
+      privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
+    },
   ])
 }
 

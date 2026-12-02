@@ -241,6 +241,8 @@ describe('which conversations count as on screen', () => {
   const seed = (): void => {
     useWorkspaceStore.setState({
       pulses: {},
+      driveOpen: false,
+      webTabs: EMPTY_WORKSPACE.webTabs,
       panes: { 'pane-1': { id: 'pane-1', tabs: ['p1', 'p2'], activeTabId: 'p1' } },
       conversationGroups: {
         p1: {
@@ -268,6 +270,18 @@ describe('which conversations count as on screen', () => {
   it('does not count an unread for the conversation showing in the active project', () => {
     seed()
     useWorkspaceStore.getState().ingestEvents([said('c1')])
+    expect(unread('c1')).toBe(0)
+  })
+
+  it('counts covered conversations as unread while preserving detached reports behind Drive', () => {
+    seed()
+    const state = useWorkspaceStore.getState()
+    state.toggleDrive()
+    state.ingestEvents([said('c1'), said('c9')], ['c9'])
+    expect(unread('c1')).toBe(1)
+    expect(unread('c9')).toBe(0)
+    state.toggleDrive()
+    state.ingestEvents([{ ...said('c1'), seq: 2 }])
     expect(unread('c1')).toBe(0)
   })
 

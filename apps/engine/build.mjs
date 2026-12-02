@@ -7,6 +7,8 @@ const names = [
   'adapter-codex',
   'agent-protocol',
   'event-store',
+  'drive-protocol',
+  'drive-store',
   'orchestrator',
   'shared',
   'workspace',

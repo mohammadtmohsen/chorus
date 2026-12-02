@@ -1,3 +1,5 @@
+import { openDriveStore, type DriveStore } from '@chorus/drive-store'
+import type { DriveEvent } from '@chorus/drive-protocol'
 import { ProcessCleanupError } from '@chorus/shared/process-tree'
 import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs'
 import { TRANSCRIPT_TYPES } from '../shared/transcript-events.js'
@@ -38,6 +40,7 @@ import {
   noteReminder,
   PROGRESS_INSTRUCTION,
   readOnlyBrowser,
+  readOnlyDrive,
   readOnlyNote,
   validateProgressReport,
 } from '@chorus/agent-protocol'
@@ -345,14 +348,15 @@ type TaskClosedReason = Extract<TaskPayload, { type: 'task.closed' }>['reason']
 type HandoffOutcome = Extract<StoredEvent['payload'], { type: 'handoff.outcome' }>
 
 function discussionOpts(opts: SessionOpts): SessionOpts {
-  const { progress: _progress, instructions, note, browser, ...rest } = opts
+  const { progress: _progress, instructions, note, browser, drive, ...rest } = opts
   const kept = (instructions ?? '')
     .split('\n\n')
     .filter((part) => part !== PROGRESS_INSTRUCTION)
     .join('\n\n')
   const viewed = browser === undefined ? rest : { ...rest, browser: readOnlyBrowser(browser) }
   const readable = note === undefined ? viewed : { ...viewed, note: readOnlyNote(note) }
-  return kept === '' ? readable : { ...readable, instructions: kept }
+  const browsed = drive === undefined ? readable : { ...readable, drive: readOnlyDrive(drive) }
+  return kept === '' ? browsed : { ...browsed, instructions: kept }
 }
 
 function redactedStep(step: ProgressStep): TaskStepPayload {
@@ -1223,7 +1227,9 @@ export class ChorusRuntime {
     private readonly keptNotes: KeptNoteStore,
     private readonly conversationNotes: ConversationNoteStore,
     private readonly reviewMarkStore: ReviewMarksStore,
-    private readonly deferRestoredAgents: boolean
+    private readonly deferRestoredAgents: boolean,
+    readonly drive: DriveStore,
+    private readonly driveListeners: Set<(event: DriveEvent) => void>
   ) {
     const claude = claudeOptions(ports)
     this.generations = new GenerationService({
@@ -1403,6 +1409,32 @@ export class ChorusRuntime {
      */
     const projects = new ProjectService(new ProjectStore(db), db)
 
+    const driveListeners = new Set<(event: DriveEvent) => void>()
+    const driveDirectory = join(userDataPath, 'drive')
+    let drive: DriveStore
+    try {
+      drive = openDriveStore({
+        directory: driveDirectory,
+        onEvent: (event) => {
+          for (const listener of driveListeners) {
+            try {
+              listener(event)
+            } catch (error) {
+              log.warn('a drive push failed', { error: String(error) })
+            }
+          }
+        },
+      })
+    } catch (error) {
+      log.warn('drive unavailable', { error: String(error) })
+      drive = {
+        call: () => ({ ok: false, code: 'internal', message: 'drive unavailable' }),
+        resolve: () => null,
+        stagingDirectory: () => join(driveDirectory, 'staging'),
+        close: () => undefined,
+      }
+    }
+
     return new ChorusRuntime(
       store,
       adapters ?? defaultAdapters(ports),
@@ -1413,7 +1445,9 @@ export class ChorusRuntime {
       new KeptNoteStore(db),
       new ConversationNoteStore(db),
       new ReviewMarksStore(db),
-      options.deferRestoredAgents ?? false
+      options.deferRestoredAgents ?? false,
+      drive,
+      driveListeners
     )
   }
 
@@ -1471,6 +1505,13 @@ export class ChorusRuntime {
     this.noteListeners.add(listener)
     return () => {
       this.noteListeners.delete(listener)
+    }
+  }
+
+  onDriveChanged(listener: (event: DriveEvent) => void): () => void {
+    this.driveListeners.add(listener)
+    return () => {
+      this.driveListeners.delete(listener)
     }
   }
 
@@ -3130,7 +3171,12 @@ export class ChorusRuntime {
     this.asides.delete(asideId)
 
     const grants = this.newGrants()
-    const where = { cwd: parent.cwd, profile, projectId: parent.projectId }
+    const where = {
+      cwd: parent.cwd,
+      profile,
+      projectId: parent.projectId,
+      driveConversationId: asideId,
+    }
     let participant
     try {
       participant = await this.startParticipant(
@@ -5169,6 +5215,7 @@ export class ChorusRuntime {
        */
       readonly styleOn?: boolean
       readonly conversationId?: string
+      readonly driveConversationId?: string
       readonly projectId?: string
     },
     agentId: AgentId,
@@ -5233,6 +5280,20 @@ export class ChorusRuntime {
       ...(reader === undefined ? {} : { project: reader }),
       ...(progress === undefined ? {} : { progress }),
       ...(note === undefined ? {} : { note }),
+      drive: {
+        read: (method, args) =>
+          this.drive.call(method, args, {
+            kind: 'agent',
+            agentId,
+            conversationId: where.driveConversationId ?? conversationId ?? null,
+          }),
+        write: (method, args) =>
+          this.drive.call(method, args, {
+            kind: 'agent',
+            agentId,
+            conversationId: where.driveConversationId ?? conversationId ?? null,
+          }),
+      },
       ...(browser === undefined ? {} : { browser }),
       sandbox:
         where.profile.id === 'read-only'
@@ -6993,6 +7054,9 @@ export class ChorusRuntime {
      * of the story rather than an exception.
      */
     await Promise.all(services.map((service) => service.drain()))
+
+    this.drive.close()
+    this.driveListeners.clear()
 
     const dropped = this.store.droppedWrites()
     if (dropped > 0) this.log.warn('events arrived after the log closed', { dropped })

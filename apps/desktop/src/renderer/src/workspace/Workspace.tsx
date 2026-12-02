@@ -28,6 +28,7 @@ import {
 } from '../shortcuts.js'
 import { WebTabStrip } from './WebTabStrip.js'
 import { WebTabStage } from './WebTabStage.js'
+import { DriveStage } from './DriveStage.js'
 import { runWebCommand, startWebPages } from './web-pages.js'
 
 /**
@@ -169,7 +170,11 @@ export function Workspace(props: WorkspaceProps): React.JSX.Element {
   const capabilities = useHostCapabilities()
   const webTabs = useWebTabs()
   const webShowing = capabilities.nativeBrowserViews && webTabs.showing
+  const driveOpen = useWorkspaceStore((state) => state.driveOpen)
+  const driveShowing = capabilities.drive && driveOpen
+  const surfaceShowing = webShowing || driveShowing
   const {
+    toggleDrive,
     placeSession,
     splitWithSession,
     activateTab,
@@ -401,12 +406,20 @@ export function Workspace(props: WorkspaceProps): React.JSX.Element {
           state.addGlobalTerminal()
           return
         }
-        if (capabilities.nativeBrowserViews && state.webTabs.showing) return
+        if (
+          (capabilities.nativeBrowserViews && state.webTabs.showing) ||
+          (capabilities.drive && state.driveOpen)
+        )
+          return
         if (activeId === null) return
         state.addSessionTerminal(activeId)
         return
       }
-      if (capabilities.nativeBrowserViews && state.webTabs.showing) return
+      if (
+        (capabilities.nativeBrowserViews && state.webTabs.showing) ||
+        (capabilities.drive && state.driveOpen)
+      )
+        return
       if (primaryOnly(event) && event.key.toLowerCase() === 'k' && !inTerminal) {
         event.preventDefault()
         chordUntil.current = performance.now() + 1500
@@ -501,7 +514,7 @@ export function Workspace(props: WorkspaceProps): React.JSX.Element {
     return () => {
       document.removeEventListener('keydown', onKeyDown, true)
     }
-  }, [capabilities.nativeBrowserViews, capabilities.globalTerminal])
+  }, [capabilities.nativeBrowserViews, capabilities.globalTerminal, capabilities.drive])
 
   const rail = (
     <QuickRail
@@ -516,6 +529,8 @@ export function Workspace(props: WorkspaceProps): React.JSX.Element {
       onOpenProject={props.onOpenProject}
       onOpenSettings={props.onOpenSettings}
       onOpenHistory={props.onOpenHistory}
+      driveOpen={driveShowing}
+      onToggleDrive={toggleDrive}
       terminalOpen={globalTerminal.open}
       onToggleTerminal={toggleGlobalTerminal}
       onProjectPointerDown={onProjectPointerDown}
@@ -563,7 +578,7 @@ export function Workspace(props: WorkspaceProps): React.JSX.Element {
               trafficTerminals={trafficTerminals}
               focusedPaneId={focusedPaneId}
               webTabsPaneId={topRightPaneId(layout)}
-              webShowing={webShowing}
+              webShowing={surfaceShowing}
               drag={drag.drag}
               onTabPointerDown={drag.onPointerDown}
               onStartInProject={props.onStartInProject}
@@ -586,6 +601,7 @@ export function Workspace(props: WorkspaceProps): React.JSX.Element {
               renderSession={props.renderSession}
             />
           )}
+          {driveShowing && <DriveStage />}
           {webShowing && webTabs.activeId !== null && (
             <WebTabStage key={webTabs.activeId} webTabId={webTabs.activeId} />
           )}

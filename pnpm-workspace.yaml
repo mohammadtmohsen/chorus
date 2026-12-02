@@ -41,3 +41,4 @@ patchedDependencies:
   '@codingame/monaco-vscode-extensions-service-override@33.0.9': patches/@codingame__monaco-vscode-extensions-service-override@33.0.9.patch
   '@codingame/monaco-vscode-host-service-override@33.0.9': patches/@codingame__monaco-vscode-host-service-override@33.0.9.patch
   '@codingame/monaco-vscode-workbench-service-override@33.0.9': patches/@codingame__monaco-vscode-workbench-service-override@33.0.9.patch
+  '@excalidraw/excalidraw@0.18.1': patches/@excalidraw__excalidraw@0.18.1.patch

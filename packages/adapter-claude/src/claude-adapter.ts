@@ -17,6 +17,7 @@ import {
 } from '@anthropic-ai/claude-agent-sdk'
 import { BROWSER_TOOL_IDS, READ_CONSOLE_TOOL, browserMcpServer } from './browser-tool.js'
 import { editorMcpServer } from './editor-tool.js'
+import { DRIVE_READ_TOOL_IDS, DRIVE_TOOL_IDS, driveMcpServer } from './drive-tool.js'
 import { NOTE_TOOL_IDS, READ_NOTE_TOOL, noteMcpServer } from './note-tool.js'
 import { REPORT_PROGRESS_TOOL, progressMcpServer } from './progress-tool.js'
 import { PROJECT_TOOL_IDS, projectMcpServer } from './project-tool.js'
@@ -40,6 +41,7 @@ import type {
   TranscriptToolState,
   UserInputResponse,
 } from '@chorus/agent-protocol'
+import { readOnlyDrive } from '@chorus/agent-protocol'
 import {
   AsyncQueue,
   newApprovalId,
@@ -1537,6 +1539,13 @@ export class ClaudeAdapter implements AgentAdapter {
             ? opts.browser
             : { read: opts.browser.read }
         )
+    const driveServer = noTools
+      ? undefined
+      : driveMcpServer(
+          opts.drive === undefined || (!readOnly && (fork === undefined || fork.persist === true))
+            ? opts.drive
+            : readOnlyDrive(opts.drive)
+        )
     const mcpServers = {
       ...editorServer,
       ...transcriptServer,
@@ -1544,6 +1553,7 @@ export class ClaudeAdapter implements AgentAdapter {
       ...progressServer,
       ...noteServer,
       ...browserServer,
+      ...driveServer,
     }
     const readableTool = (name: string): boolean =>
       name === 'Read' ||
@@ -1552,7 +1562,8 @@ export class ClaudeAdapter implements AgentAdapter {
       (opts.transcript !== undefined && name === READ_TRANSCRIPT_TOOL) ||
       (projectServer !== undefined && PROJECT_TOOL_IDS.has(name)) ||
       (noteServer !== undefined && name === READ_NOTE_TOOL) ||
-      (browserServer !== undefined && name === READ_CONSOLE_TOOL)
+      (browserServer !== undefined && name === READ_CONSOLE_TOOL) ||
+      (driveServer !== undefined && DRIVE_READ_TOOL_IDS.has(name))
 
     const options: Options = {
       cwd: opts.cwd,
@@ -1795,6 +1806,7 @@ export class ClaudeAdapter implements AgentAdapter {
           (projectServer !== undefined && PROJECT_TOOL_IDS.has(toolName)) ||
           (progressServer !== undefined && toolName === REPORT_PROGRESS_TOOL) ||
           (noteServer !== undefined && NOTE_TOOL_IDS.has(toolName)) ||
+          (driveServer !== undefined && DRIVE_TOOL_IDS.has(toolName)) ||
           (browserServer !== undefined && BROWSER_TOOL_IDS.has(toolName))
         ) {
           return Promise.resolve<PermissionResult>({ behavior: 'allow', updatedInput: input })

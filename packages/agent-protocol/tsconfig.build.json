@@ -9,6 +9,9 @@
   "exclude": ["**/*.test.ts"],
   "references": [
     {
+      "path": "../drive-protocol/tsconfig.build.json"
+    },
+    {
       "path": "../shared/tsconfig.build.json"
     }
   ]

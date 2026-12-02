@@ -11,7 +11,7 @@
   },
   "scripts": {
     "postinstall": "node scripts/fix-spawn-helper.mjs",
-    "dev": "node scripts/fix-spawn-helper.mjs && turbo run build --filter=@chorus/engine && pnpm --filter @chorus/desktop dev",
+    "dev": "node scripts/fix-spawn-helper.mjs && turbo run build --filter=@chorus/engine --filter=@chorus/drive && pnpm --filter @chorus/desktop dev",
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",
     "lint": "eslint .",
@@ -23,7 +23,7 @@
     "errors": "turbo run typecheck",
     "check": "pnpm run typecheck && pnpm run lint && pnpm run format:check && pnpm run workbench:check && pnpm run test",
     "clean": "turbo run clean && node scripts/rm.mjs node_modules",
-    "e2e": "turbo run build --filter=@chorus/desktop^... && pnpm --filter @chorus/desktop run build && pnpm --filter @chorus/desktop run e2e",
+    "e2e": "turbo run build --filter=@chorus/desktop^... --filter=@chorus/engine && pnpm --filter @chorus/desktop run build && pnpm --filter @chorus/desktop run e2e",
     "package": "pnpm run build && pnpm --filter @chorus/desktop run package",
     "app:install": "turbo run build --filter=@chorus/desktop^... --filter=@chorus/engine --filter=@chorus/extension... && pnpm --filter @chorus/extension run package --skip-build && pnpm --filter @chorus/desktop run app:install",
     "verify:package": "pnpm package && pnpm --filter @chorus/desktop run verify:package",

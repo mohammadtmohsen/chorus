@@ -159,7 +159,8 @@ export function EditorPane(
   } = useHostEnvironment()
   const embeddedEditor = capabilities.embeddedEditor
   const { t } = useTranslation()
-  const webShowing = capabilities.nativeBrowserViews && props.webShowing === true
+  const webShowing =
+    (capabilities.nativeBrowserViews || capabilities.drive) && props.webShowing === true
   const pane = usePane(props.paneId)
   /*
    * The workbench failure message moved down into `PaneWorkbench`, which holds

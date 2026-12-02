@@ -1,3 +1,5 @@
+import { DRIVE_CHANGED_CHANNEL } from '@chorus/drive-protocol'
+import { DriveIpc } from '../../desktop/src/main/drive-ipc.js'
 import { readSettings } from '../../desktop/src/main/settings.js'
 import {
   chmodSync,
@@ -164,6 +166,7 @@ export async function serveEngine(
     },
     registrar
   )
+  const drive = new DriveIpc(runtime.drive, registrar)
   const consoles = new BrowserConsoles({ preferredOwner: (id) => registry.choose(id) })
   const desktopFor = (projectId: string): EnginePeer | null => {
     const peer = registry.chooseByFocus(projectId)
@@ -212,6 +215,9 @@ export async function serveEngine(
   const stops = [
     forwardEventsToRenderer(runtime, host),
     forwardConversationNotesToRenderer(runtime, host),
+    runtime.onDriveChanged((event) => {
+      for (const peer of registry.clients()) peer.send(DRIVE_CHANGED_CHANNEL, event)
+    }),
     forwardTerminalToRenderer(runtime, host),
     forwardWorkbenchContextToRenderer(runtime, host),
   ]
@@ -514,6 +520,7 @@ export async function serveEngine(
         traffic.registerShell(peer, peer.role)
         run.registerShell(peer, peer.role)
         git.registerShell(peer, peer.role)
+        if (peer.client.kind === 'desktop' && peer.role.kind === 'main') drive.registerShell(peer)
         generation.registerShell(peer)
         consoleIpc.registerShell(peer, peer.role)
         browser.registerShell(peer, peer.role)
@@ -671,6 +678,7 @@ export async function serveEngine(
         traffic.releaseShell(peer)
         run.releaseShell(peer)
         git.releaseShell(peer)
+        drive.releaseShell(peer)
         generation.releaseShell(peer)
         consoleIpc.releaseShell(peer)
         browser.releaseShell(peer)
@@ -731,6 +739,7 @@ export async function serveEngine(
       traffic.close()
       run.close()
       git.close()
+      drive.close()
       generation.close()
       consoleIpc.close()
       await browser.close()

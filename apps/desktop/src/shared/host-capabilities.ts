@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 export const HostCapabilities = z.object({
+  drive: z.boolean(),
   embeddedEditor: z.boolean(),
   nativeBrowserViews: z.boolean(),
   streamedBrowser: z.boolean(),
@@ -13,6 +14,7 @@ export const HostCapabilities = z.object({
 export type HostCapabilities = z.infer<typeof HostCapabilities>
 
 export const DESKTOP_CAPABILITIES: HostCapabilities = {
+  drive: true,
   embeddedEditor: true,
   nativeBrowserViews: true,
   streamedBrowser: false,
@@ -23,6 +25,7 @@ export const DESKTOP_CAPABILITIES: HostCapabilities = {
 }
 
 export const EXTENSION_CAPABILITIES: HostCapabilities = {
+  drive: false,
   embeddedEditor: false,
   nativeBrowserViews: false,
   streamedBrowser: true,

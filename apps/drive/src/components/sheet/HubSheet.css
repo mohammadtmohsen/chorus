@@ -1,0 +1,155 @@
+.hub-sheet-root {
+  background: var(--color-background);
+  color: var(--color-textPrimary);
+}
+
+.hub-sheet-root .univer-toolbar,
+.hub-sheet-root [class*='-toolbar'],
+.hub-sheet-root [class*='-Toolbar'] {
+  background: var(--color-surface) !important;
+  border-bottom: 1px solid var(--color-border) !important;
+  color: var(--color-textPrimary) !important;
+}
+
+.hub-sheet-root [class*='formula-bar'],
+.hub-sheet-root [class*='FormulaBar'] {
+  background: var(--color-surface) !important;
+  color: var(--color-textPrimary) !important;
+  border-bottom: 1px solid var(--color-border) !important;
+}
+
+.hub-sheet-root [class*='sheet-bar'],
+.hub-sheet-root [class*='SheetBar'] {
+  background: var(--color-surface) !important;
+  color: var(--color-textSecondary) !important;
+  border-top: 1px solid var(--color-border) !important;
+}
+
+.hub-sheet-root canvas {
+  background: var(--color-background);
+}
+
+[class*='univer-popover'],
+[class*='univer-dropdown'],
+[class*='univer-menu'],
+[class*='univer-select'] {
+  background: var(--color-surface) !important;
+  color: var(--color-textPrimary) !important;
+  border: 1px solid var(--color-border) !important;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45) !important;
+}
+
+[class*='univer-popover'] button,
+[class*='univer-dropdown'] button,
+[class*='univer-menu'] button,
+.hub-sheet-root button {
+  color: var(--color-textPrimary) !important;
+}
+[class*='univer-popover'] button:hover,
+[class*='univer-dropdown'] button:hover,
+[class*='univer-menu'] button:hover,
+.hub-sheet-root button:hover {
+  background: var(--color-surfaceLight) !important;
+}
+
+.hub-sheet-root input,
+[class*='univer-popover'] input,
+[class*='univer-dropdown'] input {
+  background: var(--color-background) !important;
+  color: var(--color-textPrimary) !important;
+  border: 1px solid var(--color-border) !important;
+}
+
+html.univer-dark .hub-sheet-root,
+html.univer-dark [class*='univer-popover'],
+html.univer-dark [class*='univer-dropdown'],
+html.univer-dark [class*='univer-menu'],
+html.univer-dark [class*='univer-select'],
+html.univer-dark [class*='univer-tooltip'],
+html.univer-dark [class*='univer-context-menu'] {
+  background: var(--color-background) !important;
+  color: var(--color-textPrimary) !important;
+}
+
+html.univer-dark [role='tooltip'] {
+  background: var(--color-surface) !important;
+  background-color: var(--color-surface) !important;
+  color: #ffffff !important;
+  border: 1px solid var(--color-border) !important;
+}
+
+html.univer-dark [role='tooltip'] > div {
+  background: transparent !important;
+  background-color: transparent !important;
+  color: #ffffff !important;
+}
+
+html.univer-dark [role='tooltip'] > div:last-child {
+  background: var(--color-surface) !important;
+  background-color: var(--color-surface) !important;
+}
+
+html.univer-dark .hub-sheet-root [class*='univer-toolbar'],
+html.univer-dark .hub-sheet-root [class*='univer-formula-bar'],
+html.univer-dark .hub-sheet-root [class*='univer-sheet-bar'],
+html.univer-dark .hub-sheet-root [class*='univer-header'],
+html.univer-dark .hub-sheet-root [class*='univer-status-bar'],
+html.univer-dark .hub-sheet-root [class*='univer-app-bar'] {
+  background: var(--color-surface) !important;
+  border-color: var(--color-border) !important;
+  color: var(--color-textPrimary) !important;
+}
+
+html.univer-dark .univer-bg-gray-900,
+html.univer-dark .dark\:univer-bg-gray-900,
+html.univer-dark [class*='univer-bg-gray-9'],
+html.univer-dark [class*='dark\\:univer-bg-gray-9'] {
+  background-color: var(--color-background) !important;
+}
+html.univer-dark .univer-bg-gray-800,
+html.univer-dark .dark\:univer-bg-gray-800,
+html.univer-dark [class*='univer-bg-gray-8'],
+html.univer-dark [class*='dark\\:univer-bg-gray-8'] {
+  background-color: var(--color-surface) !important;
+}
+html.univer-dark .univer-bg-gray-700,
+html.univer-dark .dark\:univer-bg-gray-700,
+html.univer-dark [class*='univer-bg-gray-7'],
+html.univer-dark [class*='dark\\:univer-bg-gray-7'] {
+  background-color: var(--color-surfaceLight) !important;
+}
+html.univer-dark [class*='univer-border-gray-7'],
+html.univer-dark [class*='univer-border-gray-8'],
+html.univer-dark [class*='univer-border-gray-9'] {
+  border-color: var(--color-border) !important;
+}
+html.univer-dark [class*='univer-text-gray-3'],
+html.univer-dark [class*='univer-text-gray-4'] {
+  color: var(--color-textMuted) !important;
+}
+html.univer-dark [class*='univer-text-gray-1'],
+html.univer-dark [class*='univer-text-gray-2'] {
+  color: var(--color-textPrimary) !important;
+}
+
+html.univer-dark .hub-sheet-root canvas {
+  background: var(--color-background) !important;
+}
+
+html.univer-dark .hub-sheet-root [class*='univer-ribbon-tab'],
+html.univer-dark .hub-sheet-root [class*='univer-tab'],
+html.univer-dark .hub-sheet-root [role='tab'] {
+  color: var(--color-textPrimary) !important;
+  background: transparent !important;
+}
+html.univer-dark .hub-sheet-root [class*='univer-ribbon-tab'][aria-selected='true'],
+html.univer-dark .hub-sheet-root [class*='univer-tab'][aria-selected='true'],
+html.univer-dark .hub-sheet-root [class*='univer-ribbon-tab'][data-active='true'],
+html.univer-dark .hub-sheet-root [class*='univer-tab'][data-active='true'],
+html.univer-dark .hub-sheet-root [role='tab'][aria-selected='true'],
+html.univer-dark .hub-sheet-root [class*='univer-tab-active'],
+html.univer-dark .hub-sheet-root [class*='univer-ribbon-tab-active'] {
+  background: var(--color-surfaceLight) !important;
+  color: var(--color-textPrimary) !important;
+  border-bottom: 2px solid var(--color-primary) !important;
+}

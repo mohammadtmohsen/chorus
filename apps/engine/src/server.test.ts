@@ -21,6 +21,7 @@ import {
   ServerMessage,
   type ClientMessage,
   type EngineDescriptor,
+  type Hello,
 } from './protocol.js'
 
 class Client {
@@ -40,7 +41,11 @@ class Client {
     workspace = 'workspace-one',
     build = descriptor.build,
     token = descriptor.token,
-    cold = false
+    cold = false,
+    identity: Pick<Hello, 'client' | 'role'> = {
+      client: { kind: 'vscode' },
+      role: { kind: 'main' },
+    }
   ) {
     this.socket = createConnection(descriptor.socketPath)
     this.welcome = new Promise((resolve, reject) => {
@@ -77,8 +82,8 @@ class Client {
             protocol: PROTOCOL_VERSION,
             build,
             appVersion: descriptor.appVersion,
-            client: { kind: 'vscode' },
-            role: { kind: 'main' },
+            client: identity.client,
+            role: identity.role,
             clientId: id,
             workspaceKey: workspace,
             workspaceFolders: [],
@@ -171,6 +176,85 @@ const session = (conversationId: string, adapter = claude) =>
   )
 
 describe('engine socket and runtime', () => {
+  it('persists Drive person mutations and broadcasts once per peer without advancing the conversation log', async () => {
+    const desktop = new Client(
+      engine.descriptor,
+      randomUUID(),
+      'drive-main',
+      engine.descriptor.build,
+      engine.descriptor.token,
+      false,
+      {
+        client: { kind: 'desktop', electronVersion: 'test', chromeVersion: 'test' },
+        role: { kind: 'main' },
+      }
+    )
+    clients.push(desktop)
+    await desktop.welcome
+    const vscode = await connect()
+    const before = engine.runtime.store.lastSeq()
+    const created = engine.runtime.drive.call(
+      'createFolder',
+      { parentId: null, name: 'Persisted Drive folder' },
+      { kind: 'person' }
+    )
+    if (!created.ok) throw new Error(created.message)
+    await Promise.all([
+      desktop.invoke('drive:resolve', { kind: 'file', id: 'missing' }),
+      vscode.invoke('project:list', {}),
+    ])
+    for (const client of [desktop, vscode]) {
+      const changed = client.received.filter(
+        (message) => message.kind === 'push' && message.channel === 'drive:changed'
+      )
+      expect(changed).toHaveLength(1)
+      expect(changed[0]).toMatchObject({
+        payload: { type: 'drive.folder.created', data: created.value },
+      })
+    }
+    expect(engine.runtime.store.lastSeq()).toBe(before)
+    await desktop.close()
+    await vscode.close()
+    await engine.close()
+    engine = await serveEngine({
+      dataDirectory: directory,
+      build: 'drive-reopened',
+      adapters: new Map<AgentId, AgentAdapter>([
+        ['claude', new FakeAdapter({ id: 'claude' })],
+        ['codex', new FakeAdapter({ id: 'codex' })],
+      ]),
+    })
+    const restored = engine.runtime.drive.call('listAllFolders', {}, { kind: 'person' })
+    expect(restored).toMatchObject({ ok: true, value: [created.value] })
+    expect(engine.runtime.store.lastSeq()).toBe(before)
+  })
+
+  it('refuses page Drive calls and path resolution from VS Code and detached desktop peers', async () => {
+    const vscode = await connect()
+    const detached = new Client(
+      engine.descriptor,
+      randomUUID(),
+      'drive-detached',
+      engine.descriptor.build,
+      engine.descriptor.token,
+      false,
+      {
+        client: { kind: 'desktop', electronVersion: 'test', chromeVersion: 'test' },
+        role: { kind: 'detached', projectId: 'project' },
+      }
+    )
+    clients.push(detached)
+    await detached.welcome
+    for (const client of [vscode, detached]) {
+      await expect(client.invoke('drive:resolve', { kind: 'file', id: 'missing' })).rejects.toThrow(
+        'drive-caller-refused'
+      )
+      await expect(
+        client.invoke('drive:call', { method: 'listAllFolders', args: {} })
+      ).rejects.toThrow('drive-caller-refused')
+    }
+  })
+
   it('routes editor reports and snapshots by project rather than the window workspace', async () => {
     const client = await connect()
     const a = await room(client, 'alpha')

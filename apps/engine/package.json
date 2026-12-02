@@ -13,6 +13,8 @@
     "@chorus/adapter-codex": "workspace:*",
     "@chorus/agent-protocol": "workspace:*",
     "@chorus/event-store": "workspace:*",
+    "@chorus/drive-protocol": "workspace:*",
+    "@chorus/drive-store": "workspace:*",
     "@chorus/orchestrator": "workspace:*",
     "@chorus/shared": "workspace:*",
     "@chorus/workspace": "workspace:*",

@@ -92,8 +92,12 @@ const recording =
 describe('registering report_progress', () => {
   it('adds the chorus_progress namespace when the session has a reporter', async () => {
     const { adapter, connections } = fakeCodex()
-    await adapter.start({ ...BASE, progress: recording([]) })
-    expect(namespaces(connections[0])).toEqual(['chorus_progress'])
+    await adapter.start({
+      ...BASE,
+      progress: recording([]),
+      drive: { read: () => ({ ok: false, code: 'internal', message: 'Unavailable' }) },
+    })
+    expect(namespaces(connections[0])).toEqual(['chorus_progress', 'chorus_drive'])
     const tools = (requests(connections[0], 'thread/start')[0]?.['dynamicTools'] as Message[])[0]
     expect((tools?.['tools'] as Message[]).map((tool) => tool['name'])).toEqual(['report_progress'])
   })

@@ -1,3 +1,11 @@
+import {
+  DRIVE_CALL_CHANNEL,
+  DRIVE_CHANGED_CHANNEL,
+  DRIVE_RESOLVE_CHANNEL,
+} from '@chorus/drive-protocol'
+import type { DriveEvent, DriveResolveResult } from '@chorus/drive-protocol'
+import { DriveSurfaces } from './drive-surface.js'
+import { serveDrive } from './drive-scheme.js'
 import { electronBrowserSource, electronBrowserSourceOf } from './electron-browser-source.js'
 import { electronBrowserPort, electronBrowserDownloads } from './electron-browser-port.js'
 import { electronIpcRegistrar, electronShellClient } from './electron-shell-client.js'
@@ -59,7 +67,7 @@ import { BrowserVault } from './browser-vault.js'
 import { isShellSender, registerShellWindow } from './shell-windows.js'
 import { registerToastWindow, registerToastWindowHandlers } from './toast-windows.js'
 import { createLogger } from './logging.js'
-import { registerNoteImageScheme, serveNoteImages } from './note-images.js'
+import { registerChorusSchemes, serveNoteImages } from './note-images.js'
 import { createQuitGate } from './quit-gate.js'
 import { installMenu } from './menu.js'
 import { readSettings } from './settings.js'
@@ -89,6 +97,7 @@ import { adoptShellPath } from './which.js'
 
 const devServerUrl = process.env['ELECTRON_RENDERER_URL']
 
+let driveSurfaces: DriveSurfaces | null = null
 let browserIpc: BrowserIpc | null = null
 let browserConsoles: BrowserConsoles | null = null
 let consoleIpc: ConsoleIpc | null = null
@@ -252,6 +261,10 @@ function connectWindow(window: BrowserWindow, role: WindowRole): EngineWindow {
   engineWindows.set(window.webContents, entry)
   client.setHostHandler((method, params) => answerEngineHostCall(role, method, params))
   client.onPush((channel, payload) => {
+    if (channel === DRIVE_CHANGED_CHANNEL) {
+      if (entry.role.kind === 'main') driveSurfaces?.changed(payload as DriveEvent)
+      return
+    }
     if (channel === GIT_REVIEW_PUSH_CHANNEL) {
       const state = GitReviewEnvelope.safeParse(payload)
       if (state.success) publishWorkbenchReview(window.webContents, state.data)
@@ -457,10 +470,10 @@ let mainLog: ReturnType<typeof createLogger> | null = null
 
 /*
  * Before ready, because Electron only accepts scheme privileges before then and
- * throws afterwards. Nothing is served yet — this is the declaration, and
- * `serveNoteImages` below is the handler.
+ * throws afterwards. This declares both Chorus schemes; their note-image and
+ * Drive-partition handlers are installed after ready.
  */
-registerNoteImageScheme()
+registerChorusSchemes()
 
 if (process.platform === 'win32') app.setAppUserModelId('dev.chorus.desktop')
 
@@ -619,6 +632,20 @@ void app.whenReady().then(async () => {
       executable: process.execPath,
       shipped,
     })
+  driveSurfaces = new DriveSurfaces({
+    mainWindow: () => mainWindow,
+    preloadPath: join(__dirname, '../preload/drive.js'),
+    dataDirectory: userData,
+    downloadDirectory: () => app.getPath('downloads'),
+    call: (request) => activeClient().invoke(DRIVE_CALL_CHANNEL, request),
+  })
+  serveDrive(driveSurfaces.session, {
+    root: app.isPackaged
+      ? join(process.resourcesPath, 'drive')
+      : join(app.getAppPath(), '..', 'drive', 'dist'),
+    resolve: async (request) =>
+      (await activeClient().invoke(DRIVE_RESOLVE_CHANNEL, request)) as DriveResolveResult,
+  })
   registerIpcHandlers(clientFor)
   ipcMain.on(SHELL_PRESENCE_CHANNEL, (event, raw: unknown) => {
     if (!isShellSender(event)) return
@@ -954,6 +981,8 @@ app.on('window-all-closed', () => {
  * reveal and `index.ts` cannot be unit tested.
  */
 async function shutDownEverything(): Promise<void> {
+  driveSurfaces?.close()
+  driveSurfaces = null
   for (const entry of engineWindows.values()) entry.client.dispose()
   engineWindows.clear()
   setWorkbenchContextSink(null)

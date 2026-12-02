@@ -82,6 +82,8 @@ files:
 npmRebuild: false
 
 extraResources:
+  - from: ../drive/dist
+    to: drive
   # The remote extension host, so a first launch does not need the network.
   #
   # Staged by `beforePack` (`build/stage-reh.cjs`), which is handed the target

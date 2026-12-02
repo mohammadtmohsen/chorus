@@ -1,3 +1,4 @@
+import type { DriveShellApi } from './drive-ipc.js'
 import { HostCapabilities } from './host-capabilities.js'
 import {
   ActorSchema,
@@ -2553,7 +2554,15 @@ export function isIpcChannel(value: string): value is IpcChannel {
  * validates `event.sender`. The shape belongs beside the channels it names.
  */
 export interface ChorusApi
-  extends WorkbenchShellApi, DetachedWindowApi, TrafficApi, RunApi, GitApi, BrowserApi, ConsoleApi {
+  extends
+    WorkbenchShellApi,
+    DetachedWindowApi,
+    TrafficApi,
+    RunApi,
+    GitApi,
+    BrowserApi,
+    ConsoleApi,
+    DriveShellApi {
   readonly getAppInfo: () => Promise<AppInfo>
   /** Asks; the answer arrives on `onLimits`. */
   readonly refreshLimits: () => Promise<{ ok: true }>

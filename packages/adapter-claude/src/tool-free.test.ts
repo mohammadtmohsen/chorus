@@ -18,6 +18,10 @@ const BASE: SessionOpts = {
     read: () => EMPTY_CONVERSATION_NOTE,
     write: () => ({ status: 'saved', note: EMPTY_CONVERSATION_NOTE }),
   },
+  drive: {
+    read: () => ({ ok: false, code: 'internal', message: 'Unavailable' }),
+    write: () => ({ ok: false, code: 'internal', message: 'Unavailable' }),
+  },
 }
 
 function harness(id: 'claude' | 'deepseek' = 'claude') {
@@ -100,6 +104,8 @@ describe('tool-free auxiliary sessions', () => {
         'mcp__chorus_progress__report_progress',
         'mcp__chorus_note__read_note',
         'mcp__chorus_note__write_note',
+        'mcp__chorus_drive__read_file',
+        'mcp__chorus_drive__write_file',
         'mcp__external__write',
       ]) {
         expect(await ask(target.options(), name), name).toMatchObject({ behavior: 'deny' })
@@ -138,6 +144,7 @@ describe('tool-free auxiliary sessions', () => {
         'chorus_project',
         'chorus_progress',
         'chorus_note',
+        'chorus_drive',
       ])
       expect(target.options().hooks?.PostCompact).toBeDefined()
 
@@ -148,6 +155,7 @@ describe('tool-free auxiliary sessions', () => {
         'chorus_transcript',
         'chorus_project',
         'chorus_note',
+        'chorus_drive',
       ])
       expect(await ask(target.options(), 'Read')).toMatchObject({ behavior: 'allow' })
       expect(await ask(target.options(), 'Write')).toMatchObject({ behavior: 'deny' })

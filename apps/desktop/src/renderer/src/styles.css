@@ -15573,3 +15573,11 @@ svg.web-tab-icon {
 .composer-note[data-attention='true'] {
   color: var(--danger);
 }
+
+.drive-stage {
+  position: absolute;
+  z-index: 4;
+  inset: 3px;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}

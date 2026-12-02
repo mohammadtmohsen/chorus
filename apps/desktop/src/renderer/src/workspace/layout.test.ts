@@ -146,6 +146,19 @@ describe('web tab placement and coverage', () => {
     ).toBe('top-right')
   })
 
+  it('keeps detached reports while Drive covers conversations and restores local visibility when closed', () => {
+    const state = {
+      ...onePane('project'),
+      conversationGroups: { project: arrangement(leaf('group'), [box('group', 'conversation')]) },
+      driveOpen: true,
+    }
+    expect([...onScreenConversations(state, ['detached'])]).toEqual(['detached'])
+    expect([...onScreenConversations({ ...state, driveOpen: false }, ['detached'])]).toEqual([
+      'detached',
+      'conversation',
+    ])
+  })
+
   it('keeps detached reports and excludes covered pane conversations', () => {
     const state: WorkspaceSnapshot = {
       ...onePane('project'),

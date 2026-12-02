@@ -19,6 +19,7 @@
     "clean": "node ../../scripts/rm.mjs dist *.tsbuildinfo"
   },
   "dependencies": {
+    "@chorus/drive-protocol": "workspace:*",
     "@chorus/shared": "workspace:*",
     "zod": "^4.4.3"
   }
