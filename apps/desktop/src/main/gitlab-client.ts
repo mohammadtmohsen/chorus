@@ -49,6 +49,8 @@ const PAGE = 100
 const TTL_MS = 60_000
 const DETAIL_LIMIT = 40
 const DETAIL_CONCURRENCY = 4
+const FACTS_BATCH_SIZE = 3
+const FACTS_PEOPLE_LIMIT = 10
 const DIFF_FALLBACK_STATUSES = new Set([400, 403, 404, 409])
 
 interface CacheEntry {
@@ -390,6 +392,60 @@ const DIFF_STATS_QUERY = `query($path: ID!, $iids: [String!]) {
   }
 }`
 
+const MR_FACTS_QUERY = `query($path: ID!, $iids: [String!]) {
+  project(fullPath: $path) {
+    mergeRequests(iids: $iids, first: ${String(FACTS_BATCH_SIZE)}) {
+      nodes {
+        iid approved approvalsLeft
+        approvedBy(first: ${String(FACTS_PEOPLE_LIMIT)}) {
+          nodes { username name }
+          pageInfo { hasNextPage }
+        }
+        reviewers(first: ${String(FACTS_PEOPLE_LIMIT)}) {
+          nodes { username name }
+          pageInfo { hasNextPage }
+        }
+        resolvableDiscussionsCount resolvedDiscussionsCount
+        conflicts shouldBeRebased mergeableDiscussionsState
+      }
+    }
+  }
+}`
+
+const FactsPeople = z.object({
+  nodes: z.array(Person).nullable(),
+  pageInfo: z.object({ hasNextPage: z.boolean() }),
+})
+
+const MrFactsNode = z
+  .object({
+    iid: z.string().regex(/^[1-9]\d*$/),
+    approved: z.boolean(),
+    approvalsLeft: z.number().int().nonnegative().nullable(),
+    approvedBy: FactsPeople.nullable(),
+    reviewers: FactsPeople.nullable(),
+    resolvableDiscussionsCount: z.number().int().nonnegative().nullable(),
+    resolvedDiscussionsCount: z.number().int().nonnegative().nullable(),
+    conflicts: z.boolean(),
+    shouldBeRebased: z.boolean(),
+    mergeableDiscussionsState: z.boolean().nullable(),
+  })
+  .nullable()
+  .catch(null)
+
+const MrFactsReply = z.object({
+  data: z
+    .object({
+      project: z
+        .object({
+          mergeRequests: z.object({ nodes: z.array(MrFactsNode).nullable() }).nullable(),
+        })
+        .nullable(),
+    })
+    .nullable(),
+  errors: z.array(z.unknown()).max(0).optional(),
+})
+
 const DiffStatsReply = z.object({
   data: z
     .object({
@@ -423,6 +479,7 @@ export interface GitLabReviewFile {
 export interface GitLabReviewSnapshot {
   readonly mr: GitReviewReady['mr']
   readonly version: ReviewVersion
+  readonly notes: number
   readonly pipeline: MrRow['pipeline']
   readonly approvals: GitReviewReady['approvals']
   readonly files: GitLabReviewFile[]
@@ -529,7 +586,7 @@ interface AccountClient {
 }
 
 interface Requests {
-  rows: Omit<MrRow, 'elsewhere' | 'updatedSinceReview'>[]
+  rows: Omit<MrRow, 'elsewhere' | 'reviewed'>[]
   complete: boolean
   username: string
   protectedBranches: string[]
@@ -874,6 +931,7 @@ export class GitLabDirectory implements GitProviderPort {
             fork: mr.source_project_id !== mr.target_project_id,
           },
           version,
+          notes: mr.user_notes_count,
           pipeline: pipelineOf(mr.head_pipeline),
           approvals: approvals.ok
             ? {
@@ -929,6 +987,12 @@ export class GitLabDirectory implements GitProviderPort {
       location.path,
       visible.map((item) => item.iid)
     )
+    const factsRead = this.requestFacts(
+      location,
+      account,
+      project,
+      visible.map((item) => item.iid)
+    )
     const pipelines = new Map<number, z.infer<typeof MrDetail>['head_pipeline']>()
     let fetchedAt = listed.fetchedAt
     for (let start = 0; start < visible.length; start += DETAIL_CONCURRENCY) {
@@ -950,34 +1014,33 @@ export class GitLabDirectory implements GitProviderPort {
       }
       if (failed) break
     }
-    const [stats, branches] = await Promise.all([statsRead, branchesRead])
+    const [stats, branches, facts] = await Promise.all([statsRead, branchesRead, factsRead])
     const statsChanged = this.changed(location.host, account)
     if (statsChanged !== null) return statsChanged
     const branchItems = branches.ok ? branches.value.items : []
     const username = user.value.username
-    const rows: Omit<MrRow, 'elsewhere' | 'updatedSinceReview'>[] = listed.value.items.map(
-      (item) => {
-        const pipeline = pipelines.get(item.iid)
-        return {
-          iid: item.iid,
-          title: item.title,
-          webUrl: item.web_url,
-          draft: item.draft,
-          labels: labelsOf(item.labels),
-          author: item.author,
-          sourceBranch: item.source_branch,
-          targetBranch: item.target_branch,
-          sha: item.sha ?? '',
-          fork: item.source_project_id !== item.target_project_id,
-          createdAt: Date.parse(item.created_at),
-          updatedAt: Date.parse(item.updated_at),
-          notes: item.user_notes_count,
-          unresolved: !item.blocking_discussions_resolved,
-          diff: stats.get(item.iid) ?? null,
-          pipeline: pipeline === undefined || pipeline === null ? null : pipelineOf(pipeline),
-        }
+    const rows: Omit<MrRow, 'elsewhere' | 'reviewed'>[] = listed.value.items.map((item) => {
+      const pipeline = pipelines.get(item.iid)
+      return {
+        iid: item.iid,
+        title: item.title,
+        webUrl: item.web_url,
+        draft: item.draft,
+        labels: labelsOf(item.labels),
+        author: item.author,
+        sourceBranch: item.source_branch,
+        targetBranch: item.target_branch,
+        sha: item.sha ?? '',
+        fork: item.source_project_id !== item.target_project_id,
+        createdAt: Date.parse(item.created_at),
+        updatedAt: Date.parse(item.updated_at),
+        notes: item.user_notes_count,
+        unresolved: !item.blocking_discussions_resolved,
+        diff: stats.get(item.iid) ?? null,
+        facts: facts.get(item.iid) ?? null,
+        pipeline: pipeline === undefined || pipeline === null ? null : pipelineOf(pipeline),
       }
-    )
+    })
     rows.sort((a, b) => b.createdAt - a.createdAt || b.updatedAt - a.updatedAt)
     return {
       ok: true,
@@ -1024,6 +1087,54 @@ export class GitLabDirectory implements GitProviderPort {
       return result
     })
     return account.user
+  }
+
+  private async requestFacts(
+    location: RemoteLocation,
+    account: AccountClient,
+    project: string,
+    iids: readonly number[]
+  ): Promise<Map<number, NonNullable<MrRow['facts']>>> {
+    const facts = new Map<number, NonNullable<MrRow['facts']>>()
+    const groupSize = FACTS_BATCH_SIZE * DETAIL_CONCURRENCY
+    for (let start = 0; start < iids.length; start += groupSize) {
+      const batches: number[][] = []
+      const end = Math.min(start + groupSize, iids.length)
+      for (let offset = start; offset < end; offset += FACTS_BATCH_SIZE) {
+        batches.push(iids.slice(offset, offset + FACTS_BATCH_SIZE))
+      }
+      const results = await Promise.all(
+        batches.map((batch) =>
+          account.client.graphql(
+            project,
+            MR_FACTS_QUERY,
+            { path: location.path, iids: batch.map(String) },
+            MrFactsReply,
+            TTL_MS
+          )
+        )
+      )
+      if (this.changed(location.host, account) !== null) return new Map()
+      for (const result of results) {
+        if (!result.ok) continue
+        for (const node of result.value.data?.project?.mergeRequests?.nodes ?? []) {
+          if (
+            node === null ||
+            node.approvedBy?.pageInfo.hasNextPage === true ||
+            node.reviewers?.pageInfo.hasNextPage === true
+          ) {
+            continue
+          }
+          const { iid, approvedBy, reviewers, ...rest } = node
+          facts.set(Number(iid), {
+            ...rest,
+            approvedBy: approvedBy?.nodes ?? null,
+            reviewers: reviewers?.nodes ?? null,
+          })
+        }
+      }
+    }
+    return facts
   }
 
   private async diffStats(

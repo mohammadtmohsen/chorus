@@ -558,6 +558,36 @@ export function GitPanel(props: {
                   {requests.rows.map((row) => {
                     const created = formatGitRequestTime(row.createdAt, now, 'Created')
                     const updated = formatGitRequestTime(row.updatedAt, now)
+                    const facts = row.facts
+                    const resolvable = facts?.resolvableDiscussionsCount ?? null
+                    const resolved = facts?.resolvedDiscussionsCount ?? null
+                    const unresolved =
+                      resolvable === null || resolved === null
+                        ? null
+                        : Math.max(0, resolvable - resolved)
+                    const newNotes = row.reviewed?.newNotes ?? 0
+                    const notes = [t('git.notes', { count: row.notes })]
+                    if (unresolved !== null && unresolved > 0) {
+                      notes.push(t('git.notesUnresolved', { count: unresolved }))
+                    }
+                    if (newNotes > 0) notes.push(t('git.notesNew', { count: newNotes }))
+                    const reviewed =
+                      row.reviewed === null
+                        ? null
+                        : formatGitRequestTime(
+                            row.reviewed.at,
+                            now,
+                            row.reviewed.newCommits ? 'CommitsSinceReview' : 'Reviewed'
+                          )
+                    const approvedBy = facts?.approvedBy ?? []
+                    const reviewers = facts?.reviewers ?? []
+                    const youApproved = approvedBy.some(
+                      (person) => person.username === requests.username
+                    )
+                    const reviewRequested = reviewers.some(
+                      (person) => person.username === requests.username
+                    )
+                    const approvalsLeft = facts?.approvalsLeft ?? 0
                     const pipelineStatus = row.pipeline?.status ?? 'unknown'
                     const status = PIPELINE_STATUSES.has(pipelineStatus)
                       ? pipelineStatus
@@ -621,16 +651,21 @@ export function GitPanel(props: {
                           >
                             {t(updated.key, updated.values)}
                           </span>
-                          <span className="git-pipeline" data-status={status}>
-                            <span className="git-pipeline-dot" aria-hidden="true" />
-                            {t(`git.pipeline.${status}`)}
-                          </span>
-                          {row.unresolved && (
+                          {row.pipeline !== null && (
+                            <span className="git-pipeline" data-status={status}>
+                              <span className="git-pipeline-dot" aria-hidden="true" />
+                              {t(`git.pipeline.${status}`)}
+                            </span>
+                          )}
+                          {unresolved === null && row.unresolved && (
                             <span className="git-request-unresolved">{t('git.unresolved')}</span>
                           )}
-                          <span className="git-request-notes">
-                            {t('git.notes', { count: row.notes })}
+                          <span className="git-request-notes" data-new={newNotes > 0}>
+                            {notes.join(t('git.cardSeparator'))}
                           </span>
+                          {!row.fork && state.branch === row.sourceBranch && (
+                            <span className="git-request-current">{t('git.currentBranch')}</span>
+                          )}
                           {row.diff !== null && (
                             <span className="git-request-diff">
                               <span className="git-request-added">
@@ -642,9 +677,63 @@ export function GitPanel(props: {
                               <span>{t('git.changedFiles', { count: row.diff.files })}</span>
                             </span>
                           )}
-                          {row.updatedSinceReview && (
-                            <span className="git-updated">{t('git.updatedSinceReview')}</span>
+                        </div>
+                        {(approvedBy.length > 0 || approvalsLeft > 0) && (
+                          <div className="git-row-line git-request-approvals">
+                            {approvedBy.length > 0 && (
+                              <span>
+                                {youApproved
+                                  ? t('git.youApproved')
+                                  : t('git.approvedBy', {
+                                      names: approvedBy
+                                        .map((person) => person.name)
+                                        .join(t('git.peopleSeparator')),
+                                    })}
+                              </span>
+                            )}
+                            {approvalsLeft > 0 && (
+                              <span>{t('git.approvalsLeft', { count: approvalsLeft })}</span>
+                            )}
+                          </div>
+                        )}
+                        {reviewers.length > 0 && (
+                          <div className="git-row-line git-request-reviewers">
+                            <span>
+                              {t('git.reviewers', {
+                                names: reviewers
+                                  .map((person) => person.name)
+                                  .join(t('git.peopleSeparator')),
+                              })}
+                            </span>
+                            {reviewRequested && (
+                              <span className="git-request-review-requested">
+                                {t('git.reviewRequestedFromYou')}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        {facts !== null &&
+                          (facts.conflicts ||
+                            facts.shouldBeRebased ||
+                            facts.mergeableDiscussionsState === false) && (
+                            <div className="git-row-line git-request-blockers">
+                              {facts.conflicts && <span>{t('git.conflicts')}</span>}
+                              {facts.shouldBeRebased && <span>{t('git.needsRebase')}</span>}
+                              {facts.mergeableDiscussionsState === false && (
+                                <span>{t('git.threadsMustBeResolved')}</span>
+                              )}
+                            </div>
                           )}
+                        {row.reviewed !== null && reviewed !== null && (
+                          <div
+                            className="git-request-review-flag"
+                            data-new-commits={row.reviewed.newCommits}
+                            title={formatGitTime(row.reviewed.at)}
+                          >
+                            {t(reviewed.key, reviewed.values)}
+                          </div>
+                        )}
+                        <div className="git-row-line">
                           <div className="git-row-actions">
                             <button
                               type="button"

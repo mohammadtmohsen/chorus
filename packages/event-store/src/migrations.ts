@@ -751,6 +751,14 @@ export const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE conversations ADD COLUMN suggested_title TEXT;
     `,
   },
+  {
+    version: 27,
+    name: 'review-remembers-the-comments-seen',
+    up: `
+      ALTER TABLE review_seen ADD COLUMN notes_seen INTEGER
+        CHECK (notes_seen IS NULL OR notes_seen >= 0);
+    `,
+  },
 ]
 
 export interface MigrationResult {

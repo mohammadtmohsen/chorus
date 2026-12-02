@@ -42,7 +42,26 @@ export const MrRow = z.object({
   updatedAt: z.number().int(),
   notes: z.number().int().nonnegative(),
   unresolved: z.boolean(),
-  updatedSinceReview: z.boolean(),
+  reviewed: z
+    .object({
+      at: z.number().int(),
+      newCommits: z.boolean(),
+      newNotes: z.number().int().nonnegative().nullable(),
+    })
+    .nullable(),
+  facts: z
+    .object({
+      approved: z.boolean(),
+      approvalsLeft: z.number().int().nonnegative().nullable(),
+      approvedBy: z.array(z.object({ username: z.string(), name: z.string() })).nullable(),
+      reviewers: z.array(z.object({ username: z.string(), name: z.string() })).nullable(),
+      resolvableDiscussionsCount: z.number().int().nonnegative().nullable(),
+      resolvedDiscussionsCount: z.number().int().nonnegative().nullable(),
+      conflicts: z.boolean(),
+      shouldBeRebased: z.boolean(),
+      mergeableDiscussionsState: z.boolean().nullable(),
+    })
+    .nullable(),
   diff: z
     .object({
       added: z.number().int().nonnegative(),
@@ -385,7 +404,7 @@ export function formatGitTime(timestamp: number): string {
 export function formatGitRequestTime(
   timestamp: number,
   now: number,
-  label: 'Updated' | 'Created' = 'Updated'
+  label: 'Updated' | 'Created' | 'Reviewed' | 'CommitsSinceReview' = 'Updated'
 ): { readonly key: string; readonly values: { readonly count?: number; readonly time?: string } } {
   const prefix = `git.request${label}`
   const minutes = Math.floor(Math.max(0, now - timestamp) / 60_000)

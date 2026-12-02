@@ -129,6 +129,7 @@ function snapshot(overrides: Partial<GitLabReviewSnapshot> = {}): GitLabReviewSn
       fork: false,
     },
     version: VERSION,
+    notes: 4,
     pipeline: null,
     approvals: {
       approved: false,
@@ -306,6 +307,7 @@ describe('Git box seen reviews', () => {
       versionId: VERSION.id,
       headSha: VERSION.headSha,
       seenAt: NOW,
+      notesSeen: 4,
     })
 
     await expect(service.review(project.id, KEY.iid)).resolves.toMatchObject({
@@ -334,6 +336,7 @@ describe('Git box seen reviews', () => {
       versionId: next.id,
       headSha: next.headSha,
       seenAt: NOW,
+      notesSeen: 4,
     })
     const setSeen = vi.spyOn(marks, 'setSeen')
     expect(service.activeReview(project.id).review?.updatedSinceReview).toBe(true)
@@ -356,6 +359,7 @@ describe('Git box seen reviews', () => {
       versionId: VERSION.id,
       headSha: VERSION.headSha,
       seenAt: NOW,
+      notesSeen: 4,
     })
   })
 
@@ -485,6 +489,7 @@ describe('the active review', () => {
       versionId: VERSION.id,
       headSha: VERSION.headSha,
       seenAt: NOW,
+      notesSeen: 4,
     })
     expect(setSeen).toHaveBeenCalledTimes(1)
   })
@@ -586,7 +591,7 @@ describe('Git box review writes', () => {
     const listener = vi.fn<(state: GitReviewEnvelope) => void>()
     service.subscribe(listener)
     writeReview.mockImplementationOnce(() => {
-      current = { ...current, mr: { ...current.mr, title: 'After write' } }
+      current = { ...current, notes: 5, mr: { ...current.mr, title: 'After write' } }
       return Promise.resolve({ ok: true, value: {}, fetchedAt: NOW })
     })
     await expect(invoke(kind)).resolves.toEqual({ failure: null, retryAt: null, error: null })
@@ -617,6 +622,12 @@ describe('Git box review writes', () => {
       approve: { method: 'POST', suffix: '/approve', body: { sha: VERSION.headSha } },
       unapprove: { method: 'POST', suffix: '/unapprove', body: {} },
     } as const
+    expect(marks.readSeen(KEY)).toEqual({
+      versionId: VERSION.id,
+      headSha: VERSION.headSha,
+      seenAt: NOW,
+      notesSeen: 5,
+    })
     const expected = writes[kind]
     expect(writeReview).toHaveBeenCalledExactlyOnceWith(
       { host: KEY.host, path: KEY.project },
@@ -743,7 +754,7 @@ describe('Git box review writes', () => {
     const listener = vi.fn<(state: GitReviewEnvelope) => void>()
     service.subscribe(listener)
     writeReview.mockImplementationOnce(() => {
-      current = { ...current, version: { ...VERSION, id: VERSION.id + 1 } }
+      current = { ...current, notes: 5, version: { ...VERSION, id: VERSION.id + 1 } }
       return Promise.resolve({ ok: true, value: {}, fetchedAt: NOW })
     })
     await expect(invoke(kind)).resolves.toEqual({
@@ -754,6 +765,7 @@ describe('Git box review writes', () => {
     expect(service.activeReview(project.id)).toEqual(held)
     expect(listener).not.toHaveBeenCalled()
     expect(writeReview).toHaveBeenCalledTimes(1)
+    expect(marks.readSeen(KEY)?.notesSeen).toBe(4)
   })
 
   it.each(kinds)('keeps accepted %s successful after a failed refresh', async (kind) => {
@@ -776,6 +788,7 @@ describe('Git box review writes', () => {
     expect(service.activeReview(project.id)).toEqual(held)
     expect(listener).not.toHaveBeenCalled()
     expect(writeReview).toHaveBeenCalledTimes(1)
+    expect(marks.readSeen(KEY)?.notesSeen).toBe(4)
   })
 
   it('keeps an accepted comment successful while GitLab prepares the review', async () => {
@@ -1789,5 +1802,75 @@ describe('Git box checkout freshness', () => {
       target: { kind: 'detach', sha: VERSION.headSha },
     })
     expect(workspace.fastForward).not.toHaveBeenCalled()
+  })
+})
+
+describe('Git box MR card review flags', () => {
+  it.each([
+    { notesSeen: 4, notes: 7, head: VERSION.headSha, newNotes: 3, newCommits: false },
+    { notesSeen: 4, notes: 2, head: VERSION.headSha, newNotes: 0, newCommits: false },
+    { notesSeen: null, notes: 7, head: 'd'.repeat(40), newNotes: null, newCommits: true },
+    { notesSeen: 0, notes: 2, head: 'd'.repeat(40), newNotes: 2, newCommits: true },
+  ])('compares notes and the source head against the saved review: %o', async (entry) => {
+    marks.setSeen(KEY, VERSION.id, VERSION.headSha, NOW - 100, entry.notesSeen)
+    vi.spyOn(directory, 'requests').mockResolvedValue({
+      ok: true,
+      fetchedAt: NOW,
+      value: {
+        rows: [
+          {
+            ...current.mr,
+            draft: false,
+            sha: entry.head,
+            createdAt: 0,
+            updatedAt: NOW,
+            notes: entry.notes,
+            unresolved: false,
+            diff: null,
+            facts: null,
+            pipeline: null,
+          },
+        ],
+        complete: true,
+        username: 'me',
+        protectedBranches: [],
+        defaultBranch: 'main',
+      },
+    })
+    const result = await service.requests(project.id)
+    expect(result.rows[0]?.reviewed).toEqual({
+      at: NOW - 100,
+      newCommits: entry.newCommits,
+      newNotes: entry.newNotes,
+    })
+  })
+
+  it('leaves an MR with no saved review unflagged', async () => {
+    vi.spyOn(directory, 'requests').mockResolvedValue({
+      ok: true,
+      fetchedAt: NOW,
+      value: {
+        rows: [
+          {
+            ...current.mr,
+            draft: false,
+            sha: VERSION.headSha,
+            createdAt: 0,
+            updatedAt: NOW,
+            notes: 4,
+            unresolved: false,
+            diff: null,
+            facts: null,
+            pipeline: null,
+          },
+        ],
+        complete: true,
+        username: 'me',
+        protectedBranches: [],
+        defaultBranch: 'main',
+      },
+    })
+    expect((await service.requests(project.id)).rows[0]?.reviewed).toBeNull()
+    expect(marks.readSeen(KEY)).toBeNull()
   })
 })

@@ -14031,7 +14031,10 @@ html.continuous-row .zoom-badge {
 }
 
 .git-request-badge,
-.git-request-draft {
+.git-request-draft,
+.git-request-notes,
+.git-request-current,
+.git-request-review-requested {
   padding: 0 var(--step);
   border: 1px solid var(--border-strong);
   border-radius: 4px;
@@ -14045,8 +14048,41 @@ html.continuous-row .zoom-badge {
   font-size: 11px;
 }
 
-.git-request-unresolved {
+.git-request-notes {
+  background: var(--bg-surface);
+}
+
+.git-request-notes[data-new='true'],
+.git-request-current,
+.git-request-review-requested {
+  border-color: var(--accent-text);
+  color: var(--accent-text);
+}
+
+.git-request-approvals,
+.git-request-reviewers {
+  color: var(--text-secondary);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.git-request-unresolved,
+.git-request-blockers {
   color: var(--danger);
+}
+
+.git-request-blockers {
+  font-size: 11px;
+}
+
+.git-request-review-flag {
+  flex: 1 1 100%;
+  color: color-mix(in srgb, var(--ansi-green) 75%, var(--text-muted));
+  font-size: 11px;
+}
+
+.git-request-review-flag[data-new-commits='true'] {
+  color: var(--ansi-yellow);
 }
 
 .git-panel [data-hue='0'] {

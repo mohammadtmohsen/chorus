@@ -34,6 +34,7 @@ import type {
   GitReviewReply,
   GitReviewReady,
   GitSyncNote,
+  MrRow,
 } from '../shared/git-ipc.js'
 import type { WorkbenchReviewDiffFile } from '../shared/workbench-ipc.js'
 import type {
@@ -221,7 +222,7 @@ export class GitBoxService {
     return {
       rows: result.value.rows.map((row) => ({
         ...row,
-        updatedSinceReview: this.updatedSinceReview(location, row.iid, row.sha),
+        reviewed: this.reviewed(location, row.iid, row.sha, row.notes),
         elsewhere: row.fork
           ? []
           : clones
@@ -300,7 +301,8 @@ export class GitBoxService {
       { host: location.host, project: location.path, iid },
       snapshot.version.id,
       snapshot.version.headSha,
-      this.deps.now()
+      this.deps.now(),
+      snapshot.notes
     )
     this.reviews.set(projectId, session)
     return { ...this.publishReview(projectId), outcome: { kind: 'ready' } }
@@ -428,7 +430,15 @@ export class GitBoxService {
     ) {
       return { failure: null, retryAt: null, error: posted }
     }
-    this.reviews.set(projectId, { ...session, snapshot: refreshed.value.snapshot })
+    const snapshot = refreshed.value.snapshot
+    this.deps.marks.setSeen(
+      { host: session.location.host, project: session.location.path, iid: snapshot.mr.iid },
+      snapshot.version.id,
+      snapshot.version.headSha,
+      this.deps.now(),
+      snapshot.notes
+    )
+    this.reviews.set(projectId, { ...session, snapshot })
     this.publishReview(projectId)
     return { failure: null, retryAt: null, error: null }
   }
@@ -828,6 +838,21 @@ export class GitBoxService {
       threads: snapshot.threads,
       complete: snapshot.complete,
       updatedSinceReview: session.updatedSinceReview,
+    }
+  }
+
+  private reviewed(
+    location: RemoteLocation,
+    iid: number,
+    sha: string,
+    notes: number
+  ): MrRow['reviewed'] {
+    const seen = this.deps.marks.readSeen({ host: location.host, project: location.path, iid })
+    if (seen === null) return null
+    return {
+      at: seen.seenAt,
+      newCommits: seen.headSha !== sha,
+      newNotes: seen.notesSeen === null ? null : Math.max(0, notes - seen.notesSeen),
     }
   }
 

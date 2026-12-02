@@ -341,107 +341,186 @@ describe('GitLabDirectory credentials', () => {
     expect(request).toHaveBeenCalledTimes(6)
   })
 
-  it('keeps every MR when a detail is missing and stops after that batch', async () => {
-    const items = Array.from({ length: 6 }, (_, index) => ({
-      iid: index + 1,
-      title: `Request ${String(index + 1)}`,
-      web_url: `https://gitlab.com/group/project/-/merge_requests/${String(index + 1)}`,
-      draft: false,
-      state: 'opened',
-      sha: 'a'.repeat(40),
-      source_branch: `feature/${String(index + 1)}`,
-      target_branch: 'main',
-      source_project_id: 10,
-      target_project_id: 10,
-      created_at: '2026-11-06T10:00:00Z',
-      updated_at: '2026-11-08T10:00:00Z',
-      user_notes_count: 0,
-      blocking_discussions_resolved: true,
-      author: { username: 'me', name: 'Author' },
-      reviewers: [],
-      labels: [],
-    }))
-    const detailReads: number[] = []
-    const request = vi.fn<typeof fetch>().mockImplementation((url) => {
-      const address = urlOf(url)
-      if (address.endsWith('/user')) {
-        return Promise.resolve(new Response(JSON.stringify({ username: 'me' })))
-      }
-      if (address.includes('merge_requests?')) {
-        return Promise.resolve(new Response(JSON.stringify(items)))
-      }
-      if (address.includes('/repository/branches')) {
-        return Promise.resolve(
-          new Response(
-            JSON.stringify([
-              { name: 'main', protected: true, default: true },
-              { name: 'release/1.0', protected: true, default: false },
-              { name: 'feature/1', protected: false, default: false },
-            ])
+  it.each(['ready', 'failed', 'partial', 'truncated', 'nullable', 'errors'] as const)(
+    'keeps the list, pipelines and line counts when facts are %s',
+    async (factsState) => {
+      const items = Array.from({ length: 6 }, (_, index) => ({
+        iid: index + 1,
+        title: `Request ${String(index + 1)}`,
+        web_url: `https://gitlab.com/group/project/-/merge_requests/${String(index + 1)}`,
+        draft: false,
+        state: 'opened',
+        sha: 'a'.repeat(40),
+        source_branch: `feature/${String(index + 1)}`,
+        target_branch: 'main',
+        source_project_id: 10,
+        target_project_id: 10,
+        created_at: '2026-11-06T10:00:00Z',
+        updated_at: '2026-11-08T10:00:00Z',
+        user_notes_count: 0,
+        blocking_discussions_resolved: true,
+        author: { username: 'me', name: 'Author' },
+        reviewers: [],
+        labels: [],
+      }))
+      const detailReads: number[] = []
+      const request = vi.fn<typeof fetch>().mockImplementation((url, options) => {
+        const address = urlOf(url)
+        if (address.endsWith('/user')) {
+          return Promise.resolve(new Response(JSON.stringify({ username: 'me' })))
+        }
+        if (address.includes('merge_requests?')) {
+          return Promise.resolve(new Response(JSON.stringify(items)))
+        }
+        if (address.includes('/repository/branches')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify([
+                { name: 'main', protected: true, default: true },
+                { name: 'release/1.0', protected: true, default: false },
+                { name: 'feature/1', protected: false, default: false },
+              ])
+            )
           )
-        )
-      }
-      if (address.endsWith('/api/graphql')) {
+        }
+        if (address.endsWith('/api/graphql')) {
+          const body = JSON.parse(typeof options?.body === 'string' ? options.body : '{}') as {
+            query: string
+            variables: { iids: string[] }
+          }
+          if (body.query.includes('approvedBy')) {
+            if (factsState === 'failed') return Promise.resolve(new Response(null, { status: 503 }))
+            const node = {
+              iid: '1',
+              approved: false,
+              approvalsLeft: factsState === 'nullable' ? null : 1,
+              approvedBy:
+                factsState === 'nullable'
+                  ? null
+                  : {
+                      nodes: [{ username: 'me', name: 'My Name' }],
+                      pageInfo: { hasNextPage: factsState === 'truncated' },
+                    },
+              reviewers:
+                factsState === 'nullable'
+                  ? null
+                  : {
+                      nodes: [{ username: 'reviewer', name: 'Reviewer Name' }],
+                      pageInfo: { hasNextPage: false },
+                    },
+              resolvableDiscussionsCount: factsState === 'nullable' ? null : 4,
+              resolvedDiscussionsCount: factsState === 'nullable' ? null : 1,
+              conflicts: true,
+              shouldBeRebased: true,
+              mergeableDiscussionsState: factsState === 'nullable' ? null : false,
+            }
+            const nodes: unknown[] = body.variables.iids.includes('1') ? [node] : []
+            if (factsState === 'partial' && body.variables.iids.includes('3')) {
+              nodes.push({ iid: '3', approved: true })
+            }
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  data: { project: { mergeRequests: { nodes } } },
+                  ...(factsState === 'errors'
+                    ? { errors: [{ message: 'Partial facts failure' }] }
+                    : {}),
+                })
+              )
+            )
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                data: {
+                  project: {
+                    mergeRequests: {
+                      nodes: [
+                        {
+                          iid: '1',
+                          diffStatsSummary: { additions: 12, deletions: 3, fileCount: 2 },
+                        },
+                        { iid: '3', diffStatsSummary: null },
+                      ],
+                    },
+                  },
+                },
+              })
+            )
+          )
+        }
+        const iid = Number(address.split('/').at(-1))
+        detailReads.push(iid)
+        if (iid === 2) return Promise.resolve(new Response(null, { status: 404 }))
         return Promise.resolve(
           new Response(
             JSON.stringify({
-              data: {
-                project: {
-                  mergeRequests: {
-                    nodes: [
-                      { iid: '1', diffStatsSummary: { additions: 12, deletions: 3, fileCount: 2 } },
-                      { iid: '3', diffStatsSummary: null },
-                    ],
-                  },
-                },
+              ...items.find((item) => item.iid === iid),
+              labels: ['In Review'],
+              description: null,
+              diff_refs: null,
+              head_pipeline: {
+                id: 500 + iid,
+                project_id: 10,
+                sha: 'a'.repeat(40),
+                status: 'success',
+                web_url: `https://gitlab.com/group/project/-/pipelines/${String(500 + iid)}`,
               },
             })
           )
         )
+      })
+      const directory = new GitLabDirectory({
+        token: () => 'fictional-token',
+        now: () => 1_000,
+        request,
+      })
+      const result = await directory.requests(location)
+      expect(result.ok).toBe(true)
+      if (!result.ok) throw new Error('The MR list should remain available')
+      expect(result.value.rows.map((row) => row.iid)).toEqual([1, 2, 3, 4, 5, 6])
+      expect(result.value.protectedBranches).toEqual(['main', 'release/1.0'])
+      expect(result.value.defaultBranch).toBe('main')
+      expect(result.value.rows.find((row) => row.iid === 2)?.pipeline).toBeNull()
+      expect(result.value.rows.find((row) => row.iid === 3)?.pipeline?.id).toBe(503)
+      expect(result.value.rows.find((row) => row.iid === 5)?.pipeline).toBeNull()
+      expect(result.value.rows.find((row) => row.iid === 1)?.diff).toEqual({
+        added: 12,
+        removed: 3,
+        files: 2,
+      })
+      expect(result.value.rows.find((row) => row.iid === 3)?.diff).toBeNull()
+      expect(detailReads).toEqual([1, 2, 3, 4])
+      if (factsState === 'ready' || factsState === 'partial') {
+        expect(result.value.rows.find((row) => row.iid === 1)?.facts).toEqual({
+          approved: false,
+          approvalsLeft: 1,
+          approvedBy: [{ username: 'me', name: 'My Name' }],
+          reviewers: [{ username: 'reviewer', name: 'Reviewer Name' }],
+          resolvableDiscussionsCount: 4,
+          resolvedDiscussionsCount: 1,
+          conflicts: true,
+          shouldBeRebased: true,
+          mergeableDiscussionsState: false,
+        })
+      } else if (factsState === 'nullable') {
+        expect(result.value.rows.find((row) => row.iid === 1)?.facts).toEqual({
+          approved: false,
+          approvalsLeft: null,
+          approvedBy: null,
+          reviewers: null,
+          resolvableDiscussionsCount: null,
+          resolvedDiscussionsCount: null,
+          conflicts: true,
+          shouldBeRebased: true,
+          mergeableDiscussionsState: null,
+        })
+      } else {
+        expect(result.value.rows.find((row) => row.iid === 1)?.facts).toBeNull()
       }
-      const iid = Number(address.split('/').at(-1))
-      detailReads.push(iid)
-      if (iid === 2) return Promise.resolve(new Response(null, { status: 404 }))
-      return Promise.resolve(
-        new Response(
-          JSON.stringify({
-            ...items.find((item) => item.iid === iid),
-            labels: ['In Review'],
-            description: null,
-            diff_refs: null,
-            head_pipeline: {
-              id: 500 + iid,
-              project_id: 10,
-              sha: 'a'.repeat(40),
-              status: 'success',
-              web_url: `https://gitlab.com/group/project/-/pipelines/${String(500 + iid)}`,
-            },
-          })
-        )
-      )
-    })
-    const directory = new GitLabDirectory({
-      token: () => 'fictional-token',
-      now: () => 1_000,
-      request,
-    })
-    const result = await directory.requests(location)
-    expect(result.ok).toBe(true)
-    if (!result.ok) throw new Error('The MR list should remain available')
-    expect(result.value.rows.map((row) => row.iid)).toEqual([1, 2, 3, 4, 5, 6])
-    expect(result.value.protectedBranches).toEqual(['main', 'release/1.0'])
-    expect(result.value.defaultBranch).toBe('main')
-    expect(result.value.rows.find((row) => row.iid === 2)?.pipeline).toBeNull()
-    expect(result.value.rows.find((row) => row.iid === 3)?.pipeline?.id).toBe(503)
-    expect(result.value.rows.find((row) => row.iid === 5)?.pipeline).toBeNull()
-    expect(result.value.rows.find((row) => row.iid === 1)?.diff).toEqual({
-      added: 12,
-      removed: 3,
-      files: 2,
-    })
-    expect(result.value.rows.find((row) => row.iid === 3)?.diff).toBeNull()
-    expect(detailReads).toEqual([1, 2, 3, 4])
-  })
+      expect(result.value.rows.find((row) => row.iid === 3)?.facts).toBeNull()
+    }
+  )
 
   it('shares list and detail reads between clones and keeps the MR pipeline project', async () => {
     const items = Array.from({ length: 45 }, (_, index) => ({
@@ -473,6 +552,7 @@ describe('GitLabDirectory credentials', () => {
     let listReads = 0
     let userReads = 0
     const graphqlReads: { authorization: string | undefined; iids: string[] }[] = []
+    const factsReads: { authorization: string | undefined; iids: string[] }[] = []
     const request = vi.fn<typeof fetch>().mockImplementation(async (url, options) => {
       const address = urlOf(url)
       if (address.endsWith('/user')) {
@@ -490,7 +570,14 @@ describe('GitLabDirectory credentials', () => {
       if (address.endsWith('/api/graphql')) {
         const headers = options?.headers as Record<string, string>
         const body = JSON.parse(typeof options?.body === 'string' ? options.body : '{}') as {
+          query: string
           variables: { iids: string[] }
+        }
+        if (body.query.includes('approvedBy')) {
+          factsReads.push({ authorization: headers['Authorization'], iids: body.variables.iids })
+          return new Response(
+            JSON.stringify({ data: { project: { mergeRequests: { nodes: [] } } } })
+          )
         }
         graphqlReads.push({ authorization: headers['Authorization'], iids: body.variables.iids })
         return new Response(
@@ -575,6 +662,13 @@ describe('GitLabDirectory credentials', () => {
     expect(graphqlReads).toHaveLength(1)
     expect(graphqlReads[0]?.authorization).toBe('Bearer fictional-token')
     expect(graphqlReads[0]?.iids).toHaveLength(40)
+    expect(factsReads.flatMap((entry) => entry.iids)).toEqual(
+      Array.from({ length: 40 }, (_, index) => String(index + 1))
+    )
+    for (const entry of factsReads) {
+      expect(entry.authorization).toBe('Bearer fictional-token')
+      expect(entry.iids.length).toBeLessThanOrEqual(3)
+    }
     expect(detailReads).toBe(40)
     expect(peak).toBeLessThanOrEqual(4)
   })
@@ -1159,6 +1253,7 @@ describe('GitLabDirectory review snapshots', () => {
             fork: false,
           },
           version,
+          notes: 4,
           pipeline: { id: 501, projectId: 99, status: 'success' },
           approvals: {
             approved: true,
