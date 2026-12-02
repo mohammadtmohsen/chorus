@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type { Database } from './port.js'
+import { openSqlite } from './sqlite.js'
 
 /**
  * Numbered, forward-only, run inside a transaction at startup.
@@ -757,6 +758,8 @@ export interface MigrationResult {
   readonly to: number
   readonly applied: readonly string[]
   readonly alreadyPresent: readonly string[]
+  readonly repaired: readonly string[]
+  readonly unrepaired: readonly string[]
   readonly backedUpTo: string | null
 }
 
@@ -771,6 +774,169 @@ const LEDGER = `
 const ALREADY_PRESENT = /duplicate column name|already exists/
 
 const LedgerRows = z.array(z.object({ name: z.string() }))
+
+const SchemaNames = z.array(z.object({ name: z.string() }))
+
+function schemaObjects(db: Database): Set<string> {
+  const objects = new Set<string>()
+  const tables = SchemaNames.parse(
+    db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations'"
+      )
+      .all()
+  )
+  for (const { name: table } of tables) {
+    objects.add(`table:${table}`)
+    const columns = SchemaNames.parse(
+      db.prepare('SELECT name FROM pragma_table_info(@table)').all({ table })
+    )
+    for (const { name: column } of columns) objects.add(`column:${table}.${column}`)
+  }
+  const indexes = SchemaNames.parse(
+    db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL").all()
+  )
+  for (const { name } of indexes) objects.add(`index:${name}`)
+  return objects
+}
+
+export interface MigrationFootprint {
+  readonly made: readonly string[]
+  readonly kept: readonly string[]
+}
+
+export function migrationFootprints(
+  migrations: readonly Migration[],
+  scratch: Database
+): ReadonlyMap<string, MigrationFootprint> {
+  const made = new Map<string, string[]>()
+  let before = schemaObjects(scratch)
+  for (const migration of migrations) {
+    scratch.exec(migration.up)
+    const after = schemaObjects(scratch)
+    made.set(
+      migration.name,
+      [...after].filter((object) => !before.has(object))
+    )
+    before = after
+  }
+  const final = before
+  return new Map(
+    [...made].map(([name, objects]) => [
+      name,
+      { made: objects, kept: objects.filter((object) => final.has(object)) },
+    ])
+  )
+}
+
+const ADDITIVE =
+  /^(CREATE\s+(UNIQUE\s+)?INDEX|CREATE\s+(VIRTUAL\s+)?TABLE|ALTER\s+TABLE\s+\S+\s+ADD\s+COLUMN)\b/i
+
+function bareStatements(sql: string): string[] | null {
+  const statements: string[] = []
+  let current = ''
+  let quote: string | null = null
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql.charAt(i)
+    const next = sql.charAt(i + 1)
+    if (quote !== null) {
+      if (ch === quote) {
+        if (next === quote) i += 1
+        else {
+          quote = null
+          current += "''"
+        }
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch
+      continue
+    }
+    if (ch === '[') {
+      quote = ']'
+      continue
+    }
+    if (ch === '-' && next === '-') {
+      const end = sql.indexOf('\n', i)
+      i = end === -1 ? sql.length : end
+      current += ' '
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      const end = sql.indexOf('*/', i + 2)
+      if (end === -1) return null
+      i = end + 1
+      current += ' '
+      continue
+    }
+    if (ch === ';') {
+      statements.push(current.trim())
+      current = ''
+      continue
+    }
+    current += ch
+  }
+  if (quote !== null) return null
+  statements.push(current.trim())
+  return statements.filter((statement) => statement !== '')
+}
+
+export function onlyCreates(sql: string): boolean {
+  const statements = bareStatements(sql)
+  return (
+    statements !== null &&
+    statements.length > 0 &&
+    statements.every((statement) => ADDITIVE.test(statement) && !/\bSELECT\b/i.test(statement))
+  )
+}
+
+export function rehearseRepairs(
+  db: Database,
+  batch: readonly Migration[],
+  candidates: ReadonlySet<string>,
+  footprints: ReadonlyMap<string, MigrationFootprint>
+): Set<string> {
+  const rebuilt = new Set<string>()
+  db.exec('SAVEPOINT repair_rehearsal')
+  try {
+    for (const migration of batch) {
+      db.exec('SAVEPOINT repair_step')
+      try {
+        db.exec(migration.up)
+        if (candidates.has(migration.name)) {
+          const present = schemaObjects(db)
+          const made = footprints.get(migration.name)?.made ?? []
+          if (made.length === 0 || made.some((object) => !present.has(object)))
+            throw new Error(`${migration.name} did not make what it makes`)
+          rebuilt.add(migration.name)
+        }
+        db.exec('RELEASE repair_step')
+      } catch {
+        db.exec('ROLLBACK TO repair_step')
+        db.exec('RELEASE repair_step')
+      }
+    }
+  } finally {
+    db.exec('ROLLBACK TO repair_rehearsal')
+    db.exec('RELEASE repair_rehearsal')
+  }
+  return rebuilt
+}
+
+let knownFootprints: ReadonlyMap<string, MigrationFootprint> | null = null
+
+function footprints(): ReadonlyMap<string, MigrationFootprint> {
+  if (knownFootprints === null) {
+    const scratch = openSqlite({ path: ':memory:' })
+    try {
+      knownFootprints = migrationFootprints(MIGRATIONS, scratch)
+    } finally {
+      scratch.close()
+    }
+  }
+  return knownFootprints
+}
 
 function recordedMigrations(db: Database): Set<string> | null {
   const ledger = db
@@ -800,10 +966,47 @@ export function migrate(
   const from = currentVersion(db)
   const ledger = recordedMigrations(db)
   const recorded = ledger ?? new Set(MIGRATIONS.filter((m) => m.version <= from).map((m) => m.name))
-  const pending = MIGRATIONS.filter((m) => !recorded.has(m.name))
+  const present = schemaObjects(db)
+  const known = footprints()
+  const unmade = new Set<string>()
+  const unrepaired: string[] = []
+  for (const m of MIGRATIONS) {
+    const footprint = known.get(m.name)
+    if (!recorded.has(m.name) || footprint === undefined) continue
+    if (footprint.kept.every((object) => present.has(object))) continue
+    const rebuildable =
+      footprint.made.length > 0 &&
+      footprint.kept.length === footprint.made.length &&
+      footprint.made.every((object) => !present.has(object)) &&
+      onlyCreates(m.up)
+    if (rebuildable) unmade.add(m.name)
+    else unrepaired.push(m.name)
+  }
+  if (unmade.size > 0) {
+    const rebuilt = rehearseRepairs(
+      db,
+      MIGRATIONS.filter((m) => !recorded.has(m.name) || unmade.has(m.name)),
+      unmade,
+      known
+    )
+    for (const name of [...unmade]) {
+      if (rebuilt.has(name)) continue
+      unmade.delete(name)
+      unrepaired.push(name)
+    }
+  }
+  const pending = MIGRATIONS.filter((m) => !recorded.has(m.name) || unmade.has(m.name))
 
   if (pending.length === 0 && ledger !== null) {
-    return { from, to: from, applied: [], alreadyPresent: [], backedUpTo: null }
+    return {
+      from,
+      to: from,
+      applied: [],
+      alreadyPresent: [],
+      repaired: [],
+      unrepaired,
+      backedUpTo: null,
+    }
   }
 
   // Snapshot before touching a database that already holds data. A failed
@@ -813,6 +1016,7 @@ export function migrate(
 
   const applied: string[] = []
   const alreadyPresent: string[] = []
+  const repaired: string[] = []
   const run = db.transaction(() => {
     db.exec(LEDGER)
     const record = db.prepare(
@@ -830,6 +1034,7 @@ export function migrate(
         db.exec(m.up)
         db.exec('RELEASE migration')
         applied.push(m.name)
+        if (unmade.has(m.name)) repaired.push(m.name)
       } catch (error) {
         db.exec('ROLLBACK TO migration')
         db.exec('RELEASE migration')
@@ -844,5 +1049,5 @@ export function migrate(
   })
   const to = run()
 
-  return { from, to, applied, alreadyPresent, backedUpTo }
+  return { from, to, applied, alreadyPresent, repaired, unrepaired, backedUpTo }
 }

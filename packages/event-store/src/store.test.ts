@@ -1,11 +1,18 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { redactPayload } from '@chorus/shared'
 import { ChorusEventPayload, type StoredEvent } from './events.js'
-import { currentVersion, MIGRATIONS } from './migrations.js'
+import {
+  currentVersion,
+  migrationFootprints,
+  MIGRATIONS,
+  onlyCreates,
+  rehearseRepairs,
+} from './migrations.js'
 import { openSqlite, type SqliteHandle } from './sqlite.js'
 import { EventStore } from './store.js'
 
 const CONV = 'conv-1'
+const PINNED_NAME = 'a-name-you-typed-stays'
 
 let db: SqliteHandle
 let store: EventStore
@@ -37,6 +44,7 @@ describe('migrations', () => {
   it('is idempotent — reopening applies nothing', () => {
     const { migration } = EventStore.open(db)
     expect(migration.applied).toEqual([])
+    expect(migration.repaired).toEqual([])
     expect(migration.from).toBe(migration.to)
   })
 
@@ -107,6 +115,114 @@ describe('migrations', () => {
     expect(conversationColumns().filter((name) => name === 'title_pinned')).toHaveLength(1)
   })
 
+  it('runs a migration the baseline recorded but never made, as a branch at the same number leaves it', () => {
+    db.exec('DROP TABLE schema_migrations')
+    db.exec('ALTER TABLE conversations DROP COLUMN suggested_title')
+    db.exec('ALTER TABLE conversations DROP COLUMN title_pinned')
+    let backedUpFrom: number | null = null
+    const { migration, store: reopened } = EventStore.open(db, (from) => {
+      backedUpFrom = from
+      return null
+    })
+    expect(migration.repaired).toEqual([PINNED])
+    expect(migration.applied).toEqual([PINNED])
+    expect(conversationColumns()).toEqual(
+      expect.arrayContaining(['title_pinned', 'suggested_title'])
+    )
+    expect(ledger()).toEqual(MIGRATIONS.map((m) => m.name).sort())
+    expect(backedUpFrom).toBe(MIGRATIONS.at(-1)?.version)
+    expect(() => reopened.conversationTitle(CONV)).not.toThrow()
+  })
+
+  it('runs a migration again when the ledger records it but what it made is gone', () => {
+    db.exec('ALTER TABLE conversations DROP COLUMN suggested_title')
+    db.exec('ALTER TABLE conversations DROP COLUMN title_pinned')
+    const { migration } = EventStore.open(db)
+    expect(migration.repaired).toEqual([PINNED])
+    expect(conversationColumns()).toEqual(
+      expect.arrayContaining(['title_pinned', 'suggested_title'])
+    )
+    expect(EventStore.open(db).migration.applied).toEqual([])
+  })
+
+  it('leaves a partly made migration alone and reports it, on every open, without a backup', () => {
+    db.exec('ALTER TABLE conversations DROP COLUMN suggested_title')
+    let backups = 0
+    for (const _attempt of [1, 2]) {
+      const { migration } = EventStore.open(db, () => {
+        backups += 1
+        return null
+      })
+      expect(migration.repaired).toEqual([])
+      expect(migration.applied).toEqual([])
+      expect(migration.alreadyPresent).toEqual([])
+      expect(migration.unrepaired).toEqual([PINNED])
+    }
+    expect(backups).toBe(0)
+    expect(conversationColumns()).toContain('title_pinned')
+    expect(conversationColumns()).not.toContain('suggested_title')
+  })
+
+  it('reports a repair that cannot run, such as a view holding its table name, without a backup', () => {
+    db.exec('DROP TABLE app_note')
+    db.exec('CREATE VIEW app_note AS SELECT 1 AS id')
+    let backups = 0
+    for (const _attempt of [1, 2]) {
+      const { migration } = EventStore.open(db, () => {
+        backups += 1
+        return null
+      })
+      expect(migration.repaired).toEqual([])
+      expect(migration.applied).toEqual([])
+      expect(migration.unrepaired).toContain('app-keeps-a-note')
+    }
+    expect(backups).toBe(0)
+  })
+
+  it('repairs a migration whose prerequisite runs earlier in the same startup', () => {
+    db.exec("DELETE FROM schema_migrations WHERE name = 'app-keeps-a-note'")
+    db.exec('DROP TABLE app_note')
+    db.exec('ALTER TABLE projects DROP COLUMN note_width')
+    db.exec('ALTER TABLE projects DROP COLUMN note_height')
+    const { migration } = EventStore.open(db)
+    expect(migration.applied).toEqual(['app-keeps-a-note', 'a-note-is-a-size-too'])
+    expect(migration.repaired).toEqual(['a-note-is-a-size-too'])
+    expect(migration.unrepaired).toEqual([])
+    const columnsOf = (table: string): string[] =>
+      (
+        db.prepare('SELECT name FROM pragma_table_info(@table)').all({ table }) as {
+          name: string
+        }[]
+      ).map((row) => row.name)
+    expect(columnsOf('app_note')).toContain('height')
+    expect(columnsOf('projects')).toEqual(expect.arrayContaining(['note_width', 'note_height']))
+  })
+
+  it('never replays a migration that drops a table, even when what it made is missing', () => {
+    db.prepare(
+      `INSERT INTO projects
+         (id, name, root, canonical_root, canonical_key, created_at, last_opened_at)
+       VALUES ('kept-project', 'Kept', '/code/kept', '/code/kept', '/code/kept', 1, 1)`
+    ).run()
+    const projectColumns = (): string[] =>
+      (
+        db.prepare("SELECT name FROM pragma_table_info('projects')").all() as { name: string }[]
+      ).map((row) => row.name)
+    const columnsBefore = projectColumns()
+    db.exec('DROP INDEX projects_last_opened')
+    let backups = 0
+    const { migration } = EventStore.open(db, () => {
+      backups += 1
+      return null
+    })
+    expect(migration.repaired).toEqual([])
+    expect(migration.applied).toEqual([])
+    expect(migration.unrepaired).toContain('project-as-domain')
+    expect(backups).toBe(0)
+    expect(db.prepare('SELECT id FROM projects').all()).toEqual([{ id: 'kept-project' }])
+    expect(projectColumns()).toEqual(columnsBefore)
+  })
+
   it('still stops startup on any other failure, leaving the ledger as it was', () => {
     db.exec(`DELETE FROM schema_migrations WHERE name = '${PINNED}'`)
     db.exec('DROP TABLE conversations')
@@ -114,6 +230,118 @@ describe('migrations', () => {
     expect(() => EventStore.open(db)).toThrow(/no such table: conversations/)
     expect(ledger()).not.toContain(PINNED)
     expect(currentVersion(db)).toBe(before)
+  })
+})
+
+describe('migration footprints', () => {
+  it('records what each migration made, and which of it still exists once every migration has run', () => {
+    const scratch = openSqlite({ path: ':memory:' })
+    const footprints = migrationFootprints(
+      [
+        { version: 1, name: 'make', up: 'CREATE TABLE t (a TEXT); CREATE INDEX t_a ON t (a);' },
+        { version: 2, name: 'add', up: 'ALTER TABLE t ADD COLUMN b TEXT;' },
+        {
+          version: 3,
+          name: 'rebuild',
+          up: 'CREATE TABLE t_next (a TEXT); INSERT INTO t_next SELECT a FROM t; DROP TABLE t; ALTER TABLE t_next RENAME TO t;',
+        },
+        { version: 4, name: 'data', up: "INSERT INTO t (a) VALUES ('x');" },
+        { version: 5, name: 'index', up: 'CREATE INDEX t_by_a ON t (a);' },
+      ],
+      scratch
+    )
+    scratch.close()
+    expect(footprints.get('make')).toEqual({
+      made: ['table:t', 'column:t.a', 'index:t_a'],
+      kept: ['table:t', 'column:t.a'],
+    })
+    expect(footprints.get('add')).toEqual({ made: ['column:t.b'], kept: [] })
+    expect(footprints.get('rebuild')).toEqual({ made: [], kept: [] })
+    expect(footprints.get('data')).toEqual({ made: [], kept: [] })
+    expect(footprints.get('index')).toEqual({ made: ['index:t_by_a'], kept: ['index:t_by_a'] })
+  })
+
+  it('gives every shipped migration a footprint, and the title one exactly its two columns', () => {
+    const scratch = openSqlite({ path: ':memory:' })
+    const footprints = migrationFootprints(MIGRATIONS, scratch)
+    scratch.close()
+    expect([...footprints.keys()]).toEqual(MIGRATIONS.map((m) => m.name))
+    const columns = ['column:conversations.title_pinned', 'column:conversations.suggested_title']
+    expect(footprints.get(PINNED_NAME)).toEqual({ made: columns, kept: columns })
+  })
+})
+
+describe('rehearseRepairs', () => {
+  const shadow = {
+    version: 1,
+    name: 'make-shadow',
+    up: 'CREATE TABLE IF NOT EXISTS shadow (id TEXT);',
+  }
+  const footprint = new Map([
+    [
+      'make-shadow',
+      { made: ['table:shadow', 'column:shadow.id'], kept: ['table:shadow', 'column:shadow.id'] },
+    ],
+  ])
+
+  it('accepts a repair that makes what it makes, and leaves nothing behind', () => {
+    const clean = openSqlite({ path: ':memory:' })
+    expect([...rehearseRepairs(clean, [shadow], new Set(['make-shadow']), footprint)]).toEqual([
+      'make-shadow',
+    ])
+    expect(clean.prepare("SELECT type FROM sqlite_master WHERE name = 'shadow'").all()).toEqual([])
+    clean.close()
+  })
+
+  it('refuses a repair that succeeds without making anything, as IF NOT EXISTS against a view does', () => {
+    const occupied = openSqlite({ path: ':memory:' })
+    occupied.exec('CREATE VIEW shadow AS SELECT 1 AS id')
+    expect([...rehearseRepairs(occupied, [shadow], new Set(['make-shadow']), footprint)]).toEqual(
+      []
+    )
+    expect(occupied.prepare("SELECT type FROM sqlite_master WHERE name = 'shadow'").all()).toEqual([
+      { type: 'view' },
+    ])
+    occupied.close()
+  })
+})
+
+describe('onlyCreates', () => {
+  it('accepts migrations that only create tables, indexes and columns', () => {
+    expect(
+      onlyCreates(`
+        -- a note about the table
+        CREATE TABLE IF NOT EXISTS t (a TEXT);
+        /* a block note; with a semicolon */
+        CREATE UNIQUE INDEX t_a ON t (a);
+        ALTER TABLE t ADD COLUMN b TEXT;
+      `)
+    ).toBe(true)
+    expect(onlyCreates(MIGRATIONS.find((m) => m.name === PINNED_NAME)?.up ?? '')).toBe(true)
+    expect(onlyCreates("CREATE TABLE t (x TEXT DEFAULT 'a--b;c''d', y TEXT DEFAULT \"q;\")")).toBe(
+      true
+    )
+  })
+
+  it('refuses anything that drops, renames, deletes, updates or inserts', () => {
+    for (const sql of [
+      'DROP TABLE projects; CREATE TABLE projects (id TEXT);',
+      'ALTER TABLE t RENAME TO u;',
+      'ALTER TABLE t DROP COLUMN a;',
+      "UPDATE t SET a = 'x';",
+      "INSERT INTO t (a) VALUES ('x');",
+      'DELETE FROM t;',
+      '',
+      "CREATE TABLE repairable (x TEXT DEFAULT '--'); DELETE FROM projects;",
+      "CREATE TABLE repairable (x TEXT DEFAULT ';'); DROP TABLE projects;",
+      'CREATE TABLE copied AS SELECT * FROM projects;',
+      "CREATE TABLE open (x TEXT DEFAULT 'never closed);",
+      'CREATE TABLE t (x TEXT); /* never closed',
+    ])
+      expect(onlyCreates(sql)).toBe(false)
+    expect(onlyCreates(MIGRATIONS.find((m) => m.name === 'project-as-domain')?.up ?? '')).toBe(
+      false
+    )
   })
 })
 
