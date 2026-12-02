@@ -226,6 +226,12 @@ export default defineConfig({
           index: resolve(__dirname, 'src/renderer/index.html'),
           workbench: resolve(__dirname, 'src/renderer/workbench.html'),
         },
+        output: {
+          assetFileNames: (asset) =>
+            asset.names.includes('webWorkerExtensionHostIframe.html')
+              ? 'workers/[name]-[hash].[ext]'
+              : 'assets/[name]-[hash].[ext]',
+        },
       },
       // VS Code's ESM build uses top-level await and modern syntax throughout.
       target: 'esnext',
@@ -235,7 +241,15 @@ export default defineConfig({
       ...(process.env['CHORUS_DEV_RENDERER'] === '1' ? { minify: false as const } : {}),
     },
     // The textmate and language-detection workers are ES modules.
-    worker: { format: 'es' as const },
+    worker: {
+      format: 'es' as const,
+      rollupOptions: {
+        output: {
+          entryFileNames: 'workers/[name]-[hash].js',
+          chunkFileNames: 'workers/[name]-[hash].js',
+        },
+      },
+    },
     /*
      * A renderer built against React's **development** runtime.
      *

@@ -214,7 +214,7 @@ const DEV_WEBVIEW_DOCUMENT_PATH = new RegExp(
 /**
  * Is this response a document the workbench legitimately frames?
  *
- * **Exact filenames under the renderer's asset directory, and a sub-frame.**
+ * **Exact filenames under the renderer's assets/ and workers/ directories, and a sub-frame.**
  * Both halves matter: the workbench document must never match this, and neither
  * must anything else a webview loads. An extension's own HTML is *written into*
  * the inner frame rather than fetched, so it never reaches this check — which is
@@ -251,7 +251,7 @@ export function isWebviewDocument(url: string, resourceType: string, isDev = fal
     return false
   }
   if (
-    /\/out\/renderer\/assets\/(?:index|fake|webWorkerExtensionHostIframe)-[A-Za-z0-9_-]+\.html$/.test(
+    /\/out\/renderer\/(?:assets\/(?:index|fake)|workers\/webWorkerExtensionHostIframe)-[A-Za-z0-9_-]+\.html$/.test(
       parsed.pathname
     )
   )

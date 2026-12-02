@@ -200,6 +200,8 @@ describe('the webview document policy', () => {
 describe('which responses are webview documents', () => {
   const asset = (name: string): string =>
     `file:///Applications/Chorus.app/Contents/Resources/app.asar/out/renderer/assets/${name}`
+  const worker = (name: string): string =>
+    `file:///Applications/Chorus.app/Contents/Resources/app.asar/out/renderer/workers/${name}`
   const devWorkerIframe =
     'http://127.0.0.1:5173/@fs/Users/example/chorus/node_modules/.pnpm/' +
     '@codingame+monaco-vscode-extensions-service-override@33.0.9_patch_hash=48af9da4e21880b2_a3cdb0c21a24fa53daea8625a4bbc07b/' +
@@ -269,6 +271,15 @@ describe('which responses are webview documents', () => {
     expect(isWebviewDocument(asset('fake-DXkbmQ09.html'), 'subFrame')).toBe(true)
   })
 
+  it('admits the worker-host iframe outside the webview service worker scope', () => {
+    const iframe = worker('webWorkerExtensionHostIframe-CGYUnRf4.html')
+    expect(isWebviewDocument(iframe, 'subFrame')).toBe(true)
+    expect(isWebviewDocument(`${iframe}?parentOrigin=file%3A%2F%2F`, 'subFrame')).toBe(true)
+    expect(isWebviewDocument(asset('webWorkerExtensionHostIframe-CGYUnRf4.html'), 'subFrame')).toBe(
+      false
+    )
+  })
+
   /*
    * The selector is an allowlist of exact shapes, never an exemption for
    * sub-frames as a class. A webview renders extension-authored HTML, so "any
@@ -280,6 +291,15 @@ describe('which responses are webview documents', () => {
     expect(isWebviewDocument(asset('indexes-AAAA.html'), 'subFrame')).toBe(false)
     expect(isWebviewDocument('https://evil.example.com/index-AAAA.html', 'subFrame')).toBe(false)
     expect(isWebviewDocument(asset('main-AAAA.js'), 'subFrame')).toBe(false)
+    expect(isWebviewDocument(worker('index-D5H5KsJm.html'), 'subFrame')).toBe(false)
+    expect(isWebviewDocument(worker('fake-DXkbmQ09.html'), 'subFrame')).toBe(false)
+    expect(
+      isWebviewDocument(worker('webWorkerExtensionHostIframe-CGYUnRf4.html.evil'), 'subFrame')
+    ).toBe(false)
+    expect(
+      isWebviewDocument(worker('nested/webWorkerExtensionHostIframe-CGYUnRf4.html'), 'subFrame')
+    ).toBe(false)
+    expect(isWebviewDocument(worker('extensionHost.worker-DosC_VT9.js'), 'subFrame')).toBe(false)
   })
 
   /*
@@ -288,8 +308,11 @@ describe('which responses are webview documents', () => {
    * these, whatever it is named.
    */
   it('never matches a top-level document', () => {
+    const iframe = worker('webWorkerExtensionHostIframe-CGYUnRf4.html')
     expect(isWebviewDocument(asset('index-D5H5KsJm.html'), 'mainFrame')).toBe(false)
     expect(isWebviewDocument(asset('index-D5H5KsJm.html'), 'xhr')).toBe(false)
+    expect(isWebviewDocument(iframe, 'mainFrame')).toBe(false)
+    expect(isWebviewDocument(iframe, 'xhr')).toBe(false)
   })
 
   it('treats an unparseable url as not a webview document', () => {
