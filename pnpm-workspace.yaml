@@ -17,6 +17,7 @@ allowBuilds:
   # A Windows installer builder pulled in by electron-builder. macOS only for
   # v1.0 (plan §10), so it has nothing to do here.
   electron-winstaller: false
+  protobufjs: false
   '@vscode/vsce-sign': false
   keytar: false
 
