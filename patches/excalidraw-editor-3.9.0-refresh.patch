@@ -1,0 +1,732 @@
+diff --git a/.vscodeignore b/.vscodeignore
+index 1ba14a6fd86171c53c549796437b58446a789b97..12bd226fbb7fd8c652fdd319d4d920a86b54489d 100644
+--- a/.vscodeignore
++++ b/.vscodeignore
+@@ -1,6 +1,7 @@
+ **
+ !webview/dist/**
+ !dist/**
++!l10n/**
+ !assets/**
+ !README.md
+ !CHANGELOG.md
+diff --git a/package.json b/package.json
+index 1eddb03e8f48579a5c0471186612647bf377b95d..f31fce2d8b3432b34bc98007e95f161c0662f98c 100644
+--- a/package.json
++++ b/package.json
+@@ -6,7 +6,7 @@
+     "version": "3.9.0",
+     "publisher": "pomdtr",
+     "engines": {
+-        "vscode": "^1.63.0"
++        "vscode": "^1.73.0"
+     },
+     "categories": [
+         "Visualization"
+@@ -31,6 +31,8 @@
+         "url": "https://github.com/excalidraw/excalidraw-vscode"
+     },
+     "browser": "./dist/extension.js",
++    "l10n": "./l10n",
++    "chorusExternalRefresh": 1,
+     "contributes": {
+         "commands": [
+             {
+diff --git a/src/document.ts b/src/document.ts
+index 19a95094caad0203a06eedcef4fa976d05504871..bf133e387b5fe2ebe67bb226e9b662b55100b213 100644
+--- a/src/document.ts
++++ b/src/document.ts
+@@ -1,6 +1,8 @@
+ import * as vscode from "vscode";
+ import * as path from "path";
+ 
++type CanvasSnapshot = { content: Uint8Array; epoch: number; revision: number };
++
+ export class ExcalidrawDocument implements vscode.CustomDocument {
+   uri: vscode.Uri;
+   content: Uint8Array;
+@@ -10,6 +12,204 @@ export class ExcalidrawDocument implements vscode.CustomDocument {
+ 
+   public readonly contentType;
+ 
++  public dirty: boolean;
++  private savedContent: Uint8Array;
++  private ignoredContent?: Uint8Array;
++  private epoch = 0;
++  private revision = 0;
++  private requestId = 0;
++  private ready = false;
++  private disposed = false;
++  private watcher?: vscode.Disposable;
++  private refreshing?: Promise<void>;
++  private refreshAgain = false;
++  private operation: Promise<unknown> = Promise.resolve();
++  private pendingReload?: {
++    id: number;
++    epoch: number;
++    content: Uint8Array;
++    resolve: (accepted: boolean) => void;
++  };
++  private pendingFlush = new Map<number, (snapshot: CanvasSnapshot | undefined) => void>();
++  private readonly _onDidRequestCanvas = new vscode.EventEmitter<
++    | { type: "flush"; id: number }
++    | { type: "saved"; epoch: number; revision: number }
++    | {
++        type: "reload";
++        id: number;
++        epoch: number;
++        revision: number;
++        content: number[];
++        force: boolean;
++      }
++  >();
++  public readonly onDidRequestCanvas = this._onDidRequestCanvas.event;
++
++  public get canRefresh() {
++    return this.contentType === "application/json" &&
++      (this.uri.scheme === "file" || this.uri.scheme === "vscode-remote");
++  }
++
++  private same(left: Uint8Array | undefined, right: Uint8Array | undefined) {
++    return left === right || (!!left && !!right && left.length === right.length &&
++      left.every((value, index) => value === right[index]));
++  }
++
++  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
++    const result = this.operation.then(() => {
++      if (this.disposed) throw new vscode.CancellationError();
++      return operation();
++    });
++    this.operation = result.catch(() => undefined);
++    return result;
++  }
++
++  public startWatching() {
++    if (!this.canRefresh || this.disposed) return;
++    this.ready = true;
++    if (!this.watcher) {
++      const watcher = vscode.workspace.createFileSystemWatcher(
++        new vscode.RelativePattern(vscode.Uri.joinPath(this.uri, ".."), "*")
++      );
++      const changed = (uri: vscode.Uri) => {
++        if (uri.toString() !== this.uri.toString()) return;
++        this.scheduleRefresh();
++      };
++      this.watcher = vscode.Disposable.from(
++        watcher, watcher.onDidChange(changed), watcher.onDidCreate(changed)
++      );
++      changed(this.uri);
++    }
++  }
++
++  private scheduleRefresh() {
++    this.refreshAgain = true;
++    if (this.refreshing || this.disposed) return;
++    const finish = () => {
++      this.refreshing = undefined;
++      if (this.refreshAgain && !this.disposed) this.scheduleRefresh();
++    };
++    const refresh = async () => {
++      while (this.refreshAgain && !this.disposed) {
++        this.refreshAgain = false;
++        await this.reloadFromDisk();
++      }
++    };
++    this.refreshing = refresh().then(finish, (error: unknown) => {
++      if (!this.disposed && !(error instanceof vscode.CancellationError)) {
++        void vscode.window.showErrorMessage(vscode.l10n.t(
++          "Could not refresh the drawing: {0}", String(error)
++        ));
++      }
++      finish();
++    });
++  }
++
++  public markDirty(epoch: number, revision: number) {
++    if (epoch !== this.epoch || revision <= this.revision || this.disposed) return;
++    this.revision = revision;
++    this.dirty = true;
++    this._onDidContentChange.fire();
++  }
++
++  public updateFromCanvas(content: Uint8Array, epoch: number, revision: number) {
++    if (epoch !== this.epoch || revision < this.revision || this.disposed) return;
++    this.markDirty(epoch, revision);
++    this.content = content;
++  }
++
++  public completeFlush(id: number, completed = true) {
++    this.pendingFlush.get(id)?.(completed ? {
++      content: this.content, epoch: this.epoch, revision: this.revision,
++    } : undefined);
++    this.pendingFlush.delete(id);
++  }
++
++  public completeReload(id: number, accepted: boolean, invalid = false) {
++    const pending = this.pendingReload;
++    if (!pending || pending.id !== id) return;
++    this.pendingReload = undefined;
++    if (accepted) {
++      this.epoch = pending.epoch;
++      this.revision = 0;
++      this.content = pending.content;
++      this.savedContent = pending.content;
++      this.ignoredContent = undefined;
++      this.dirty = false;
++    } else if (invalid) {
++      this.ignoredContent = pending.content;
++    }
++    pending.resolve(accepted);
++  }
++
++  private async flush() {
++    if (!this.ready) return { content: this.content, epoch: this.epoch, revision: this.revision };
++    const snapshot = await new Promise<CanvasSnapshot | undefined>((resolve) => {
++      const id = ++this.requestId;
++      this.pendingFlush.set(id, resolve);
++      this._onDidRequestCanvas.fire({ type: "flush", id });
++    });
++    if (!snapshot) throw new vscode.CancellationError();
++    return snapshot;
++  }
++
++  private requestReload(content: Uint8Array, force: boolean, revision: number) {
++    if (!this.ready || this.disposed) return Promise.resolve(false);
++    return new Promise<boolean>((resolve) => {
++      const id = ++this.requestId;
++      const epoch = this.epoch + 1;
++      this.pendingReload = { id, epoch, content, resolve };
++      this._onDidRequestCanvas.fire({
++        type: "reload", id, epoch, revision, content: Array.from(content), force,
++      });
++    });
++  }
++
++  private async readDisk() {
++    try {
++      return await vscode.workspace.fs.readFile(this.uri);
++    } catch (error) {
++      if (error instanceof vscode.FileSystemError && error.code === "FileNotFound") return;
++      throw error;
++    }
++  }
++
++  private async reloadFromDisk(): Promise<void> {
++    const content = await this.readDisk();
++    if (!content || this.same(content, this.savedContent) ||
++      this.same(content, this.ignoredContent) || this.disposed) return;
++    const revision = this.revision;
++    const epoch = this.epoch;
++    const dirty = this.dirty;
++    if (dirty) {
++      const reload = vscode.l10n.t("Reload from disk");
++      const keep = vscode.l10n.t("Keep drawing");
++      const choice = await vscode.window.showWarningMessage(
++        vscode.l10n.t("{0} changed on disk. Reloading will discard your unsaved drawing edits.", path.basename(this.uri.path)),
++        reload, keep
++      );
++      if (choice !== reload) {
++        if (this.epoch === epoch && this.revision === revision && this.dirty === dirty) {
++          this.ignoredContent = content;
++        }
++        return;
++      }
++    }
++    await this.enqueue(async () => {
++      if (this.epoch !== epoch || this.revision !== revision) {
++        this.refreshAgain = true;
++        return;
++      }
++      const latest = await this.readDisk();
++      if (!this.same(latest, content)) {
++        this.refreshAgain = true;
++        return;
++      }
++      const accepted = await this.requestReload(content, dirty, revision);
++      if (!accepted && this.dirty && !this.disposed) this.refreshAgain = true;
++    });
++  }
++
+   getContentType(): string {
+     switch (path.parse(this.uri.fsPath).ext) {
+       case ".svg":
+@@ -21,13 +221,24 @@ export class ExcalidrawDocument implements vscode.CustomDocument {
+     }
+   }
+ 
+-  constructor(uri: vscode.Uri, content: Uint8Array) {
++  constructor(uri: vscode.Uri, content: Uint8Array, restored = false) {
+     this.uri = uri;
+     this.content = content;
+     this.contentType = this.getContentType();
++    this.savedContent = content;
++    this.dirty = restored;
+   }
+ 
+   async revert() {
++    if (this.canRefresh) {
++      return this.enqueue(async () => {
++        const revision = this.revision;
++        const content = await vscode.workspace.fs.readFile(this.uri);
++        if (!await this.requestReload(content, true, revision)) {
++          throw new vscode.CancellationError();
++        }
++      });
++    }
+     const content = await vscode.workspace.fs.readFile(this.uri);
+     this.content = content;
+   }
+@@ -44,8 +255,31 @@ export class ExcalidrawDocument implements vscode.CustomDocument {
+     };
+   }
+ 
+-  async save() {
+-    this.saveAs(this.uri);
++  async save(): Promise<void> {
++    if (!this.canRefresh) return this.saveAs(this.uri);
++    return this.enqueue(async () => {
++      let snapshot = await this.flush();
++      let disk = await this.readDisk();
++      while (!this.same(disk, this.savedContent)) {
++        const overwrite = vscode.l10n.t("Overwrite file");
++        const choice = await vscode.window.showWarningMessage(
++          vscode.l10n.t("{0} changed on disk. Overwrite it with your drawing?", path.basename(this.uri.path)),
++          { modal: true }, overwrite
++        );
++        if (choice !== overwrite || this.disposed) throw new vscode.CancellationError();
++        snapshot = await this.flush();
++        const latest = await this.readDisk();
++        if (this.same(latest, disk)) break;
++        disk = latest;
++      }
++      const { content, revision } = snapshot;
++      if (!this.same(content, disk)) await vscode.workspace.fs.writeFile(this.uri, content);
++      this.savedContent = content;
++      this.ignoredContent = undefined;
++      if (revision === this.revision) this.dirty = false;
++      this._onDidRequestCanvas.fire({ type: "saved", epoch: this.epoch, revision });
++      if (revision !== this.revision) throw new vscode.CancellationError();
++    });
+   }
+ 
+   async update(content: Uint8Array) {
+@@ -53,7 +287,16 @@ export class ExcalidrawDocument implements vscode.CustomDocument {
+     this._onDidContentChange.fire();
+   }
+ 
+-  async saveAs(destination: vscode.Uri) {
++  async saveAs(destination: vscode.Uri): Promise<void> {
++    if (this.canRefresh && destination.toString() === this.uri.toString()) return this.save();
++    if (this.canRefresh) {
++      const snapshot = await this.flush();
++      await vscode.workspace.fs.writeFile(destination, snapshot.content);
++      if (snapshot.revision !== this.revision || snapshot.epoch !== this.epoch) {
++        throw new vscode.CancellationError();
++      }
++      return;
++    }
+     return vscode.workspace.fs.writeFile(destination, this.content);
+   }
+ 
+@@ -64,7 +307,15 @@ export class ExcalidrawDocument implements vscode.CustomDocument {
+   public readonly onDidDispose = this._onDidDispose.event;
+ 
+   dispose(): void {
++    this.disposed = true;
++    this.watcher?.dispose();
++    this.pendingReload?.resolve(false);
++    this.pendingReload = undefined;
++    for (const resolve of this.pendingFlush.values()) resolve(undefined);
++    this.pendingFlush.clear();
++    this._onDidRequestCanvas.dispose();
+     this._onDidDispose.fire();
+     this._onDidContentChange.dispose();
++    this._onDidDispose.dispose();
+   }
+ }
+diff --git a/src/editor.ts b/src/editor.ts
+index e9628842b46c7a0ffc43a5ab314dab91a90a95c6..c9fb3def94c292387cf4e0775f884780a965fdbe 100644
+--- a/src/editor.ts
++++ b/src/editor.ts
+@@ -95,7 +95,7 @@ export class ExcalidrawEditorProvider
+         openContext.backupId ? vscode.Uri.parse(openContext.backupId) : uri
+       );
+     }
+-    const document = new ExcalidrawDocument(uri, content);
++    const document = new ExcalidrawDocument(uri, content, !!openContext.backupId);
+ 
+     const onDidDocumentChange = document.onDidContentChange(() => {
+       this._onDidChangeCustomDocument.fire({ document });
+@@ -160,6 +160,24 @@ export class ExcalidrawEditor {
+     const onDidReceiveMessage = this.webview.onDidReceiveMessage(
+       async (msg) => {
+         switch (msg.type) {
++          case "ready":
++            this.document.startWatching();
++            break;
++          case "canvas-dirty":
++            this.document.markDirty(msg.epoch, msg.revision);
++            break;
++          case "canvas-change":
++            this.document.updateFromCanvas(new Uint8Array(msg.content), msg.epoch, msg.revision);
++            break;
++          case "flushed":
++            this.document.completeFlush(msg.id);
++            break;
++          case "content-applied":
++            this.document.completeReload(msg.id, true);
++            break;
++          case "content-rejected":
++            this.document.completeReload(msg.id, false, msg.invalid === true);
++            break;
+           case "library-change":
+             const library = msg.library;
+             await this.saveLibrary(library, libraryUri);
+@@ -182,6 +200,15 @@ export class ExcalidrawEditor {
+       this
+     );
+ 
++    const onDidRequestCanvas = this.document.onDidRequestCanvas((request) => {
++      const complete = (delivered: boolean) => {
++        if (delivered) return;
++        if (request.type === "reload") this.document.completeReload(request.id, false, true);
++        if (request.type === "flush") this.document.completeFlush(request.id, false);
++      };
++      void this.webview.postMessage(request).then(complete, () => complete(false));
++    });
++
+     const onDidChangeThemeConfiguration =
+       vscode.workspace.onDidChangeConfiguration((e) => {
+         if (!e.affectsConfiguration("excalidraw.theme", this.document.uri)) {
+@@ -263,10 +290,13 @@ export class ExcalidrawEditor {
+       imageParams: this.getImageParams(),
+       langCode: this.getLanguage(),
+       name: this.extractName(this.document.uri),
++      refreshEnabled: this.document.canRefresh,
++      dirty: this.document.dirty,
+     });
+ 
+     return new vscode.Disposable(() => {
+       onDidReceiveMessage.dispose();
++      onDidRequestCanvas.dispose();
+       onDidChangeThemeConfiguration.dispose();
+       onLibraryImport.dispose();
+       onDidChangeLibraryConfiguration.dispose();
+diff --git a/webview/src/App.tsx b/webview/src/App.tsx
+index 6a3ce01a5585f578ac526f632d599ffbf03a2cc9..0417df5cd5d2a6565d56b70d3a33a91565c51ed2 100644
+--- a/webview/src/App.tsx
++++ b/webview/src/App.tsx
+@@ -2,6 +2,7 @@ import { useEffect, useState, useRef } from "react";
+ import {
+   Excalidraw,
+   loadLibraryFromBlob,
++  loadFromBlob,
+   serializeLibraryAsJSON,
+   THEME,
+ } from "@excalidraw/excalidraw";
+@@ -17,6 +18,22 @@ import {
+   LibraryItems,
+ } from "@excalidraw/excalidraw/types"
+ import { vscode } from "./vscode.ts";
++import type { CanvasChanges } from "./changes";
++
++type ImageParams = {
++  exportBackground: boolean;
++  exportWithDarkMode: boolean;
++  exportScale: 1 | 2 | 3;
++};
++
++type ExtensionMessage =
++  | { type: "library-change"; library: string; merge: boolean }
++  | { type: "theme-change"; theme: string }
++  | { type: "language-change"; langCode: string }
++  | { type: "image-params-change"; imageParams: ImageParams }
++  | { type: "flush"; id: number }
++  | { type: "saved"; epoch: number; revision: number }
++  | { type: "reload"; id: number; epoch: number; revision: number; content: number[]; force: boolean };
+ 
+ function detectTheme() {
+   switch (document.body.className) {
+@@ -78,6 +95,7 @@ export default function App(props: {
+     exportScale: 1 | 2 | 3;
+   };
+   dirty: boolean;
++  changes?: CanvasChanges;
+   onChange: (
+     elements: readonly any[],
+     appState: Partial<AppState>,
+@@ -85,6 +103,7 @@ export default function App(props: {
+   ) => void;
+ }) {
+   const [excalidrawAPI, setExcalidrawAPI] = useState<ExcalidrawImperativeAPI>();
++  const [canvas, setCanvas] = useState({ initialData: props.initialData, epoch: 0 });
+   const libraryItemsRef = useRef(props.libraryItems);
+   const { theme, setThemeConfig } = useTheme(props.theme);
+   const [imageParams, setImageParams] = useState(props.imageParams);
+@@ -94,7 +113,13 @@ export default function App(props: {
+     if (!props.dirty) {
+       return;
+     }
+-    if (props.initialData) {
++    if (props.changes) {
++      props.changes.changed(
++        props.initialData?.elements || [],
++        props.initialData?.appState || {},
++        props.initialData?.files || {}
++      );
++    } else if (props.initialData) {
+       const { elements, appState, files } = props.initialData;
+       props.onChange(elements || [], appState || {}, files);
+     } else {
+@@ -107,10 +132,51 @@ export default function App(props: {
+   }, []);
+ 
+   useEffect(() => {
+-    const listener = async (e: any) => {
++    const listener = async (e: MessageEvent<ExtensionMessage>) => {
+       try {
+         const message = e.data;
+         switch (message.type) {
++          case "flush": {
++            props.changes?.flush();
++            vscode.postMessage({ type: "flushed", id: message.id });
++            break;
++          }
++          case "saved": {
++            props.changes?.saved(message.epoch, message.revision);
++            break;
++          }
++          case "reload": {
++            const changes = props.changes;
++            const allowed = () => changes?.canReload(message.epoch, message.revision, message.force);
++            if (!excalidrawAPI || !changes || !allowed()) {
++              vscode.postMessage({ type: "content-rejected", id: message.id });
++              break;
++            }
++            try {
++              const initialData = await loadFromBlob(
++                new Blob([new Uint8Array(message.content)], { type: "application/json" }),
++                null, null
++              );
++              if (!allowed()) {
++                vscode.postMessage({ type: "content-rejected", id: message.id });
++                break;
++              }
++              const { scrollX, scrollY, zoom } = excalidrawAPI.getAppState();
++              changes.reset(message.epoch);
++              setCanvas({
++                epoch: message.epoch,
++                initialData: {
++                  ...initialData,
++                  appState: { ...initialData.appState, scrollX, scrollY, zoom },
++                },
++              });
++              vscode.postMessage({ type: "content-applied", id: message.id });
++            } catch (error) {
++              vscode.postMessage({ type: "content-rejected", id: message.id, invalid: true });
++              throw error;
++            }
++            break;
++          }
+           case "library-change": {
+             const blob = new Blob([message.library], {
+               type: "application/json",
+@@ -150,6 +216,7 @@ export default function App(props: {
+       }
+     };
+     window.addEventListener("message", listener);
++    if (excalidrawAPI && props.changes) vscode.postMessage({ type: "ready" });
+ 
+     return () => {
+       window.removeEventListener("message", listener);
+@@ -159,6 +226,7 @@ export default function App(props: {
+   return (
+     <div className="excalidraw-wrapper">
+       <Excalidraw
++        key={canvas.epoch}
+         excalidrawAPI={(api) => setExcalidrawAPI(api)}
+         UIOptions={{
+           canvasActions: {
+@@ -171,18 +239,16 @@ export default function App(props: {
+         theme={theme}
+         viewModeEnabled={props.viewModeEnabled}
+         initialData={{
+-          ...props.initialData,
+-          libraryItems: props.libraryItems,
+-          scrollToContent: true,
++          ...canvas.initialData,
++          libraryItems: libraryItemsRef.current,
++          scrollToContent: canvas.epoch === 0,
+         }}
+         libraryReturnUrl={"vscode://pomdtr.excalidraw-editor/importLib"}
+-        onChange={(elements, appState, files) =>
+-          props.onChange(
+-            elements,
+-            { ...appState, ...imageParams, exportEmbedScene: true },
+-            files
+-          )
+-        }
++        onChange={(elements, appState, files) => {
++          const state = { ...appState, ...imageParams, exportEmbedScene: true };
++          if (props.changes) props.changes.changed(elements, state, files, canvas.epoch);
++          else props.onChange(elements, state, files);
++        }}
+         onLinkOpen={(element, event) => {
+           vscode.postMessage({
+             type: "link-open",
+diff --git a/webview/src/main.tsx b/webview/src/main.tsx
+index 90414b24ad88b310ef4dda25bd92644919a6dfaa..23c96e0b4dbfbb636398503aaed17fde6826fbfe 100644
+--- a/webview/src/main.tsx
++++ b/webview/src/main.tsx
+@@ -8,6 +8,7 @@ import ReactDOM from "react-dom";
+ import { Base64 } from "js-base64";
+ 
+ import App from "./App";
++import { CanvasChanges } from "./changes";
+ import { sendChangesToVSCode, vscode } from "./vscode.ts";
+ import {
+   AppState,
+@@ -111,7 +112,8 @@ async function main() {
+       }, 250);
+     };
+ 
+-    const isDirty = !initialData || config.contentType != initialContentType;
++    const isDirty = (config.refreshEnabled && !!config.dirty) || !initialData || config.contentType != initialContentType;
++    const changes = config.refreshEnabled ? new CanvasChanges(isDirty) : undefined;
+     ReactDOM.render(
+       <React.StrictMode>
+         <App
+@@ -129,6 +131,7 @@ async function main() {
+           imageParams={config.imageParams}
+           langCode={config.langCode}
+           dirty={isDirty}
++          changes={changes}
+         />
+       </React.StrictMode>,
+       rootElement
+diff --git a/webview/src/changes.ts b/webview/src/changes.ts
+new file mode 100644
+index 0000000..18a7cf8
+--- /dev/null
++++ b/webview/src/changes.ts
+@@ -0,0 +1,106 @@
++import { hashElementsVersion, serializeAsJSON } from "@excalidraw/excalidraw";
++import type { AppState, BinaryFiles } from "@excalidraw/excalidraw/types";
++import { debounce } from "lodash-es";
++import { vscode } from "./vscode";
++
++type Elements = Parameters<typeof serializeAsJSON>[0];
++
++export class CanvasChanges {
++  public epoch = 0;
++  public revision = 0;
++  private previous?: {
++    elements: Elements;
++    version: number;
++    background: Partial<AppState>["viewBackgroundColor"];
++    exportBackground: Partial<AppState>["exportBackground"];
++    exportWithDarkMode: Partial<AppState>["exportWithDarkMode"];
++    exportScale: Partial<AppState>["exportScale"];
++    exportEmbedScene: Partial<AppState>["exportEmbedScene"];
++  };
++  private previousFiles = new Map<string, { dataURL: string; mimeType: string }>();
++  private pending?: {
++    elements: Elements;
++    appState: Partial<AppState>;
++    files: BinaryFiles;
++    epoch: number;
++    revision: number;
++  };
++  private readonly sendLater = debounce(() => this.flush(), 250);
++
++  constructor(private dirty: boolean) {}
++
++  public changed(
++    elements: Elements,
++    appState: Partial<AppState>,
++    files: BinaryFiles = {},
++    epoch = this.epoch
++  ) {
++    if (epoch !== this.epoch) return;
++    const previous = this.previous;
++    const version = hashElementsVersion(elements);
++    const entries = Object.entries(files);
++    const sameFiles = entries.length === this.previousFiles.size && entries.every(([id, file]) => {
++      const before = this.previousFiles.get(id);
++      return !!before && before.dataURL === file.dataURL && before.mimeType === file.mimeType;
++    });
++    if (previous && previous.version === version && sameFiles &&
++      previous.elements.length === elements.length &&
++      previous.elements.every((element, index) => element === elements[index]) &&
++      previous.background === appState.viewBackgroundColor &&
++      previous.exportBackground === appState.exportBackground &&
++      previous.exportWithDarkMode === appState.exportWithDarkMode &&
++      previous.exportScale === appState.exportScale &&
++      previous.exportEmbedScene === appState.exportEmbedScene) return;
++    const initial = previous === undefined;
++    this.previous = {
++      elements: [...elements], version,
++      background: appState.viewBackgroundColor,
++      exportBackground: appState.exportBackground,
++      exportWithDarkMode: appState.exportWithDarkMode,
++      exportScale: appState.exportScale,
++      exportEmbedScene: appState.exportEmbedScene,
++    };
++    this.previousFiles = new Map(entries.map(([id, file]) => [id, {
++      dataURL: file.dataURL, mimeType: file.mimeType,
++    }]));
++    if (initial && !this.dirty) return;
++    this.dirty = true;
++    this.revision += 1;
++    this.pending = { elements: [...elements], appState, files, epoch, revision: this.revision };
++    vscode.postMessage({ type: "canvas-dirty", epoch, revision: this.revision });
++    this.sendLater();
++  }
++
++  public flush() {
++    this.sendLater.cancel();
++    const pending = this.pending;
++    this.pending = undefined;
++    if (!pending || pending.epoch !== this.epoch) return;
++    vscode.postMessage({
++      type: "canvas-change",
++      content: Array.from(new TextEncoder().encode(
++        serializeAsJSON(pending.elements, pending.appState, pending.files, "local")
++      )),
++      epoch: pending.epoch,
++      revision: pending.revision,
++    });
++  }
++
++  public canReload(epoch: number, revision: number, force: boolean) {
++    return epoch === this.epoch + 1 && revision === this.revision && (force || !this.dirty);
++  }
++
++  public reset(epoch: number) {
++    this.sendLater.cancel();
++    this.pending = undefined;
++    this.previous = undefined;
++    this.previousFiles.clear();
++    this.epoch = epoch;
++    this.revision = 0;
++    this.dirty = false;
++  }
++
++  public saved(epoch: number, revision: number) {
++    if (epoch === this.epoch && revision === this.revision) this.dirty = false;
++  }
++}
+diff --git a/l10n/bundle.l10n.json b/l10n/bundle.l10n.json
+new file mode 100644
+index 0000000..b3a5489
+--- /dev/null
++++ b/l10n/bundle.l10n.json
+@@ -0,0 +1,8 @@
++{
++  "Could not refresh the drawing: {0}": "Could not refresh the drawing: {0}",
++  "Reload from disk": "Reload from disk",
++  "Keep drawing": "Keep drawing",
++  "{0} changed on disk. Reloading will discard your unsaved drawing edits.": "{0} changed on disk. Reloading will discard your unsaved drawing edits.",
++  "Overwrite file": "Overwrite file",
++  "{0} changed on disk. Overwrite it with your drawing?": "{0} changed on disk. Overwrite it with your drawing?"
++}
