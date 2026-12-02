@@ -28,6 +28,20 @@ type RequestInput = {
   [K in Outgoing['kind']]: Omit<Extract<Outgoing, { kind: K }>, 'id'>
 }[Outgoing['kind']]
 type Welcome = Extract<ServerMessage, { kind: 'welcome' }>
+function connectionFailureCode(error: unknown): string {
+  if (error instanceof Error) {
+    if (
+      'code' in error &&
+      typeof error.code === 'string' &&
+      /^[A-Z][A-Z0-9_]{0,63}$/.test(error.code)
+    )
+      return error.code
+    if (error.message.length <= 64 && /^[a-z]+(?:-[a-z0-9]+)+$/.test(error.message))
+      return error.message
+  }
+  return 'engine-connect-failed'
+}
+
 export type EngineClientErrorCode = 'not-installed'
 type StateListener = (
   state: EngineState,
@@ -77,8 +91,12 @@ export class EngineClient {
   private viewVisible = true
   private focusedProjectId: string | null = null
   private everConnected = false
+  private lastFailure: string | null = null
 
   constructor(readonly options: EngineClientOptions) {}
+  get lastConnectionFailure(): string | null {
+    return this.lastFailure
+  }
   private isClosed(): boolean {
     return this.closed
   }
@@ -145,9 +163,14 @@ export class EngineClient {
     if (this.closed) return Promise.reject(new Error('engine-client-closed'))
     if (this.welcome !== null && this.socket !== null && !this.socket.destroyed)
       return Promise.resolve(this.welcome)
-    this.connecting ??= this.startOrAttach().finally(() => {
-      this.connecting = null
-    })
+    this.connecting ??= this.startOrAttach()
+      .catch((error: unknown) => {
+        this.lastFailure = connectionFailureCode(error)
+        throw error
+      })
+      .finally(() => {
+        this.connecting = null
+      })
     return this.connecting
   }
   private runtimeCommand(): { executable: string; main: string; build: string } {
@@ -218,7 +241,8 @@ export class EngineClient {
         stdio: ['ignore', log, log],
       }
     )
-    child.on('error', () => {
+    child.on('error', (error) => {
+      this.lastFailure = connectionFailureCode(error)
       this.report('stopped')
     })
     child.unref()
@@ -246,6 +270,7 @@ export class EngineClient {
         try {
           return await this.attach(descriptor)
         } catch (error) {
+          this.lastFailure = connectionFailureCode(error)
           lastError = error
           if (
             error instanceof Error &&
@@ -269,6 +294,7 @@ export class EngineClient {
           lockHeld = await this.lockHeld()
         } catch (error) {
           if (!(error instanceof Error) || error.message !== 'engine-install-changed') throw error
+          this.lastFailure = connectionFailureCode(error)
           lastError = error
           continue
         }
@@ -290,6 +316,7 @@ export class EngineClient {
           this.start()
         } catch (error) {
           if (!(error instanceof Error) || error.message !== 'engine-install-changed') throw error
+          this.lastFailure = connectionFailureCode(error)
           lastError = error
           continue
         }
@@ -388,6 +415,7 @@ export class EngineClient {
           this.everConnected = true
           this.socket = socket
           this.welcome = message
+          this.lastFailure = null
           this.report(this.mismatch ? 'restart-required' : 'connected', message.activity)
           for (const pending of this.pending.values()) socket.write(encodeFrame(pending.message))
           this.focus(

@@ -23,6 +23,9 @@
   },
   "app": {
     "name": "Chorus",
+    "engineConnecting": "Connecting to Chorus…",
+    "engineWaiting": "Chorus is still waiting for its engine.",
+    "engineUnavailable": "Chorus couldn't reach its engine.",
     "tagline": "Work with several coding agents in one conversation, on your own machine.",
     "noteTool": {
       "bold": "Bold",

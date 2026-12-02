@@ -30,6 +30,34 @@ Nothing here can be finished by me alone.
 
 ## Open
 
+### C-070 · Something deletes `/tmp/chorus-engine-<uid>` under a running engine, and nobody knows what
+
+**Noticed 2026-12-01**, when four relaunches between 17:37 and 17:47 all landed on
+Add Project. The engine (pid 72416, up since Nov 24) was alive, held its lock,
+kept writing events, and still had its socket open on fd 21 at 17:40:13 — but at
+17:40:56 both `/tmp/chorus-engine-502/5a91013f3cf3617b4870.sock` and the folder
+around it were gone, so no window could reach it. Recovery was stopping that
+engine; no data was lost.
+
+**What it is not, as far as anyone could check.** No repo code deletes that
+folder. No agent session log or `~/.zsh_history` entry globs it. macOS's nightly
+`/usr/libexec/tmp_cleaner` ran Dec 1 00:00:00–00:00:05, but it removes only
+regular files and _empty_ directories older than three days, which cannot explain
+the socket going. A second engine cannot have unlinked it either: it must take the
+profile lock first (`apps/engine/src/server.ts:86`), and the running one held it.
+Closing any listener on that exact path would unlink the file (libuv's
+`uv__pipe_close`), but not the folder.
+
+**Why it still matters after the fix.** The engine now notices a missing socket
+and listens again, and logs once when it finds the path gone and once when it is
+back. That makes the outage short; it does not say who caused it. The log line's
+timestamp is the first real clue this has had.
+
+**Done when** the next occurrence's timestamp has been matched to a process — the
+unified log (`log show` around that minute), any cleaner or sync tool, or a script
+run then — and that process is either stopped from touching the folder or the
+socket moves somewhere it does not reach.
+
 ### C-069 · `traffic-drive.mjs` fails somewhere different every run, and one of those places may be the app
 
 **Noticed 2026-09-25**, while proving a CSS change to the traffic inspector. Five

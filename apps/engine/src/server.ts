@@ -9,10 +9,11 @@ import {
   rmSync,
   unlinkSync,
   watch,
+  type BigIntStats,
   type FSWatcher,
 } from 'node:fs'
-import { createServer, type Socket } from 'node:net'
-import { join } from 'node:path'
+import { createServer, type Server, type Socket } from 'node:net'
+import { dirname, join } from 'node:path'
 import { z } from 'zod'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import type { AgentAdapter } from '@chorus/agent-protocol'
@@ -461,7 +462,11 @@ export async function serveEngine(
     return result
   }
 
-  const server = createServer((socket) => {
+  const accept = (socket: Socket): void => {
+    if (closing !== null) {
+      socket.destroy()
+      return
+    }
     connections.add(socket)
     let peer: EnginePeer | null = null
     const helloDeadline = setTimeout(() => {
@@ -684,13 +689,96 @@ export async function serveEngine(
         browser.releaseShell(peer)
       }
     })
-  })
-  try {
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject)
-      server.listen(socketPath, resolve)
+  }
+
+  let listener: Server | null = null
+  let socketIdentity: BigIntStats | undefined
+  let socketPoll: ReturnType<typeof setInterval> | null = null
+  let binding: Promise<void> | null = null
+  const draining = new Set<Promise<void>>()
+  const socketWarnings = new Set<string>()
+  const warnSocket = (message: string, details: Record<string, string>): void => {
+    if (socketWarnings.has(message)) return
+    socketWarnings.add(message)
+    log.warn(message, { socketPath, ...details })
+  }
+  const recoveredSocket = (): void => {
+    if (socketWarnings.size === 0) return
+    socketWarnings.clear()
+    log.info('engine socket reachable again', { socketPath })
+  }
+  const ownsSocket = (facts: BigIntStats | undefined): boolean =>
+    socketIdentity !== undefined &&
+    facts !== undefined &&
+    facts.isSocket() &&
+    facts.dev === socketIdentity.dev &&
+    facts.ino === socketIdentity.ino
+  const closeListener = (server: Server): void => {
+    const drained = new Promise<void>((resolve) => {
+      server.close(() => resolve())
     })
-    if (process.platform !== 'win32') chmodSync(socketPath, 0o600)
+    draining.add(drained)
+    void drained.then(() => {
+      draining.delete(drained)
+    })
+  }
+  const retireListener = (): void => {
+    if (listener !== null) closeListener(listener)
+    listener = null
+    socketIdentity = undefined
+  }
+  const bindListener = async (): Promise<void> => {
+    const server = createServer(accept)
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(socketPath, resolve)
+      })
+      if (process.platform !== 'win32') {
+        chmodSync(socketPath, 0o600)
+        socketIdentity = lstatSync(socketPath, { bigint: true })
+      }
+      listener = server
+    } catch (error) {
+      closeListener(server)
+      throw error
+    }
+  }
+  const pollSocket = (): void => {
+    if (closing !== null || binding !== null) return
+    try {
+      const facts = lstatSync(socketPath, { bigint: true, throwIfNoEntry: false })
+      if (facts !== undefined) {
+        if (ownsSocket(facts)) recoveredSocket()
+        else warnSocket('engine socket path is occupied by an unexpected entry', {})
+        return
+      }
+      const parent = lstatSync(dirname(socketPath), { throwIfNoEntry: false })
+      warnSocket('engine socket disappeared', {
+        missing: parent === undefined ? 'folder' : 'socket',
+      })
+      socketPathFor(options.dataDirectory)
+      retireListener()
+      binding = bindListener()
+        .then(() => {
+          if (closing === null) recoveredSocket()
+        })
+        .catch((error: unknown) => {
+          warnSocket('engine socket could not be rebound', { error: String(error) })
+        })
+        .finally(() => {
+          binding = null
+        })
+    } catch (error) {
+      warnSocket('engine socket path could not be prepared', { error: String(error) })
+    }
+  }
+  try {
+    await bindListener()
+    if (process.platform !== 'win32') {
+      socketPoll = setInterval(pollSocket, 1000)
+      socketPoll.unref()
+    }
     writeDescriptor(options.dataDirectory, descriptor)
     installWatcher = watch(options.dataDirectory, (_event, filename) => {
       if (filename === null || filename === 'engine-install.json') publishUpdate()
@@ -720,6 +808,8 @@ export async function serveEngine(
   }
   function close(): Promise<void> {
     closing ??= (async () => {
+      if (socketPoll !== null) clearInterval(socketPoll)
+      socketPoll = null
       if (idle !== null) clearInterval(idle)
       idle = null
       installWatcher?.close()
@@ -728,14 +818,12 @@ export async function serveEngine(
       cleanupTimer = null
       if (shutdownTimer !== null) clearTimeout(shutdownTimer)
       shutdownTimer = null
+      await binding
+      retireListener()
       for (const state of states.values()) state.remember(runtime)
       for (const stop of stops) stop()
       for (const socket of connections) socket.destroy()
-      await new Promise<void>((resolve) => {
-        server.close(() => {
-          resolve()
-        })
-      })
+      await Promise.all(draining)
       traffic.close()
       run.close()
       git.close()

@@ -8,7 +8,7 @@ import type { AgentProbeResult, IpcRequest, IpcResponse } from '../../shared/ipc
 import type { WindowRole } from '../../shared/detached-window-ipc.js'
 import { ChorusLogo } from './ChorusLogo.js'
 import { LogViewer } from './LogViewer.js'
-import { fail, type SessionCarry, type SessionInfo } from './Session.js'
+import { fail, readable, type SessionCarry, type SessionInfo } from './Session.js'
 import { holdShellCloses } from './project-shell-closes.js'
 import { SessionHost } from './SessionHost.js'
 import { useConversationStarts } from './useConversationStarts.js'
@@ -54,6 +54,8 @@ import { runningPlatform, setRunningPlatform } from './shortcuts.js'
  * worst case is a card that says one unread instead of none.
  */
 const SEEN_DEBOUNCE_MS = 1_000
+type StartupRead = 'info' | 'probes' | 'profiles' | 'projects' | 'settings' | 'restore'
+type StartupStage = 'grace' | 'connecting' | 'slow' | 'ready'
 
 export function App({ role }: { readonly role: WindowRole }): React.JSX.Element {
   const capabilities = useHostCapabilities()
@@ -175,8 +177,10 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
   const [showingSettings, setShowingSettings] = useState(false)
   const [showingHistory, setShowingHistory] = useState(false)
   const [addingRemoteProject, setAddingRemoteProject] = useState(false)
-  const [restoring, setRestoring] = useState(true)
-  const [restored, setRestored] = useState(false)
+  const [startupStage, setStartupStage] = useState<StartupStage>('grace')
+  const [startupError, setStartupError] = useState<string | null>(null)
+  const retryStartup = useRef<(() => void) | null>(null)
+  const startupReady = startupStage === 'ready'
   const [zoom, setZoom] = useState<number | null>(null)
 
   useEffect(() => {
@@ -752,89 +756,148 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
   }, [role])
 
   useEffect(() => {
-    window.chorus
-      .getAppInfo()
-      .then(({ appVersion: version, home: where, platform }) => {
-        setAppVersion(version)
-        setHome(where)
-        // Held at module scope in `shortcuts.ts` rather than in state: the
-        // keyboard handlers read it at event time, and Workspace's listener
-        // effect is deliberately `[]` so a prop would be captured stale.
-        setRunningPlatform(platform)
-      })
-      .catch(() => {
-        setAppVersion(null)
-      })
-    /*
-     * One listener for the app, writing into the store — Phase 6.
-     *
-     * It was a listener per `Session`, and only the active tab of each group is
-     * mounted: a push for a conversation whose tab was in the background reached
-     * nothing, and switching back re-created the component with empty state. The
-     * editor context is state rather than an event, so it belongs where the
-     * pulse does — outside the component that draws it.
-     */
-    window.chorus.probeAgents().then(setProbes).catch(fail(setError))
-    window.chorus.profiles().then(setProfiles).catch(fail(setError))
-    window.chorus
-      .listProjects({})
-      .then(({ projects: listed }) => {
-        setProjects(listed)
-      })
-      .catch(fail(setError))
-    window.chorus
-      .readSettings()
-      .then(({ cwd, profileId, explainLanguage: language }) => {
-        setDefaults({ cwd, profileId })
-        setExplainLanguage(language)
-      })
-      .catch(fail(setError))
+    const succeeded = new Set<StartupRead>()
+    const ready = (): boolean => succeeded.has('projects') && succeeded.has('restore')
+    let generation = 0
+    let grace: ReturnType<typeof setTimeout> | undefined
+    let deadline: ReturnType<typeof setTimeout> | undefined
+    const clearTimers = (): void => {
+      clearTimeout(grace)
+      clearTimeout(deadline)
+    }
+    const startAttempt = (): void => {
+      if (ready()) return
+      const attempt = ++generation
+      const current = (): boolean => generation === attempt
+      let failure: string | null = null
+      clearTimers()
+      setStartupError(null)
+      setStartupStage(attempt === 1 ? 'grace' : 'connecting')
+      if (!succeeded.has('settings')) setSettingsRead(false)
+      async function read<T>(
+        name: StartupRead,
+        load: () => Promise<T>,
+        apply: (value: T) => void
+      ): Promise<void> {
+        if (succeeded.has(name)) return
+        try {
+          const value = await load()
+          if (!current()) return
+          apply(value)
+          succeeded.add(name)
+          if (ready()) {
+            clearTimers()
+            setStartupStage('ready')
+            setStartupError(null)
+            if (failure !== null) {
+              setError(failure)
+              failure = null
+            }
+          }
+        } catch (error) {
+          if (!current()) return
+          if (name === 'info') {
+            setAppVersion(null)
+            if (!ready()) setStartupError(readable(error))
+            return
+          }
+          const message = readable(error)
+          if (ready()) setError(message)
+          else {
+            failure = message
+            setStartupError(message)
+          }
+        }
+      }
+      void read(
+        'info',
+        () => window.chorus.getAppInfo(),
+        ({ appVersion: version, home: where, platform }) => {
+          setAppVersion(version)
+          setHome(where)
+          // Held at module scope in `shortcuts.ts` rather than in state: the
+          // keyboard handlers read it at event time, and Workspace's listener
+          // effect is deliberately `[]` so a prop would be captured stale.
+          setRunningPlatform(platform)
+        }
+      )
       /*
-       * Answered, whether or not it answered well.
+       * One listener for the app, writing into the store — Phase 6.
        *
-       * The auto-start effect waits on this, so it has to be set on the failure
-       * path too — a settings file that cannot be read must still leave the app
-       * able to open a session, just with the built-in defaults.
+       * It was a listener per `Session`, and only the active tab of each group is
+       * mounted: a push for a conversation whose tab was in the background reached
+       * nothing, and switching back re-created the component with empty state. The
+       * editor context is state rather than an event, so it belongs where the
+       * pulse does — outside the component that draws it.
        */
-      .finally(() => {
-        setSettingsRead(true)
-      })
+      void read('probes', () => window.chorus.probeAgents(), setProbes)
+      void read('profiles', () => window.chorus.profiles(), setProfiles)
+      void read(
+        'projects',
+        () => window.chorus.listProjects({}),
+        ({ projects: listed }) => setProjects(listed)
+      )
+      void read(
+        'settings',
+        () => window.chorus.readSettings(),
+        ({ cwd, profileId, explainLanguage }) => {
+          setDefaults({ cwd, profileId })
+          setExplainLanguage(explainLanguage)
+        }
+      )
+        /*
+         * Answered, whether or not it answered well.
+         *
+         * The auto-start effect waits on this, so it has to be set on the failure
+         * path too — a settings file that cannot be read must still leave the app
+         * able to open a session, just with the built-in defaults.
+         */
+        .finally(() => {
+          if (current()) setSettingsRead(true)
+        })
 
-    /*
-     * The visual grace may expire, but a new session still waits for the real
-     * restore result. That distinction prevents one slow provider from creating
-     * another duplicate session on every launch.
-     */
-    const grace = setTimeout(() => {
-      setRestoring(false)
-    }, 1_500)
-    const reopen: Promise<IpcResponse<'conversation:restore'>> =
-      role.kind === 'detached'
-        ? window.chorus.readDetachedBootstrap().then(({ projectId, slice, conversations }) => ({
-            sessions: conversations,
-            workspace: detachedSnapshot(projectId, slice),
-          }))
-        : !capabilities.detachedWindows
-          ? window.chorus.restoreConversations()
-          : Promise.all([
-              window.chorus.restoreConversations(),
-              window.chorus.readDetachedState(),
-            ]).then(([restored, { entries }]) => {
-              useWorkspaceStore
-                .getState()
-                .setDetached(
-                  Object.fromEntries(entries.map((entry) => [entry.projectId, entry.returnSlot]))
-                )
-              return {
-                ...restored,
-                workspace:
-                  restored.workspace === null
-                    ? null
-                    : applyDetachedEntries(restored.workspace, entries),
-              }
-            })
-    reopen
-      .then(({ sessions: reopened, workspace }) => {
+      /*
+       * The visual grace may expire, but a new session still waits for the real
+       * restore result. That distinction prevents one slow provider from creating
+       * another duplicate session on every launch.
+       */
+      if (attempt === 1) {
+        grace = setTimeout(() => {
+          if (current()) setStartupStage('connecting')
+        }, 1_500)
+      }
+      deadline = setTimeout(() => {
+        if (current()) setStartupStage('slow')
+      }, 15_000)
+      const reopen = (): Promise<IpcResponse<'conversation:restore'>> =>
+        role.kind === 'detached'
+          ? window.chorus.readDetachedBootstrap().then(({ projectId, slice, conversations }) => ({
+              sessions: conversations,
+              workspace: detachedSnapshot(projectId, slice),
+            }))
+          : !capabilities.detachedWindows
+            ? window.chorus.restoreConversations()
+            : Promise.all([
+                window.chorus.restoreConversations(),
+                window.chorus.readDetachedState(),
+              ]).then(([restored, { entries }]) => {
+                if (current())
+                  useWorkspaceStore
+                    .getState()
+                    .setDetached(
+                      Object.fromEntries(
+                        entries.map((entry) => [entry.projectId, entry.returnSlot])
+                      )
+                    )
+                return {
+                  ...restored,
+                  workspace:
+                    restored.workspace === null
+                      ? null
+                      : applyDetachedEntries(restored.workspace, entries),
+                }
+              })
+      void read('restore', reopen, ({ sessions: reopened, workspace }) => {
         /*
          * Merged out here, and the store written after — C-048.
          *
@@ -935,14 +998,13 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
           updateSessions(() => merged)
         }
       })
-      .catch(fail(setError))
-      .finally(() => {
-        clearTimeout(grace)
-        setRestoring(false)
-        setRestored(true)
-      })
+    }
+    retryStartup.current = startAttempt
+    startAttempt()
     return () => {
-      clearTimeout(grace)
+      generation += 1
+      clearTimers()
+      retryStartup.current = null
     }
   }, [updateSessions, role.kind, capabilities.detachedWindows])
 
@@ -1549,11 +1611,20 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
   useEffect(() => {
     if (role.kind === 'detached') return
     if (autoStarted.current) return
-    if (!restored || !settingsRead || starting || sessions.length > 0 || error !== null) return
+    if (!startupReady || !settingsRead || starting || sessions.length > 0 || error !== null) return
     if (projects.length === 0) return
     autoStarted.current = true
     start()
-  }, [restored, settingsRead, starting, sessions.length, error, projects.length, start, role.kind])
+  }, [
+    startupReady,
+    settingsRead,
+    starting,
+    sessions.length,
+    error,
+    projects.length,
+    start,
+    role.kind,
+  ])
 
   /**
    * An aside stops being a footnote and becomes a room.
@@ -1941,7 +2012,25 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
   const stoppingToasts: readonly ToastMessage[] = stopping
     ? [{ key: 'stopping', text: t('workspace.stopping'), tone: 'status', onDismiss: null }]
     : []
-  const toastStack = <ToastStack messages={[...errorToasts, ...restartToasts, ...stoppingToasts]} />
+  const showStartupStatus = !startupReady && (startupStage !== 'grace' || startupError !== null)
+  const waitingText = startupStage === 'slow' ? t('app.engineWaiting') : t('app.engineConnecting')
+  const startupToasts: readonly ToastMessage[] =
+    showStartupStatus && sessions.length > 0
+      ? [
+          {
+            key: 'startup',
+            text:
+              startupError === null ? waitingText : `${t('app.engineUnavailable')} ${startupError}`,
+            tone: startupError === null ? 'status' : 'bad',
+            onDismiss: null,
+          },
+        ]
+      : []
+  const toastStack = (
+    <ToastStack
+      messages={[...errorToasts, ...restartToasts, ...stoppingToasts, ...startupToasts]}
+    />
+  )
 
   const sheets = (
     <>
@@ -2005,10 +2094,35 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
     </>
   )
 
-  if (restoring) {
+  const hasWorkspace = sessions.length > 0 || projects.length > 0
+  if (!startupReady && sessions.length === 0) {
+    const startupNotice = showStartupStatus ? (
+      <div className={startupError === null ? 'notice' : 'notice notice--bad'}>
+        {startupError !== null ? (
+          <div role="alert">
+            <p>{t('app.engineUnavailable')}</p>
+            <p>{startupError}</p>
+          </div>
+        ) : (
+          <p role="status">{waitingText}</p>
+        )}
+        {(startupStage === 'slow' || startupError !== null) && (
+          <button type="button" className="btn btn--go" onClick={() => retryStartup.current?.()}>
+            {t('conversation.tryAgain')}
+          </button>
+        )}
+      </div>
+    ) : null
     return (
       <>
-        <div className="empty" aria-busy="true" />
+        <div className="empty" aria-busy={startupNotice === null}>
+          {startupNotice !== null && (
+            <div className="empty-inner">
+              <ChorusLogo label={t('app.name')} />
+              {startupNotice}
+            </div>
+          )}
+        </div>
         {toastStack}
       </>
     )
@@ -2026,7 +2140,7 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
    * The plan describes exactly this screen: "the clean product starts with an
    * empty Projects rail and one primary action: Add Project."
    */
-  if (sessions.length === 0 && projects.length === 0 && error === null) {
+  if (startupReady && !hasWorkspace && error === null) {
     return (
       <>
         {toastStack}
@@ -2069,7 +2183,7 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
    * dismissible `ErrorNotice`, which is the right weight for "one thing failed"
    * rather than "the app did not start".
    */
-  if (sessions.length === 0 && (projects.length === 0 || noAgentInstalled(probes))) {
+  if (startupReady && sessions.length === 0 && (!hasWorkspace || noAgentInstalled(probes))) {
     return (
       <>
         <ToastStack messages={restartToasts} />

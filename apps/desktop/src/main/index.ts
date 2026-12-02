@@ -115,6 +115,7 @@ interface EngineWindow {
   readonly window: BrowserWindow
   readonly role: WindowRole
   readonly client: EngineClient
+  readonly dispose: () => void
   readonly contexts: Map<string, WorkbenchContextReport>
   readonly clearedContexts: Map<string, WorkbenchContextReport>
   presence: ShellPresence
@@ -242,10 +243,26 @@ function connectWindow(window: BrowserWindow, role: WindowRole): EngineWindow {
     trusted: true,
     secrets: () => readAgentKeys(userData),
   })
+  let wait: { startedAt: number; timer: ReturnType<typeof setTimeout>; warned: boolean } | null =
+    null
+  const finishWait = (connected: boolean): void => {
+    if (wait === null) return
+    clearTimeout(wait.timer)
+    if (connected && wait.warned)
+      mainLog?.info('engine window connected after waiting', {
+        waitedMs: Date.now() - wait.startedAt,
+        role: role.kind,
+      })
+    wait = null
+  }
   const entry: EngineWindow = {
     window,
     role,
     client,
+    dispose: () => {
+      finishWait(false)
+      client.dispose()
+    },
     contexts: new Map(),
     clearedContexts: new Map(),
     presence: {
@@ -289,6 +306,25 @@ function connectWindow(window: BrowserWindow, role: WindowRole): EngineWindow {
   client.onState((state) => {
     const changed = entry.state !== state
     entry.state = state
+    if (state === 'connecting' || state === 'reconnecting') {
+      if (wait === null) {
+        const startedAt = Date.now()
+        const timer = setTimeout(() => {
+          if (wait === null) return
+          wait.warned = true
+          mainLog?.warn('window is waiting for the engine', {
+            waitedMs: Date.now() - startedAt,
+            state: entry.state,
+            role: role.kind,
+            lastFailure: client.lastConnectionFailure ?? 'none',
+          })
+        }, 5000)
+        timer.unref()
+        wait = { startedAt, timer, warned: false }
+      }
+    } else if (state === 'connected' || state === 'stopped') {
+      finishWait(state === 'connected')
+    }
     deliver(entry, ENGINE_STATUS_CHANNEL, { state })
     if (changed && state === 'connected') resetWorkbenchReviews(window.webContents)
     if (state === 'connected') entry.update = null
@@ -296,6 +332,7 @@ function connectWindow(window: BrowserWindow, role: WindowRole): EngineWindow {
       void client
         .connect()
         .then(async () => {
+          finishWait(true)
           publishPresence(entry)
           for (const [key, report] of entry.clearedContexts)
             if (![...engineWindows.values()].some((owner) => owner.contexts.has(key)))
@@ -327,10 +364,11 @@ function connectWindow(window: BrowserWindow, role: WindowRole): EngineWindow {
     publishPresence(entry)
   })
   window.webContents.once('destroyed', () => {
-    client.dispose()
+    entry.dispose()
     engineWindows.delete(window.webContents)
   })
   void client.connect().catch((error: unknown) => {
+    finishWait(false)
     mainLog?.warn('engine connection failed', { error: String(error) })
     entry.state =
       error instanceof Error && error.message === 'engine-client-outdated'
@@ -983,7 +1021,7 @@ app.on('window-all-closed', () => {
 async function shutDownEverything(): Promise<void> {
   driveSurfaces?.close()
   driveSurfaces = null
-  for (const entry of engineWindows.values()) entry.client.dispose()
+  for (const entry of engineWindows.values()) entry.dispose()
   engineWindows.clear()
   setWorkbenchContextSink(null)
   setWorkbenchSurfaceGoneSink(null)
