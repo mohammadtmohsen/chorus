@@ -21,6 +21,7 @@ import {
   BROWSER_CLOSED_MAX,
   BROWSER_DEVTOOLS_ROW_WHEEL_CHANNEL,
   BROWSER_ERROR_MAX,
+  BROWSER_ICON_MAX,
   BROWSER_PAGE_CANDIDATE_CHANNEL,
   BROWSER_PAGE_FILL_CHANNEL,
   BROWSER_PAGE_FORM_CHANNEL,
@@ -92,6 +93,7 @@ const PROMPT_TTL_MS = 300_000
 const IDENTIFIER_TTL_MS = 300_000
 const FAVICON_TIMEOUT_MS = 5_000
 const FAVICON_BYTES_MAX = 24_000
+const FAVICON_CANDIDATES_MAX = 8
 const FAVICON_TYPES = new Set([
   'image/png',
   'image/jpeg',
@@ -257,14 +259,24 @@ function clampUrl(url: string): string | null {
   return url !== '' && url.length <= BROWSER_URL_MAX ? url : null
 }
 
+function isIconSource(url: string): boolean {
+  if (!url.startsWith('data:')) return url.length <= BROWSER_URL_MAX && /^https?:/i.test(url)
+  if (url.length > BROWSER_ICON_MAX || !BrowserIcon.safeParse(url).success) return false
+  return Buffer.byteLength(url.slice(url.indexOf(',') + 1), 'base64') <= FAVICON_BYTES_MAX
+}
+
 async function readIcon(source: Session, url: string, signal: AbortSignal): Promise<string | null> {
   const response = await source.fetch(url, { signal })
-  if (!response.ok) return null
   const type = (response.headers.get('content-type') ?? '').split(';')[0]?.trim().toLowerCase()
   const declared = Number(response.headers.get('content-length') ?? '0')
   const body = response.body
   if (body === null) return null
-  if (type === undefined || !FAVICON_TYPES.has(type) || declared > FAVICON_BYTES_MAX) {
+  if (
+    !response.ok ||
+    type === undefined ||
+    !FAVICON_TYPES.has(type) ||
+    declared > FAVICON_BYTES_MAX
+  ) {
     await body.cancel()
     return null
   }
@@ -1555,6 +1567,7 @@ export class BrowserSurfaces {
     })
     contents.on('did-finish-load', () => {
       this.probe(record)
+      if (record.icon === null && record.favicon === null) void this.fetchIcon(record, [])
     })
     contents.on('page-title-updated', (_event, title) => {
       record.title = title.slice(0, BROWSER_TITLE_MAX)
@@ -1871,9 +1884,23 @@ export class BrowserSurfaces {
   }
 
   private async fetchIcon(record: BrowserRecord, favicons: readonly string[]): Promise<void> {
+    if (record.closed) return
+    const candidates = new Set<string>()
+    for (const url of favicons) {
+      if (isIconSource(url)) candidates.add(url)
+      if (candidates.size === FAVICON_CANDIDATES_MAX) break
+    }
+    if (candidates.size === 0 && (record.icon !== null || record.favicon !== null)) return
+    if (
+      record.icon === null &&
+      record.url !== null &&
+      record.url !== 'about:blank' &&
+      isBrowserNavigable(record.url)
+    ) {
+      candidates.add(`${new URL(record.url).origin}/favicon.ico`)
+    }
+    if (candidates.size === 0) return
     this.cancelIcon(record)
-    const source = favicons.find((url) => /^https?:/i.test(url) && url.length <= BROWSER_URL_MAX)
-    if (source === undefined || record.closed) return
     const controller = new AbortController()
     record.favicon = controller
     const documentId = record.documentId
@@ -1881,12 +1908,23 @@ export class BrowserSurfaces {
       controller.abort()
     }, FAVICON_TIMEOUT_MS)
     try {
-      const icon = await readIcon(this.session(), source, controller.signal)
-      if (icon === null || record.favicon !== controller) return
-      if (record.documentId !== documentId) return
-      record.icon = icon
-      this.savePage(record)
-      this.pushState(record)
+      for (const candidate of candidates) {
+        const icon = candidate.startsWith('data:')
+          ? candidate
+          : await readIcon(this.session(), candidate, controller.signal).catch(() => null)
+        if (
+          controller.signal.aborted ||
+          record.favicon !== controller ||
+          record.documentId !== documentId
+        ) {
+          return
+        }
+        if (icon === null) continue
+        record.icon = icon
+        this.savePage(record)
+        this.pushState(record)
+        return
+      }
     } catch {
       return
     } finally {

@@ -159,8 +159,12 @@ export const CLOSED_TERMINAL_PANEL: TerminalPanelState = Object.freeze({
 })
 
 export const WEB_TABS_MAX = 100
+export const WEB_TAB_NAME_MAX = 512
 
-export const WebTab = z.object({ id: z.string() })
+export const WebTab = z.object({
+  id: z.string(),
+  name: z.string().max(WEB_TAB_NAME_MAX).optional(),
+})
 export type WebTab = z.infer<typeof WebTab>
 
 export const WebTabsState = z.object({

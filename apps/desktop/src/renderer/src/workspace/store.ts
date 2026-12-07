@@ -21,6 +21,7 @@ import {
   GIT_WIDTH,
   PROJECT_TERMINAL_WIDTH,
   TRAFFIC_WIDTH,
+  WEB_TAB_NAME_MAX,
   WEB_TABS_MAX,
   WorkspaceSnapshot,
 } from '../../../shared/workspace-layout.js'
@@ -226,6 +227,7 @@ export interface WorkspaceActions {
   insertWebTab: (id: string, index: number, show: boolean) => void
   closeWebTab: (id: string) => void
   moveWebTab: (id: string, toIndex: number) => void
+  renameWebTab: (id: string, name: string) => void
   activateWebTab: (id: string) => void
   showProjects: () => void
   hydrate: (
@@ -743,6 +745,19 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
           const moved = tabs.splice(from, 1)[0]
           if (moved === undefined) return state
           tabs.splice(to, 0, moved)
+          return { webTabs: { ...current, tabs } }
+        })
+      },
+      renameWebTab: (id, value) => {
+        const name = value.trim().slice(0, WEB_TAB_NAME_MAX).trimEnd() || undefined
+        set((state) => {
+          const current = state.webTabs
+          const tab = current.tabs.find((item) => item.id === id)
+          if (tab === undefined || tab.name === name) return state
+          const renamed = { ...tab }
+          if (name === undefined) delete renamed.name
+          else renamed.name = name
+          const tabs = current.tabs.map((item) => (item.id === id ? renamed : item))
           return { webTabs: { ...current, tabs } }
         })
       },

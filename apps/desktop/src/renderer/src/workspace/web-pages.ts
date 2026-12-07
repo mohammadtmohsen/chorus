@@ -1,7 +1,7 @@
 import { useCallback, type MouseEvent } from 'react'
 import { create } from 'zustand'
 import { useShallow } from 'zustand/react/shallow'
-import { BROWSER_HOME_URL } from '../../../shared/browser-ipc.js'
+import { BROWSER_HOME_URL, isBrowserNavigable } from '../../../shared/browser-ipc.js'
 import { isSafeHref } from '../../../shared/markdown.js'
 import { useHostCapabilities } from '../host-context.js'
 import type {
@@ -99,6 +99,21 @@ export function openLink(address: string, inWebTab: boolean): void {
     }
   }
   window.open(address, '_blank', 'noopener,noreferrer')
+}
+
+export function canDuplicateWebTab(url: string, tabCount: number): boolean {
+  return tabCount < WEB_TABS_MAX && url !== 'about:blank' && isBrowserNavigable(url)
+}
+
+export function duplicateWebTab(sourceId: string): void {
+  const state = useWorkspaceStore.getState()
+  const roster = state.webTabs.tabs
+  const sourceIndex = roster.findIndex((tab) => tab.id === sourceId)
+  const url = useWebPagesStore.getState().pages[sourceId]?.state?.url ?? ''
+  if (sourceIndex < 0 || !canDuplicateWebTab(url, roster.length)) return
+  const id = crypto.randomUUID()
+  state.insertWebTab(id, sourceIndex + 1, true)
+  updateWebPage(id, { pendingAddress: url })
 }
 
 export function useOpenLink(): (event: MouseEvent<HTMLAnchorElement>) => void {

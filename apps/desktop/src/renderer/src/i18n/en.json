@@ -1399,6 +1399,11 @@
   },
   "webTabs": {
     "newTab": "New tab",
+    "renameTitle": "Rename this browser tab",
+    "namePlaceholder": "Name this browser tab",
+    "menu": "Tab actions",
+    "rename": "Rename tab",
+    "duplicate": "Duplicate tab",
     "addTab": "New web tab",
     "closeTab": "Close {{title}}",
     "loading": "Loading",
