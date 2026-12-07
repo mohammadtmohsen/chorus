@@ -11,13 +11,7 @@ import { createPreviewController, ProjectPreviewHost } from './SessionPreview.js
 import { TerminalPanel } from '../TerminalPanel.js'
 import type { IpcRequest } from '../../../shared/ipc.js'
 import { browserWebCommand } from '../../../shared/browser-ipc.js'
-import {
-  leafPaneIds,
-  resizeBranch,
-  topLeftPaneId,
-  topRightPaneId,
-  type SplitDirection,
-} from './layout.js'
+import { leafPaneIds, resizeBranch, topRightPaneId, type SplitDirection } from './layout.js'
 import { useGlobalTerminal, useWebTabs, useWorkspaceActions, useWorkspaceLayout } from './hooks.js'
 import { EditorPane, type LayoutViewProps } from './EditorPane.js'
 import type { ProjectInfo } from './session-row.js'
@@ -35,7 +29,6 @@ import {
 import { WebTabStrip } from './WebTabStrip.js'
 import { WebTabStage } from './WebTabStage.js'
 import { DriveStage } from './DriveStage.js'
-import { DriveTab } from './DriveTab.js'
 import { runWebCommand, startWebPages } from './web-pages.js'
 
 /**
@@ -567,10 +560,9 @@ export function Workspace(props: WorkspaceProps): React.JSX.Element {
         <div className="workspace-layout">
           {layout === null ? (
             <>
-              {(capabilities.nativeBrowserViews || capabilities.drive) && (
+              {capabilities.nativeBrowserViews && (
                 <div className="workspace-tab-strip web-tab-strip-empty" role="tablist">
-                  {capabilities.drive && <DriveTab />}
-                  {capabilities.nativeBrowserViews && <WebTabStrip />}
+                  <WebTabStrip />
                 </div>
               )}
               <EmptyWorkspace />
@@ -583,7 +575,6 @@ export function Workspace(props: WorkspaceProps): React.JSX.Element {
               trafficTerminals={trafficTerminals}
               focusedPaneId={focusedPaneId}
               webTabsPaneId={topRightPaneId(layout)}
-              driveTabPaneId={topLeftPaneId(layout)}
               webShowing={surfaceShowing}
               drag={drag.drag}
               onTabPointerDown={drag.onPointerDown}

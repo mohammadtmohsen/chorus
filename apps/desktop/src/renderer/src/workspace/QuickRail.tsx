@@ -10,7 +10,9 @@ import {
   useOpenProjectKey,
   useProjectRowState,
   useProjectWeight,
+  useWorkspaceActions,
 } from './hooks.js'
+import { useWorkspaceStore } from './store.js'
 import { StateMark } from './SessionRow.js'
 import { countRender } from './render-count.js'
 import { projectTile, type SessionPlacement } from './session-row.js'
@@ -97,6 +99,8 @@ export function QuickRail(props: QuickRailProps): React.JSX.Element {
    */
   const activeProjectId = useActiveProjectId()
   const openKey = useOpenProjectKey()
+  const driveOpen = useWorkspaceStore((state) => state.driveOpen)
+  const { showDrive, showProjects } = useWorkspaceActions()
   /*
    * One tab stop for the whole list.
    *
@@ -211,6 +215,22 @@ export function QuickRail(props: QuickRailProps): React.JSX.Element {
       */}
       <ul className="quick-rail-group">
         {props.brand !== undefined && <li className="quick-rail-brand">{props.brand}</li>}
+        {capabilities.drive && (
+          <li>
+            <button
+              type="button"
+              className="rail-item"
+              data-rail-drive
+              data-active={driveOpen}
+              aria-pressed={driveOpen}
+              aria-label={t('drive.title')}
+              title={t('drive.title')}
+              onClick={driveOpen ? showProjects : showDrive}
+            >
+              <DriveIcon />
+            </button>
+          </li>
+        )}
         <li>
           <button
             type="button"
@@ -1163,6 +1183,15 @@ function FolderIcon(): React.JSX.Element {
   return (
     <svg className="rail-icon" viewBox="0 0 24 24" aria-hidden="true">
       <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+    </svg>
+  )
+}
+
+function DriveIcon(): React.JSX.Element {
+  return (
+    <svg className="rail-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M3 7h7l2 2h9v11H3V7Z" />
+      <path d="M3 7V4h7l2 3h8v2" />
     </svg>
   )
 }

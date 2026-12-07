@@ -15619,7 +15619,3 @@ svg.web-tab-icon {
   border-radius: 10px;
   background: var(--bg-canvas);
 }
-
-.drive-tab {
-  min-width: 0;
-}

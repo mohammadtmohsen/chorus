@@ -174,12 +174,12 @@ async function attach(target) {
 
 const openDriveView = async (app) => {
   const pressed = await app.evaluate(`(() => {
-    const tab = document.querySelector('[data-drive-tab]')
-    if (tab === null) return false
-    if (tab.getAttribute('aria-selected') !== 'true') tab.click()
+    const button = document.querySelector('[data-rail-drive]')
+    if (button === null) return false
+    if (button.getAttribute('aria-pressed') !== 'true') button.click()
     return true
   })()`)
-  if (!pressed) throw new Error('the strip has no Drive tab')
+  if (!pressed) throw new Error('the rail has no Drive button')
   await app.until(`document.querySelector('.drive-stage') !== null`, {
     timeout: 20_000,
     label: 'the Drive stage mounted',
@@ -217,7 +217,7 @@ const ready = async (drive) => {
 
 const closeDriveView = (app) =>
   app.evaluate(`(() => {
-    if (document.querySelector('[data-drive-tab]')?.getAttribute('aria-selected') !== 'true') return true
+    if (document.querySelector('[data-rail-drive]')?.getAttribute('aria-pressed') !== 'true') return true
     const back =
       document.querySelector('[data-workspace-tab]') ??
       document.querySelector('[data-rail-project]')
@@ -353,13 +353,13 @@ try {
   app = await start()
 
   if (only.has('ui')) {
-    step('Drive opens from its tab, the first tab in the strip')
+    step('Drive opens from its rail button, above Add Project')
     check(
-      'AC1 the Drive tab is the first tab in its strip, and the rail has no Drive button',
+      'AC1 the Drive button sits in the rail directly above Add Project, and no strip has a Drive tab',
       await app.evaluate(`(() => {
-        const tab = document.querySelector('[data-drive-tab]')
-        const first = tab?.closest('.workspace-tab-strip')?.querySelector('.workspace-tab')
-        return tab !== null && first?.contains(tab) === true && document.querySelector('[data-rail-drive]') === null
+        const button = document.querySelector('[data-rail-drive]')
+        const next = button?.closest('li')?.nextElementSibling
+        return next != null && next.querySelector('[data-rail-add-project]') !== null && document.querySelector('[data-drive-tab]') === null
       })()`)
     )
     drive = await openDriveView(app)
