@@ -4,35 +4,41 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import { usePathname } from '@/routing/navigation'
 
 const HIDE_DELAY_MS = 300
+const COLLAPSED_KEY = 'flowdrive.pane.tree.collapsed'
+
+const readCollapsed = (): boolean => {
+  try {
+    return window.localStorage.getItem(COLLAPSED_KEY) === 'true'
+  } catch {
+    return false
+  }
+}
+
+const writeCollapsed = (collapsed: boolean): void => {
+  try {
+    window.localStorage.setItem(COLLAPSED_KEY, String(collapsed))
+  } catch {
+    return undefined
+  }
+}
 
 export interface SidebarReveal {
   overlay: boolean
   open: boolean
-  latched: boolean
   toggle: () => void
   reveal: () => void
   scheduleHide: () => void
 }
 
-const isFileRoute = (pathname: string): boolean => {
-  const parts = pathname.split('/').filter(Boolean)
-  return parts.length === 2 && parts[0] === 'drive'
-}
-
-export const useSidebarReveal = (
-  asideRef: RefObject<HTMLElement | null>,
-  burgerRef: RefObject<HTMLElement | null>
-): SidebarReveal => {
+export const useSidebarReveal = (asideRef: RefObject<HTMLElement | null>): SidebarReveal => {
   const pathname = usePathname()
-  const onFile = isFileRoute(pathname)
 
-  const [collapsed, setCollapsed] = useState(false)
-  const [latched, setLatched] = useState(false)
+  const [collapsed, setCollapsed] = useState(readCollapsed)
   const [hovering, setHovering] = useState(false)
   const timerRef = useRef<number | null>(null)
 
-  const overlay = onFile || collapsed
-  const open = overlay ? latched || hovering : true
+  const overlay = collapsed
+  const open = overlay ? hovering : true
 
   const cancelHide = useCallback(() => {
     if (timerRef.current === null) return undefined
@@ -64,48 +70,17 @@ export const useSidebarReveal = (
   const toggle = useCallback(() => {
     cancelHide()
     setHovering(false)
-    if (onFile) {
-      setLatched((prev) => !prev)
-      return undefined
-    }
-    setLatched(false)
-    setCollapsed((prev) => !prev)
-  }, [cancelHide, onFile])
+    const next = !collapsed
+    setCollapsed(next)
+    writeCollapsed(next)
+  }, [cancelHide, collapsed])
 
   useEffect(() => {
     cancelHide()
-    setLatched(false)
     setHovering(false)
   }, [pathname, cancelHide])
 
-  useEffect(() => {
-    if (!overlay || !latched) return undefined
-
-    const close = (): void => {
-      setLatched(false)
-      setHovering(false)
-    }
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') close()
-    }
-    const onPointerDown = (event: MouseEvent): void => {
-      const target = event.target
-      if (!(target instanceof Node)) return undefined
-      if (asideRef.current?.contains(target)) return undefined
-      if (burgerRef.current?.contains(target)) return undefined
-      if (target instanceof Element && target.closest('[role="menu"]')) return undefined
-      close()
-    }
-
-    document.addEventListener('keydown', onKeyDown)
-    document.addEventListener('mousedown', onPointerDown)
-    return () => {
-      document.removeEventListener('keydown', onKeyDown)
-      document.removeEventListener('mousedown', onPointerDown)
-    }
-  }, [overlay, latched, asideRef, burgerRef])
-
   useEffect(() => cancelHide, [cancelHide])
 
-  return { overlay, open, latched, toggle, reveal, scheduleHide }
+  return { overlay, open, toggle, reveal, scheduleHide }
 }

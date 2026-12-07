@@ -41,13 +41,9 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const { t: translate } = useTranslation()
   const [treeWidth, setTreeWidth] = usePaneWidth('flowdrive.pane.tree', 256, TREE_BOUNDS)
   const asideRef = useRef<HTMLElement>(null)
-  const burgerRef = useRef<HTMLButtonElement>(null)
-  const { overlay, open, latched, toggle, reveal, scheduleHide } = useSidebarReveal(
-    asideRef,
-    burgerRef
-  )
+  const { overlay, open, toggle, reveal, scheduleHide } = useSidebarReveal(asideRef)
   const header = useShellHeader()
-  const held = !overlay || latched
+  const held = !overlay
 
   const [paletteOpen, setPaletteOpen] = useState(false)
   const openPalette = useCallback(() => {
@@ -75,19 +71,16 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
       <div className="flex h-full min-h-0 flex-col">
         <header className="flex h-9 shrink-0 items-center gap-2 border-b border-border bg-surface pl-1">
           <button
-            ref={burgerRef}
             type="button"
             onClick={toggle}
             onMouseEnter={overlay ? reveal : undefined}
-            onMouseLeave={overlay && !latched ? scheduleHide : undefined}
+            onMouseLeave={overlay ? scheduleHide : undefined}
             aria-label={
               held ? translate('shell.hideTheSidebar') : translate('shell.showTheSidebar')
             }
             title={held ? translate('shell.hideTheSidebar') : translate('shell.showTheSidebar')}
             aria-expanded={held}
-            className={`shrink-0 rounded p-1.5 transition hover:bg-surfaceLight ${
-              latched ? 'text-primary' : 'text-textMuted'
-            }`}
+            className="shrink-0 rounded p-1.5 text-textMuted transition hover:bg-surfaceLight"
           >
             <Menu className="h-4 w-4" />
           </button>
@@ -145,7 +138,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             }
             style={{ width: treeWidth }}
             onMouseEnter={overlay ? reveal : undefined}
-            onMouseLeave={overlay && !latched ? scheduleHide : undefined}
+            onMouseLeave={overlay ? scheduleHide : undefined}
             onFocusCapture={overlay ? reveal : undefined}
           >
             <SidebarSearch onOpen={openPalette} />
