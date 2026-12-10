@@ -1,0 +1,599 @@
+# Multi-repo projects: one project, several repos, every box follows the chosen one
+
+## Status
+
+| Unit                                                                  | Result                                                                                                                                                                                                                                                          |
+| --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Review                                                                | 2026-12-10: codex checked the first draft against `d592197`, read-only — seven blockers and seven should-fix findings. claude confirmed every blocker in the source before this revision; the should-fix findings were taken on codex's evidence. See Corrections from review |
+| Phase 1 — discover repos, status chips                                | Not started                                                                                                                                                                                                                                                     |
+| Phase 2 — settings belong to the folder (migration 28, import, ports) | Not started                                                                                                                                                                                                                                                     |
+| Phase 3a — Git box follows the chip                                   | Not started                                                                                                                                                                                                                                                     |
+| Phase 3b — run terminal, shells, Traffic, folder lease                | Not started                                                                                                                                                                                                                                                     |
+| Phase 3c — browser and devtools follow the chip                       | Not started                                                                                                                                                                                                                                                     |
+| Phase 3d — agents; chips become selectable                            | Not started                                                                                                                                                                                                                                                     |
+| Phase 4 — worktrees: chips, copied settings, files, install           | Not started                                                                                                                                                                                                                                                     |
+| Phase 5 — overviews: Git across repos, Traffic **All**                | Not started                                                                                                                                                                                                                                                     |
+
+## Decided
+
+2026-12-10, by the user, in conversation:
+
+- A project is **single-repo** or **multi-repo**, found from the folder; nobody declares it.
+  Single-repo behaves exactly as Chorus does today.
+- A multi-repo project is a folder that is **not** in a git work tree and holds **two or more**
+  direct child folders that are checkouts (the TPA folder: web, mobile, online, master BE, …).
+  The editor is unchanged: a single-folder workspace on the root, which already shows every
+  child.
+- **One chip selects the repo for every box** (option A): Git, run terminal, shells, Traffic,
+  browser and devtools all follow it. Each box choosing its own repo (option B) was rejected:
+  the risk in several repos is acting on the wrong one.
+- **Settings belong to the folder**, not the project. MOBILE and TPA both contain `tpa-mobile`
+  and see the same run commands, Traffic origin and env var, dev port and favorites. The
+  single-repo projects stay as they are and keep their conversations.
+- **What binds a port has one owner at a time** (option (b), after the review). A folder's run
+  terminal and Traffic proxy belong to the project that started them. Another open project
+  containing that folder shows "Running in MOBILE → Open" instead of starting a second copy, as
+  the Git box's "Checked out in … → Open" already does. Closing a project stops only what it
+  started. Shells and browsers stay per project. Rejected: one shared process watched from both
+  projects, which needs owner counting on close and several simultaneous viewers in the
+  terminal, browser and Traffic code.
+- Two dev servers can run at the same time in one project.
+- Agents always start in the project root.
+- `tpa-web-private` stays listed; there is no way to hide a repo.
+- Worktrees get their own chip, a copy of the main checkout's settings and their own ports.
+  The files a worktree needs come from the repo's `.worktreeinclude` (local, never committed);
+  missing files are copied, existing ones never overwritten; the install runs once;
+  `node_modules` is installed, never symlinked.
+- Nothing is moved or deleted to adopt this: the user creates the new folder themselves.
+- **Dev ports start at 32000**, and a set dev port reaches the app as both `PORT` and
+  `RCT_METRO_PORT` (2026-12-10, closing the first draft's open questions 1 and 2).
+- **The worktree install runs just before the worktree's first Start**, only when
+  `node_modules` is missing — not on chip selection and not from a separate button
+  (2026-12-10, closing open question 3).
+
+## Current / Issue
+
+A project is exactly one folder, and every box resolves its folder from the project id. Read
+2026-12-10 at `d592197`:
+
+- `Project.canonicalRoot` (`packages/event-store/src/projects.ts:29`) is the only folder. No
+  type models repos; `workspaceFile` exists and is always written `null`
+  (`project-service.ts:174, 220, 332`). `canonical_key` is a comparison key, not a path: it
+  strips trailing separators and lowercases on macOS and Windows (`projects.ts:159-174`), and
+  it is unique only with `host` (`migrations.ts:672`).
+- **Git:** every request is `GitProject = { projectId }.strict()` (`shared/git-ipc.ts:3`);
+  `GitBoxService.localRoot` returns `project.canonicalRoot` (`git-box.ts:1028-1032`); failed
+  `git status` there reports `not-a-repository` (`:115-120`). Review callbacks from the editor
+  rebuild their request from `surface.projectId` (`workbench-surface.ts:1990-1992, 2027`), and
+  review diffs join the file path to the workspace's first folder (`review-diff.ts:394`).
+- **Run:** one run terminal per project, the literal `{ scope: 'project', projectId, id: 'run' }`
+  (`terminal.ts:44-48`, `shared/ipc.ts:418`, constructor `project-run.ts:141`), cwd
+  `project.canonicalRoot` (`project-run.ts:460`), scripts detected at the root only
+  (`run-ipc.ts:109-115`). Attaching a view replaces the previous one: the outbox is cleared and
+  the session takes a new epoch (`terminal.ts:415-423`).
+- **Shells:** cwd `shellRoot(projectId)` = `canonicalRoot` (`runtime.ts:1346-1351`).
+- **Traffic:** one proxy per project (`project-traffic.ts:126`). Settings are columns on the
+  `projects` row — `traffic_origin`, `traffic_port`, `traffic_access`, `traffic_env_var`,
+  `run_commands` — with a unique index on `traffic_port` (`migrations.ts:542`). Allocation also
+  reserves a pending legacy import port and refuses while ownership is unknown
+  (`projects.ts:929-975`). A second attach from one document replaces the first subscription
+  (`traffic-ipc.ts:225-227`).
+- **Browser:** each attach creates a new owner-bound page record (`browser-surface.ts:328-348`),
+  scope `{ kind: 'project', projectId }` (`:172-174`); favorites and last URL in
+  `<userData>/browser/settings.json` keyed by project id (`browser-settings.ts:111-137`), with a
+  second store for the streamed browser (`apps/engine/src/browser-surfaces.ts:157`). One cookie
+  partition, `persist:chorus-browser`, for every project (`browser-surface.ts:82`).
+- **Devtools:** docked to the native project page (`browser-surface.ts:1046-1100`); the streamed
+  browser has none (`apps/engine/src/browser-surfaces.ts:231`).
+- **Closing a project** suspends Traffic, stops logcat, suspends the runner, stops terminals,
+  disposes Traffic and releases consoles, all by project id (`runtime.ts:3627-3664`).
+  `ProjectRunner.dispose` marks its key removed for good (`project-run.ts:378-386`).
+- **Agents:** cwd `canonicalRoot` for local projects (`project-service.ts:286-294`); no repo
+  roster in the standing instructions (`runtime.ts:5239-5245`); `chorus_project` and
+  `chorus_browser` tools are closures over the conversation's project id with no folder
+  argument (`project-tools.ts:110-137`, `browser-tools.ts:108-141`; Codex schemas at
+  `codex-adapter.ts:188, 270`).
+- **No dev port exists.** Chorus sets no `PORT` and no Metro port. The only variable it injects
+  is the Traffic redirect (`project-traffic.ts:114-123`).
+
+```mermaid
+flowchart LR
+  P[Project = one folder, canonicalRoot] --> G[Git box]
+  P --> R[Run terminal 'run']
+  P --> S[Shells]
+  P --> T[Traffic proxy]
+  P --> B[Browser and devtools]
+  P --> A[Agent cwd and MCP tools]
+  TPA[TPA folder, no .git, 4 repos inside] -.-> G2[Git box: not-a-repository]
+  TPA -.-> R2[Run at the root: nothing to run]
+```
+
+## Proposed
+
+### The rule: single or multi
+
+```
+root is inside a git work tree           → single: repos = [root] + worktrees registered under the root
+otherwise:
+  checkouts = direct children whose `git rev-parse --show-toplevel` is the child itself,
+              canonicalised and de-duplicated (a symlinked alias counts once)
+  2 or more checkouts                     → multi:  repos = checkouts + worktrees registered under the root
+  0 or 1                                  → single: repos = [root]
+
+shape is fixed when the project opens; chips show when repos.length > 1
+```
+
+- **A root inside a work tree is never multi**, whether its `.git` is its own or an ancestor's,
+  so no project in use today changes shape because something nested has a `.git`.
+- **One child checkout is still single**, with the root as its folder — the user's words were
+  "more than" one. That project keeps running at the root, and Git keeps saying "not a
+  repository".
+- **Checkouts are counted, not repositories.** A folder holding `tpa-web` and its sibling
+  worktree `tpa-web--x` has two checkouts and is multi.
+- **Registered worktrees** come from `git worktree list --porcelain -z` per checkout, keeping
+  entries inside the root and dropping `bare` and `prunable` ones. `--git-common-dir` groups a
+  linked worktree under its main checkout; it never decides identity. A sibling worktree is in
+  scope from the common parent folder and out of scope from the standalone checkout.
+- **One level only.** A repo two levels down is not found.
+- **Shape is fixed at open.** Discovery re-runs on window focus and on a non-recursive
+  `fs.watch` of the root: within a multi-repo project that adds and removes chips. A change
+  between single and multi shows "Repos changed — reopen the project to apply" and takes effect
+  on reopen, so nothing running ever changes folder under it. A removed checkout's chip stays,
+  marked missing, while its run or proxy is still live.
+
+### Identity, access and the repo argument
+
+- **A repo is identified by `(host, canonical_key)`** of its checkout root, computed by the same
+  `canonicalKey` projects use. It is matched, never opened: every filesystem and git call uses
+  the case-preserved real root that discovery returned.
+- **Every request is checked in two steps**: authorise the caller for the project exactly as
+  today (adopted project, or a detached window's own project), then resolve `repo` against that
+  project's **current** discovered list. A folder known to the database grants nothing on its
+  own. The same check applies to handles, pushes and MCP calls.
+- **`repo` is required in a multi-repo project** for every box request. Leaving it out is only
+  allowed in a single-repo project, where it means the one repo, so older callers keep working.
+  A stale selection is refused, never replaced by another repo.
+- **Failures** join each contract's existing refusal shape: Git's failure union gains
+  `unknown-repo`, `repo-required` and `owned-elsewhere`, with `git.failure.*` strings; Run,
+  Traffic and browser refuse the way they already refuse a foreign project.
+
+### Settings belong to the folder
+
+- **Settings** move from the `projects` row to a `repos` table keyed by `(host, canonical_key)`:
+  Traffic origin, access, env var and run commands. Ports move to a `repo_ports` table where the
+  port itself is the primary key, so a Traffic port and a dev port can never be equal, and a
+  folder holds at most one port per role.
+- **The copy is an import, not part of migration 28.** Migration 28 only creates tables, so the
+  runner can rebuild it if its objects are ever missing. A one-time import then copies each
+  project's columns into a row for its root — inserting only rows that do not exist, so it can
+  never overwrite a later edit — compares every copied field NULL-safely, and records completion
+  in the same transaction. A mismatch rolls the whole import back and fails engine start the way
+  a failed migration does, after the backup migrations already take.
+- **Readers, writers and the legacy Traffic importer switch together** in Phase 2. The
+  `projects` columns stay but are frozen: an older build can still open the database, and any
+  setting changed after the upgrade is not visible to it.
+- **Browser favorites and last URL** move from project id to folder key, in both browser stores.
+- **The selected chip** is the only per-project addition: `selectedRepos[projectId]` in the
+  workspace snapshot.
+
+### One owner at a time for what binds a port
+
+- The run terminal and the Traffic proxy are kept per `(project, repo)`, as today's per-project
+  maps gain a repo key. Close, suspend and forget keep working by project id, unchanged.
+- **A folder lease** is taken when a run starts or a proxy starts listening — not when it starts
+  recording, because `prepare()` already forwards — and released when it stops. Another project
+  asking for that folder is refused with `owned-elsewhere: { projectId }`, and its box shows
+  "Running in MOBILE → Open".
+- **Agent reads may cross owners.** `read_terminal` and `read_traffic` in TPA can read
+  `tpa-mobile`'s run owned by MOBILE, because TPA contains the folder. Starting and stopping stay
+  with the owner.
+- **The Git busy guard looks at every project containing the folder.** Checkout and
+  fast-forward in `tpa-mobile` are refused while an agent in TPA works, because TPA's agents can
+  write anywhere under TPA's root.
+- adb reverse is per port and unchanged; the logcat lease is device-wide and keeps one owner,
+  now `(project, repo)`.
+
+### Each box
+
+| Box      | Multi-repo behaviour                                                                                                                                                                                                                         |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Git      | Today's full box, with the selected repo as its working folder. One active MR review per `(project, repo)`. "Checked out in" returns `(project, repo)`, includes other checkouts in the same project and shows a folder seen through two projects once |
+| Run      | One run terminal per repo; all are tabs and the chip brings its repo's tab forward. Scripts are detected in the repo. A folder running elsewhere shows "Running in … → Open"                                                                    |
+| Shells   | A new shell opens in the selected repo and remembers it. Shells saved before this change belong to the first repo                                                                                                                             |
+| Traffic  | One proxy per repo, its own port. The box shows the selected repo; Phase 5 adds **All**                                                                                                                                                       |
+| Browser  | One per `(project, repo)`, created the first time its chip is selected, kept hidden after. Favorites and last URL are the folder's. Sign-in is shared, as across projects today                                                               |
+| Devtools | Docked to the selected repo's native page, in that page's own window                                                                                                                                                                         |
+| Editor   | Unchanged. Its terminals take the Traffic redirect and dev port of the deepest checkout containing their cwd, and none at a multi-repo root                                                                                                  |
+| Agents   | Start in the root. A multi-repo project's standing instructions list each repo's name and path. Every `chorus_project` and `chorus_browser` tool gains an optional `repo`                                                                    |
+
+Agents get **names and paths, not branches**: a branch named at session start goes stale the
+first time anyone switches, and `git -C <repo> branch --show-current` answers it in one call.
+
+### Review diffs carry their repo
+
+A review is opened in the project's editor, whose root is the parent folder, so the repo can
+never be inferred from the surface. The review's repo travels with it: in the request from the
+box, in the review URI's authority, in every cache key, read, comment, reply, resolve, approval,
+revision push, Open all changes and the reopen after checkout. Each file carries both its
+git-relative path, for git and GitLab, and its workspace-relative path (`tpa-mobile/src/…`),
+for the editor. An open diff keeps its repo when the chip changes. Two repos can both have MR
+`!12` and `src/index.ts`; neither can read the other's.
+
+### Worktrees
+
+A worktree is a folder, so it is a repo with its own settings row and its own ports. Its setup
+is recorded in `repo_setup`, separate from whether a settings row exists, and runs one folder at
+a time:
+
+1. **Settings** are copied from its main checkout's row — run commands, Traffic origin, access
+   and env var, favorites — with a **new** Traffic port and a **new** dev port. A last URL on
+   `localhost` or `127.0.0.1` gets the worktree's dev port; any other origin is copied as is.
+   Settings the worktree already has are kept.
+2. **Files** are copied only when the main checkout is a repo of the same project. The set is
+   the intersection of two NUL-delimited lists in the main checkout:
+   `git ls-files -z --others --ignored --exclude-from=.worktreeinclude` and
+   `git ls-files -z --others --ignored --exclude-standard` — listed by the person **and** ignored
+   by git. No `.worktreeinclude`, no files. Source and destination are checked to stay inside
+   their checkouts, symlinks are skipped, and each file is created exclusively, so an existing
+   one is never overwritten.
+3. **Install**: when the person presses Start on the worktree for the first time, and it has a
+   `package.json` but no `node_modules`, the detected package manager's install runs in the
+   worktree's run terminal first, as a one-shot command that leaves the saved run commands
+   alone; the run command follows only if it succeeds. Its start and exit are recorded; a
+   failure stays visible and is not retried. Selecting the chip installs nothing: a look at a
+   worktree's branch should not start a minutes-long install, and the Superpowers worktree skill
+   already installs when it creates one — by the first Start that install has finished and this
+   step is skipped, instead of racing it in the same folder.
+
+### Dev port (new)
+
+A dev port is a `repo_ports` row with role `dev`. A repo has none until one is set in project
+settings; a worktree is allocated one, searching from **32000** — clear of the contract (30000),
+the wrapper's web clones (30010–30040), Traffic (30100 and the 1,000 above it) and Metro's 8081.
+`repo_ports` keeps it unique whatever the start; another program on the port still fails at
+start, as Traffic does today.
+
+When set, the run terminal, the repo's shells and editor terminals in it get **both**
+`PORT=<port>` and `RCT_METRO_PORT=<port>`. Each tool reads only its own, so one rule covers web
+and mobile without Chorus knowing which a repo is:
+
+- `next dev` declares `.env('PORT')` (Next 16.2.4, `tpa-web-1/node_modules/next/dist/bin/next:130`).
+- `expo start` ignores `PORT`; it reads `RCT_METRO_PORT` and otherwise falls back to 8081
+  (`@expo/cli` 57.0.35, `build/src/start/resolveOptions.js:160`, `build/src/utils/port.js:179`).
+
+Not checked: `tpa-online`'s Next 15.5.28, and whether an Android phone reaches Metro on a port
+other than 8081 without its own `adb reverse`.
+
+The user's `npm` wrapper sets `PORT` from the folder path at `~/bin/tpaDevPort.mjs:98` and checks
+for a listener before that. It has to choose the effective port — an existing `PORT` first —
+before the check. That change is outside this repo.
+
+### Deliberately not doing
+
+- **No discovery deeper than one level**, and no list of repos typed by hand.
+- **No live change of shape.** Single to multi, or back, applies on reopen.
+- **Remote (`ssh`) projects stay single-repo.** Discovery runs on local projects only.
+- **No change to the editor's workspace**, which already shows every child of the root.
+- **No shared processes between projects**, and no terminal, browser page or Traffic stream
+  watched from two projects at once.
+- **No cookie partition per repo.** Sign-in is shared, as across projects today.
+- **No moving conversations** between projects.
+- **No creating or removing worktrees from Chorus.** It discovers them and sets them up.
+- **No hiding a repo.**
+- **No new process on its own.** Discovery and selection start nothing; the worktree install
+  runs only as the first step of a Start the person pressed.
+
+## Code Changes
+
+### Phase 1 — discover repos, status chips
+
+`packages/workspace/src/repos.ts` (new):
+
+```ts
+export interface Repo {
+  readonly id: string
+  readonly root: string
+  readonly name: string
+  readonly worktreeOf: string | null
+  readonly missing: boolean
+}
+
+export interface DiscoveredRepos {
+  readonly shape: 'single' | 'multi'
+  readonly repos: readonly Repo[]
+}
+
+export declare function discoverRepos(
+  root: string,
+  caseSensitive: boolean
+): Promise<DiscoveredRepos>
+```
+
+`id` is `canonicalKey(realRoot, caseSensitive)`; `root` is the real, case-preserved path.
+Phase 1 returns no worktrees; Phase 4 fills `worktreeOf`.
+
+`apps/desktop/src/main/project-repos.ts` (new) — `ProjectRepos`, owned by the runtime. It keeps
+each open local project's shape from open, refreshes the repo list on demand and on the root
+watcher, pushes changes, and is the one place that turns `(projectId, repo?)` into a `Repo`,
+`repo-required` or `unknown-repo`. It also answers `projectsContaining(id)` for the busy guard
+and agent reads.
+
+Contract, `apps/desktop/src/shared/ipc.ts`:
+
+```ts
+'project:repos': {
+  request: { projectId: string; refresh?: boolean }
+  response: { shape: 'single' | 'multi'; reshaped: boolean; repos: RepoInfo[] }
+}
+```
+
+`RepoInfo` adds `branch: string | null` and `changed: number`, read with `readStatus`
+(`packages/workspace/src/git.ts`). Push `project:reposChanged`. Both go in the typed API
+(`create-chorus-api.ts`) and `apps/extension/src/parity.ts`, and both are exempt from the
+generic project-change broadcast (`apps/engine/src/server.ts:456`) and the extension's refresh
+(`apps/extension/src/extension.ts:633`).
+
+`apps/desktop/src/shared/workspace-layout.ts`: `selectedRepos: z.record(z.string(), z.string())
+.default({})` on `WorkspaceSnapshot`, and `selectedRepo: z.string().optional()` on
+`ProjectLayoutSlice`, which describes one project. The empty snapshot, the save that lists
+fields (`workspace/store.ts:511`), slice and merge (`workspace/layout.ts:188`), detach and
+restore all carry it. A selection no longer in the list falls back to the first repo and is
+written back.
+
+Renderer: the chip row in `EditorPane.tsx` above the boxes row, drawn only when
+`repos.length > 1`, showing name, branch and changed count. **Chips are status only in Phase 1**
+— not selectable until every box follows them (Phase 3d).
+
+### Phase 2 — settings belong to the folder
+
+`packages/event-store/src/migrations.ts`, version 28, creates only, so it stays repairable
+(`migrations.ts:984-991`):
+
+```ts
+{ version: 28, name: 'settings-belong-to-the-folder', up: `
+  CREATE TABLE repos (
+    host TEXT NOT NULL DEFAULT '',
+    canonical_key TEXT NOT NULL,
+    canonical_root TEXT NOT NULL,
+    traffic_origin TEXT,
+    traffic_access TEXT NOT NULL DEFAULT 'lan' CHECK (traffic_access IN ('loopback','lan')),
+    traffic_env_var TEXT,
+    run_commands TEXT,
+    PRIMARY KEY (host, canonical_key)
+  );
+  CREATE TABLE repo_ports (
+    port INTEGER PRIMARY KEY CHECK (port BETWEEN 1 AND 65535),
+    host TEXT NOT NULL,
+    canonical_key TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('traffic','dev')),
+    UNIQUE (host, canonical_key, role)
+  );
+  CREATE TABLE repo_settings_import (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    completed_at INTEGER NOT NULL
+  );` }
+```
+
+`packages/event-store/src/repos.ts` (new) — `RepoSettingsStore`:
+
+- `importFromProjects()` — one transaction: return if `repo_settings_import` has its row;
+  otherwise `INSERT OR IGNORE` a `repos` row per project and a `traffic` port row per non-null
+  `traffic_port`; compare every project's five fields and port with `IS`; throw on any
+  difference; insert the completion row. Called at engine start after `migrate()`.
+- `get`, `ensure`, `setTrafficConfig`, `setRunCommands`.
+- `reservePort(id, role, port)` and `nextPort(id, role, from)` — one rule for allocation and
+  manual edits, in an immediate transaction: free in `repo_ports`, not the pending legacy port,
+  refused while legacy ownership is unknown (`projects.ts:947-966`). A port taken by another
+  process still fails at bind, as today.
+
+Switched in the same phase: `runtime.ts:1261-1275` and `:1320-1329`, the traffic and run setters
+and `nextTrafficPort` in `projects.ts:880-1007`, and the legacy Traffic importer, which assigns
+its port through `reservePort`.
+
+`browser-settings.ts` and the streamed store (`apps/engine/src/browser-surfaces.ts:157`):
+version 2 replaces `projects` with `folders: StoredFolder[]` (`{ key, lastUrl, favorites }`).
+Both versions decode. A version 1 file converts through the `projectId → (host, canonical_key)`
+map of every project row, open or closed; `webTabs`, favorite ids, limits and the atomic write
+are kept, and the byte budget is recomputed for folder keys. A folder is pruned only when no
+project row could contain it — never because a discovery failed. An older build reads a
+version 2 file as corrupt and starts with empty browser settings.
+
+### Phase 3a — Git box
+
+- `shared/git-ipc.ts:3`: `GitProject = z.object({ projectId: z.string().min(1), repo:
+  z.string().min(1).optional() }).strict()`. Every channel inherits it (`:194` and on).
+- `git-box.ts`: `localRoot(projectId)` → `repoRoot(projectId, repo)` through `ProjectRepos`.
+  `synced`, `reviews`, `reviewReads`, `reviewRevisions` (`:101-106`) key by `(project, repo)`.
+  The review lock `review:${projectId}` (`:319`, `:340`) becomes `review:${projectId}:${repo}`
+  for comment, reply, resolve and approve. Root locks are already by path.
+- Busy guard (`:627`, `runtime.ts:4411`): every project in `projectsContaining(repo)`.
+- "Checked out in" (`:680-687`, `:1046-1059`): walks every repo of every open project, returns
+  `{ projectId, repo }`, and `GitPanel.tsx:775` navigates to both.
+- Review diffs: the box's request carries `repo`; `WorkbenchReviewFileRequest` and
+  `WorkbenchReviewAction` gain `repo` and `workspacePath`; `workbench-surface.ts:1990, 2027`
+  pass the request's repo, not one derived from the surface; review URI authorities carry a
+  short repo token (`original-<repo>-<iid>-<version>`); `review-diff.ts:394` joins the
+  `workspacePath`. `hasSurface` and `openReviewDiff` (`apps/engine/src/host.ts:147, 311`) look up
+  the project's surface by project id.
+- `GitPanel` takes `repo` and remounts on `key={`${projectId}:${repo}`}`.
+
+### Phase 3b — run terminal, shells, Traffic, folder lease
+
+- Terminal refs (`terminal.ts:44-48`, `shared/ipc.ts:418`) gain `repo`, and `terminalRefKey`
+  (`shared/ipc.ts:437`) includes it. `ProjectRunner.entries` (`project-run.ts:237`) becomes
+  per project, then per repo; `runRef(projectId, repo)`. Suspend and dispose by project id walk
+  that project's repos.
+- `project-run.ts:460` cwd and `run-ipc.ts:114` detection use the repo root. The settings type
+  `RunProject` (`project-run.ts:60`) is read from the folder's row; the request schema of the
+  same name (`shared/run-ipc.ts:86`) gains `repo?`. `RunPush` carries `repo`.
+- `ProjectTerminalPane.tsx:26` builds a run ref per repo and labels tabs with the repo.
+  `TerminalTab` gains `repo?`; shells saved without it belong to the first repo.
+  `shellRoot(projectId, repo)` and `shellEnv(projectId, repo)` (`runtime.ts:1346-1356`).
+- Traffic: `ProjectTrafficRegistry.entries` (`project-traffic.ts:126`), `suspended`, budgets
+  and deps key by `(project, repo)`; `TrafficProject` gains `repo?`; pushes and the subscription
+  index (`traffic-ipc.ts:78`) carry it; source matching (`project-traffic.ts:257`) includes it.
+- `FolderLeases` in `project-repos.ts`: `acquire(id, projectId)` before a run spawns or a proxy
+  listens, `release` on stop, close or forget; a held lease refuses with `owned-elsewhere`.
+- Editor terminals: a launch-time cwd hook from the workbench (`workbench-surface.ts:1891`)
+  replaces the surface-wide overlay; the env comes from the deepest checkout containing the cwd.
+- Dev port: `run:configure` gains `devPort: number | null`, set through `reservePort`, with a
+  field in the run settings; `DEFAULT_DEV_PORT = 32_000` sits beside `DEFAULT_TRAFFIC_PORT`
+  (`shared/ipc.ts:510`); run, shell and editor terminals add `PORT` and `RCT_METRO_PORT` when
+  set.
+
+### Phase 3c — browser and devtools
+
+- `RecordScope` (`browser-surface.ts:172-174`) becomes `{ kind: 'project'; projectId; repo }`;
+  favorites and last URL go through the folder key and are shared to every record of that
+  folder. `BrowserProject` (`shared/browser-ipc.ts:213-220`) gains `repo?`; the web-tab branch
+  and browser-id actions are untouched.
+- `EditorPane.tsx:880-902` mounts a `BrowserPanel` per `(project, repo)` when that repo is first
+  selected; the native view is still created lazily. `DevtoolsPanel` follows its `browserId`.
+- Console stores (`browser-console.ts:772`), `preferred` (`:1996-2007`) and the console
+  subscription (`shared/console-ipc.ts:166`) key by `(project, repo)`. The streamed browser
+  (`apps/engine/src/browser-surfaces.ts:137`) the same; it still has no devtools.
+
+### Phase 3d — agents; chips become selectable
+
+- `runtime.ts:5239-5245`: a multi-repo project adds one standing instruction listing each
+  repo's name and path.
+- `project-tools.ts`: `read_terminal`, `read_traffic` and `read_request` gain `repo?`;
+  `browser-tools.ts`: `read_console` and `run_javascript` gain `repo?`. Both schema forms change
+  — Claude's Zod shapes (`adapter-claude/src/project-tool.ts`, `browser-tool.ts`) and Codex's
+  JSON (`codex-adapter.ts:188, 270`) — with the reader interfaces, the shared dispatchers
+  (`project-tools.ts:140, 207`) and desktop host forwarding (`desktop-host-ports.ts:205`).
+- Conversation, participant, planning and read-only checks (`runtime.ts:5350-5379`) run first;
+  the repo is resolved after them.
+- Omitted `repo`: a single-repo project behaves as today. In a multi-repo project, `read_traffic`
+  merges every repo's rows, each carrying `(repo, captureId, requestId)`, sorted and paged once;
+  `read_request` without `repo` finds its `captureId` across the project's repos and still
+  answers `cleared`; `read_terminal`, `read_console` and `run_javascript` use the only repo with
+  a live run or open page, and otherwise refuse with the repo names.
+- The chip row becomes selectable once this phase lands: every box now follows it.
+
+### Phase 4 — worktrees
+
+- `discoverRepos` adds registered worktrees (see the rule) and sets `worktreeOf`.
+- Migration 29, creates only:
+
+```ts
+{ version: 29, name: 'worktrees-are-set-up-once', up: `
+  CREATE TABLE repo_setup (
+    host TEXT NOT NULL,
+    canonical_key TEXT NOT NULL,
+    seeded_at INTEGER,
+    files_copied_at INTEGER,
+    install_started_at INTEGER,
+    install_exit INTEGER,
+    PRIMARY KEY (host, canonical_key)
+  );` }
+```
+
+- `project-repos.ts`: `setUpWorktree(main, worktree)`, serialised per folder, does steps 1 and 2
+  on first sight and records each one as it finishes.
+- `project-run.ts`: `start` on a worktree with no `install_started_at`, a `package.json` and no
+  `node_modules` first awaits `runOnce(projectId, repo, command)`, then runs the saved command
+  only if the install exited 0; `detectScripts` (`project-scripts.ts:207`) names the manager.
+- The chip row shows a worktree under its main checkout.
+
+### Phase 5 — overviews
+
+- Git: a compact list of every repo with branch, ahead/behind and changed files above the box.
+  **Fetch all** runs `git:fetch` per repo. **Fast-forward all** runs `git:sync` per repo and skips
+  any repo with uncommitted work or a busy agent, never forcing or stashing.
+- Traffic **All**: the panel holds one subscription per repo and merges rows with a repo column;
+  the inspector opens with the row's `(repo, captureId, requestId)` (`shared/traffic-ipc.ts:81`).
+
+## Final Flow
+
+```mermaid
+flowchart TD
+  O[Project opens] --> D[discoverRepos]
+  D --> Q{root inside a work tree?}
+  Q -- Yes --> S1[single: root + its worktrees]
+  Q -- No --> C[direct child checkouts]
+  C --> N{2 or more?}
+  N -- No --> S0[single: root, today's behaviour]
+  N -- Yes --> M[multi: checkouts + worktrees]
+  S1 --> K{more than one repo?}
+  S0 --> K
+  M --> K
+  K -- No --> U[No chip row: boxes use the one repo]
+  K -- Yes --> CH[Chip row: selected repo saved per project]
+  U --> RQ[Box request: projectId, repo]
+  CH --> RQ
+  RQ --> AU{caller may use the project?}
+  AU -- No --> X1[refused, as today]
+  AU -- Yes --> RV{repo in the project's current list?}
+  RV -- No --> X2[unknown-repo or repo-required]
+  RV -- Yes --> PT{binds a port?}
+  PT -- No --> GO[Git, shells, browser act on the repo root]
+  PT -- Yes --> LS{folder lease free or ours?}
+  LS -- No --> X3[Running in other project → Open]
+  LS -- Yes --> RN[Run or proxy starts, owned by this project]
+```
+
+## Testing Strategy
+
+Written with each phase; none run until asked.
+
+- `discoverRepos` on temporary folders: a root in a work tree (its own `.git`, a `.git` file, an
+  ancestor's); a root outside one with 0, 1, 2 and 3 child checkouts; a symlinked alias; a
+  case-only alias on a case-insensitive volume; a non-checkout child; a checkout plus its
+  sibling worktree; nested, bare and prunable worktrees.
+- `ProjectRepos`: `repo-required` in multi, omission in single, `unknown-repo` for a key from
+  another project, a stale selection refused, a shape change reported and not applied.
+- `importFromProjects`: equal rows for every project, idempotent on a second run, never
+  overwriting an edited row, rolled back on a forced mismatch; migration 28 rebuilt when its
+  tables are dropped.
+- `reservePort`: a dev port equal to a Traffic port refused, the pending legacy port refused,
+  unknown ownership refused.
+- `browser-settings.ts`: version 1 converts with web tabs and favorite ids intact, closed
+  projects included, nothing pruned on a discovery failure.
+- `FolderLeases`: a second project refused with `owned-elsewhere`; closing the owner releases;
+  closing the other project does not stop the owner's run.
+- Worktree install: runs before the first Start only when `node_modules` is missing; skipped
+  when present; never on selection; a failed install stops the run and is not retried.
+- Dev port: allocation starts at 32000; the env carries both `PORT` and `RCT_METRO_PORT`.
+- Git: two repos with the same MR iid and path stay separate in URIs, caches and comments; an
+  open diff keeps its repo after a chip switch; the busy guard sees an agent in a containing
+  project.
+- MCP tools: both schema forms; `repo` omitted in single and multi; a cross-owner read;
+  `read_request` answering `cleared`.
+- E2E driver in `apps/desktop/e2e/`: a seeded multi-repo project, chips switch the Git box and
+  run terminal, and a single-repo project shows no chip row.
+
+## Verification (when asked)
+
+`app:install`, then: open a single-repo project — no chip row, everything as before; open the
+TPA folder — one chip per repo, Git and run follow the chip; run web and mobile together;
+Traffic per repo; start `tpa-mobile` in MOBILE and see "Running in MOBILE → Open" in TPA; a
+worktree gets its chip and `.env`, installs on its first Start, and runs web on a 32000-range
+port and Metro on its own.
+
+## Corrections from review
+
+Every blocker below was read in the source by claude before this revision.
+
+| Finding                                                                                              | Correction                                                                                                                       |
+| ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| An omitted `repo` defaulted to the first child, so an old caller could act in a child                | `repo` required in multi; omission only in single; stale selections refused; chips status-only until every box follows; shape fixed at open |
+| `canonical_key` was treated as a path, and a known folder as permission                              | Identity `(host, canonical_key)`, filesystem by the real root; authorise the project, then resolve the repo in its current list   |
+| Closing MOBILE would stop TPA's run; `dispose` marks a key removed for good                          | Option (b): one owner per port-binding folder, a folder lease, close and forget unchanged by project id                          |
+| A terminal, page or Traffic stream cannot be shared by two views                                      | Option (b): nothing is shared; the other project shows "Running in … → Open"                                                     |
+| A child-repo review could read or comment on the wrong file                                          | The repo travels in requests, URIs, caches and every review action; files carry git- and workspace-relative paths                 |
+| Migration 28 could not verify its copy, and its `INSERT … SELECT` made it unrepairable               | Migration creates only; a transactional, insert-only import with a NULL-safe comparison; readers, writers and the legacy importer switch together |
+| Two unique indexes allowed a dev port equal to a Traffic port, and ignored the pending legacy port   | `repo_ports` keyed by port, one `reservePort` rule for allocation and manual edits                                               |
+| Discovery could count a worktree as a second repo; a `.git` file is ambiguous                        | Count direct checkouts by `--show-toplevel`; worktrees from `worktree list --porcelain -z`; common dir only groups                 |
+| Worktree setup keyed on "no row", copied every listed file, and had no install path                  | `repo_setup`, serialised per folder, listed ∩ ignored, exclusive creates, `runOnce`                                              |
+| Browser settings v2 could drop web tabs or favorites; two stores                                     | Decode both versions, convert through every project row, keep web tabs and ids, migrate both stores                               |
+| Selection persistence and parity were one field                                                      | Snapshot map plus one field per slice, every save and restore path, typed API, parity and broadcast exemptions                    |
+| Busy guard and "Checked out in" were by project                                                      | Every containing project; results and navigation by `(project, repo)`                                                            |
+| Terminal routing and editor env lacked a repo and a cwd                                              | Repo in refs and `terminalRefKey`; a launch-time cwd hook; listening distinct from recording; a dev-port setting                  |
+| MCP selector and **All** had no end-to-end contract                                                  | Both schema forms, dispatchers and host forwarding; checks before resolution; rows keyed `(repo, captureId, requestId)`          |
+| Citations                                                                                            | `runRef` at `project-run.ts:141`; Codex schemas at `codex-adapter.ts:188, 270`; the wrapper at line 98; the editor is single-folder |
+
+## Open questions
+
+None. The first draft's three — the dev port range, Metro's port variable and when the worktree
+install runs — were settled 2026-12-10; see Decided.
