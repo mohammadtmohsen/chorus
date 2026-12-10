@@ -357,8 +357,7 @@
   /*
    * The rail's own top inset.
    *
-   * Small: breathing room over the first tile. Where the window draws its
-   * traffic lights over the rail, `.quick-rail` clears them itself.
+   * Small: breathing room over the first tile.
    */
   --rail-top: 8px;
 }
@@ -1681,6 +1680,76 @@ body {
 
 .setup-actions .btn--wide {
   flex: 1;
+}
+
+.masthead {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: calc(var(--step) * 3);
+  height: var(--masthead);
+  padding: 0 calc(var(--step) * 4) 0 88px;
+  border-bottom: 1px solid var(--border-default);
+  background: var(--bg-chrome);
+  -webkit-app-region: drag;
+}
+
+.masthead:has(~ .global-note[data-focused='true']) {
+  -webkit-app-region: no-drag;
+}
+
+.masthead-buttons {
+  display: flex;
+  align-items: center;
+  gap: var(--step);
+}
+
+.masthead-button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+.masthead-button:hover,
+.masthead-button:focus-visible,
+.masthead-button[aria-pressed='true'] {
+  background: var(--bg-control);
+  color: var(--text-primary);
+}
+
+.masthead-button svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.masthead-tip {
+  position: fixed;
+  z-index: 115;
+  padding: 3px 7px;
+  border: 1px solid var(--border-default);
+  border-radius: 5px;
+  background: var(--bg-control);
+  box-shadow: 0 4px 12px rgb(0 0 0 / 35%);
+  color: var(--text-primary);
+  font-family: var(--ui-font);
+  font-size: 11px;
+  line-height: 14px;
+  white-space: nowrap;
+  transform: translateX(-50%);
+  pointer-events: none;
 }
 
 .path {
@@ -5944,6 +6013,11 @@ input::placeholder {
     --gutter: 46px;
   }
 
+  .masthead {
+    gap: calc(var(--step) * 2);
+    padding: 0 calc(var(--step) * 3) 0 80px;
+  }
+
   .score {
     padding: calc(var(--step) * 5) calc(var(--step) * 3 + var(--score-scrollbar))
       calc(var(--step) * 6) calc(var(--step) * 3);
@@ -8682,10 +8756,6 @@ input::placeholder {
   -webkit-app-region: drag;
 }
 
-.stage[data-window-controls='true'] .quick-rail {
-  padding-top: var(--masthead);
-}
-
 .workspace-shell[data-rail='right'] .quick-rail {
   padding: var(--rail-top) calc(var(--step) * 2) calc(var(--step) * 2) 0;
 }
@@ -8705,6 +8775,10 @@ html.continuous-row .note-zoom {
 
 html.continuous-row .zoom-badge {
   left: calc((100% + var(--continuous-row-inset, 0px)) / 2);
+}
+
+html.continuous-row .global-note {
+  max-width: calc(90vw - var(--continuous-row-inset, 0px));
 }
 
 /*
@@ -8751,28 +8825,6 @@ html.continuous-row .zoom-badge {
    * measured on them rather than on the 44px buttons at the head and foot.
    */
   --rail-step: calc(var(--rail) - var(--step) * 2 + var(--step) * 2.5);
-}
-
-.quick-rail-brand {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  row-gap: var(--step);
-}
-
-.quick-rail-brand .wordmark {
-  grid-column: 1 / -1;
-  text-align: center;
-  white-space: nowrap;
-}
-
-.quick-rail-brand .app-version {
-  grid-column: 1;
-  margin-left: 0;
-}
-
-.quick-rail-brand .kept-notes-button {
-  grid-column: 2;
 }
 
 /*
@@ -11689,6 +11741,47 @@ html.continuous-row .zoom-badge {
   transform: translate(-50%, 6px);
 }
 
+.global-note {
+  position: fixed;
+  top: 0;
+  right: 0;
+  z-index: 110;
+  width: var(--note-w, 25vw);
+  max-height: 95vh;
+  min-width: 25vw;
+  max-width: 90vw;
+  --note-pad-y: calc((var(--masthead) - var(--note-line)) / 2);
+  overflow: hidden;
+  -webkit-app-region: no-drag;
+}
+
+.global-note .note-body {
+  padding-top: var(--note-pad-y);
+}
+
+.global-note[data-focused='true'] {
+  border-radius: var(--note-radius);
+  background:
+    linear-gradient(
+      to right,
+      color-mix(in srgb, var(--note-tint) 20%, transparent),
+      transparent var(--note-glow)
+    ),
+    var(--bg-control);
+  box-shadow:
+    inset 3px 0 0 var(--note-tint),
+    0 8px 28px rgb(0 0 0 / 55%);
+}
+
+.global-note[data-filled='true'][data-focused='false'] {
+  background: linear-gradient(
+    to right,
+    color-mix(in srgb, var(--note-tint) 20%, transparent),
+    transparent var(--note-glow)
+  );
+  box-shadow: inset 3px 0 0 var(--note-tint);
+}
+
 /*
  * The note itself, and there is no height written by anything now.
  *
@@ -11705,6 +11798,12 @@ html.continuous-row .zoom-badge {
 .note-editor {
   overflow: hidden;
   max-height: calc(var(--note-line) + var(--note-pad-y));
+}
+
+.global-note[data-focused='true'] .note-editor {
+  height: var(--note-h, auto);
+  max-height: var(--note-h, calc(50vh - var(--masthead) + var(--note-line) - 34px));
+  overflow-y: auto;
 }
 
 /*
@@ -12327,8 +12426,8 @@ html.continuous-row .zoom-badge {
   display: none;
 }
 
-.project-notes[data-focused='true'] .note-grip--height,
-.project-notes[data-focused='true'] .note-grip--corner {
+:is(.global-note, .project-notes)[data-focused='true'] .note-grip--height,
+:is(.global-note, .project-notes)[data-focused='true'] .note-grip--corner {
   display: block;
 }
 
@@ -14671,7 +14770,7 @@ html.continuous-row .zoom-badge {
 .kept-notes-button {
   display: grid;
   place-items: center;
-  width: 22px;
+  width: 28px;
   height: 22px;
   padding: 0;
   border: 0;

@@ -21,7 +21,9 @@ import { RemoteProjectDialog } from './workspace/RemoteProjectDialog.js'
 import { INSTALL, Settings, type Defaults } from './Settings.js'
 import { Workspace } from './workspace/Workspace.js'
 import { DetachedStage } from './workspace/DetachedStage.js'
+import { GlobalNotes } from './GlobalNotes.js'
 import { KeptNotes } from './KeptNotes.js'
+import { MastheadButtons } from './MastheadButtons.js'
 import type { NoteSize } from './noteSize.js'
 import { ConfirmEndSession } from './ConfirmEndSession.js'
 import {
@@ -44,7 +46,8 @@ import {
 } from './workspace/layout.js'
 import { measureTabGeometry, resolveTarget } from './workspace/useTabDrag.js'
 import { reorderSessions } from './workspace/session-row.js'
-import { runningPlatform, setRunningPlatform } from './shortcuts.js'
+import { NOTE_SIZE } from '../../shared/workspace-layout.js'
+import { setRunningPlatform } from './shortcuts.js'
 
 /**
  * How long to sit on read-watermarks before writing them down.
@@ -54,7 +57,14 @@ import { runningPlatform, setRunningPlatform } from './shortcuts.js'
  * worst case is a card that says one unread instead of none.
  */
 const SEEN_DEBOUNCE_MS = 1_000
-type StartupRead = 'info' | 'probes' | 'profiles' | 'projects' | 'settings' | 'restore'
+type StartupRead =
+  | 'info'
+  | 'probes'
+  | 'profiles'
+  | 'projects'
+  | 'appNote'
+  | 'settings'
+  | 'restore'
 type StartupStage = 'grace' | 'connecting' | 'slow' | 'ready'
 
 export function App({ role }: { readonly role: WindowRole }): React.JSX.Element {
@@ -67,6 +77,7 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
   const [profiles, setProfiles] = useState<{ id: string; name: string; summary: string }[]>([])
   /** The registry, most recently opened first — the order the rail draws in. */
   const [projects, setProjects] = useState<IpcResponse<'project:list'>['projects']>([])
+  const [appNote, setAppNote] = useState<IpcResponse<'app:getNote'> | null>(null)
   const [defaults, setDefaults] = useState<Defaults>({
     /* Matches the main process's default, and has to keep matching it: this
        stands only until `readSettings` answers, but a session started inside
@@ -837,6 +848,7 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
         () => window.chorus.listProjects({}),
         ({ projects: listed }) => setProjects(listed)
       )
+      void read('appNote', () => window.chorus.getAppNote({}), setAppNote)
       void read(
         'settings',
         () => window.chorus.readSettings(),
@@ -1808,6 +1820,18 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
     [stillStarting]
   )
 
+  const saveAppNote = useCallback((notes: string) => {
+    setAppNote((current) => (current === null ? current : { ...current, notes }))
+    window.chorus.setAppNote({ notes }).catch(fail(setError))
+  }, [])
+
+  const saveAppNoteSize = useCallback((size: NoteSize) => {
+    setAppNote((current) => (current === null ? current : { ...current, ...size }))
+    window.chorus
+      .setAppNoteSize({ width: size.width ?? NOTE_SIZE.width.default, height: size.height })
+      .catch(fail(setError))
+  }, [])
+
   /*
    * A project's note size, and it re-lists for the same reason its text
    * does: the pad seeds from the listing and is remounted on every tab switch,
@@ -2253,25 +2277,43 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
   }
 
   return (
-    <div
-      className="stage"
-      data-window-controls={capabilities.detachedWindows && runningPlatform() === 'darwin'}
-    >
+    <div className="stage">
+      <header className="masthead">
+        <h1 className="wordmark">
+          <ChorusLogo className="wordmark-logo" label={t('app.name')} />
+          {appVersion !== null && (
+            <span className="app-version" data-app-version>
+              {appVersion}
+            </span>
+          )}
+        </h1>
+        <KeptNotes onSendSelection={sendNoteSelection} />
+        <MastheadButtons
+          onAddProject={addProject}
+          onAddRemoteProject={() => {
+            setAddingRemoteProject(true)
+          }}
+          onOpenHistory={() => {
+            setShowingHistory(true)
+          }}
+          onOpenSettings={() => {
+            setShowingSettings(true)
+          }}
+        />
+      </header>
+
+      {appNote !== null && (
+        <GlobalNotes
+          notes={appNote.notes}
+          size={{ width: appNote.width ?? NOTE_SIZE.width.default, height: appNote.height }}
+          onSave={saveAppNote}
+          onSaveSize={saveAppNoteSize}
+          onSendSelection={sendNoteSelection}
+        />
+      )}
+
       <Workspace
         sessions={sessions}
-        railBrand={
-          <>
-            <h1 className="wordmark">
-              <ChorusLogo className="wordmark-logo" label={t('app.name')} />
-            </h1>
-            {appVersion !== null && (
-              <span className="app-version" data-app-version>
-                {appVersion}
-              </span>
-            )}
-            <KeptNotes onSendSelection={sendNoteSelection} />
-          </>
-        }
         starting={starting}
         onNewSession={start}
         onStartInProject={startIn}
@@ -2285,12 +2327,6 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
           void moveProject(projectId, beforeId)
         }}
         onDetachProject={detachProject}
-        onOpenSettings={() => {
-          setShowingSettings(true)
-        }}
-        onOpenHistory={() => {
-          setShowingHistory(true)
-        }}
         profiles={profiles}
         installed={installed}
         onRenameProject={renameProject}
@@ -2301,10 +2337,6 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
         onRelocateProject={relocateProject}
         onForgetProject={forgetProject}
         projects={projects}
-        onAddProject={addProject}
-        onAddRemoteProject={() => {
-          setAddingRemoteProject(true)
-        }}
         onOpenProject={showProject}
         home={home}
         onChooseProfile={applyProfile}

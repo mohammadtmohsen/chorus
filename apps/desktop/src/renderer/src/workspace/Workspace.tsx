@@ -52,7 +52,6 @@ import { runWebCommand, startWebPages } from './web-pages.js'
 
 interface WorkspaceProps {
   readonly sessions: readonly SessionInfo[]
-  readonly railBrand: React.ReactNode
   readonly starting: boolean
   readonly onNewSession: () => void
   /** Starts a conversation in one named project — the `+` inside a pane. */
@@ -67,9 +66,6 @@ interface WorkspaceProps {
   /** Two rail tiles trading places. Written by main; nothing here is optimistic. */
   readonly onMoveProject: (projectId: string, beforeId: string | null) => void
   readonly onDetachProject: (projectId: string) => void
-  readonly onOpenSettings: () => void
-  /** Opens the list of every conversation the log holds, not only the open ones. */
-  readonly onOpenHistory: () => void
   readonly profiles: readonly {
     readonly id: string
     readonly name: string
@@ -85,8 +81,6 @@ interface WorkspaceProps {
   /** Both only offered on a project whose folder is missing. */
   readonly onRelocateProject: (projectId: string) => Promise<void>
   readonly onForgetProject: (projectId: string) => Promise<void>
-  readonly onAddProject: () => Promise<void>
-  readonly onAddRemoteProject: () => void
   /**
    * Switches to a project — the rail's tiles.
    *
@@ -180,7 +174,6 @@ export function Workspace(props: WorkspaceProps): React.JSX.Element {
     focusPane,
     reorderTab,
     setGlobalTerminalOpen,
-    toggleGlobalTerminal,
     setGlobalTerminalHeight,
     addGlobalTerminal,
     activateGlobalTerminal,
@@ -518,18 +511,11 @@ export function Workspace(props: WorkspaceProps): React.JSX.Element {
   const rail = (
     <QuickRail
       sessions={props.sessions}
-      brand={props.railBrand}
       starting={props.starting}
       preview={preview}
       onNewSession={props.onNewSession}
       projects={props.projects}
-      onAddProject={props.onAddProject}
-      onAddRemoteProject={props.onAddRemoteProject}
       onOpenProject={props.onOpenProject}
-      onOpenSettings={props.onOpenSettings}
-      onOpenHistory={props.onOpenHistory}
-      terminalOpen={globalTerminal.open}
-      onToggleTerminal={toggleGlobalTerminal}
       onProjectPointerDown={onProjectPointerDown}
       onReorderSessions={props.onReorderSessions}
       draggingId={drag.drag?.fromRail === true ? drag.drag.conversationId : null}

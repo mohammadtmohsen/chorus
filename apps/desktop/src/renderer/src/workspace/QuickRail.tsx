@@ -10,9 +10,7 @@ import {
   useOpenProjectKey,
   useProjectRowState,
   useProjectWeight,
-  useWorkspaceActions,
 } from './hooks.js'
-import { useWorkspaceStore } from './store.js'
 import { StateMark } from './SessionRow.js'
 import { countRender } from './render-count.js'
 import { projectTile, type SessionPlacement } from './session-row.js'
@@ -40,7 +38,6 @@ import { useUsage, type UsageReading } from './useUsage.js'
 
 export interface QuickRailProps {
   readonly sessions: readonly SessionInfo[]
-  readonly brand?: React.ReactNode
   readonly starting: boolean
   readonly preview: PreviewController
   readonly onNewSession: () => void
@@ -55,23 +52,8 @@ export interface QuickRailProps {
     name: string,
     event: ReactPointerEvent<HTMLElement>
   ) => void
-  readonly onAddProject: () => Promise<void>
-  readonly onAddRemoteProject: () => void
   /** Switches to the project. Deliberately does not start a conversation. */
   readonly onOpenProject: (projectId: string) => void
-  readonly onOpenSettings: () => void
-  /**
-   * Opens the list of every conversation the log holds, not only the open ones.
-   *
-   * Restored after the control-rail redesign (`debaae0`) dropped it. The panel
-   * itself was never removed — `App.tsx` still rendered `HistoryPanel` — but
-   * nothing set `showingHistory` to true any more, so an ended conversation
-   * could be found by nothing in the UI at all. The log keeps it forever and
-   * there was no door.
-   */
-  readonly onOpenHistory: () => void
-  readonly terminalOpen: boolean
-  readonly onToggleTerminal: () => void
   /** A card moved by keyboard, in the same terms the drop uses. */
   readonly onReorderSessions: (conversationId: string, slot: number) => void
   /** The card currently being dragged, so it can dim while it is in flight. */
@@ -88,7 +70,6 @@ export interface QuickRailProps {
 }
 
 export function QuickRail(props: QuickRailProps): React.JSX.Element {
-  const capabilities = useHostCapabilities()
   const { t } = useTranslation()
   countRender('QuickRail')
   /*
@@ -99,8 +80,6 @@ export function QuickRail(props: QuickRailProps): React.JSX.Element {
    */
   const activeProjectId = useActiveProjectId()
   const openKey = useOpenProjectKey()
-  const driveOpen = useWorkspaceStore((state) => state.driveOpen)
-  const { showDrive, showProjects } = useWorkspaceActions()
   /*
    * One tab stop for the whole list.
    *
@@ -200,68 +179,6 @@ export function QuickRail(props: QuickRailProps): React.JSX.Element {
       */}
 
       {/*
-        Add Project, above the list rather than below it.
-
-        It sat under the projects, on the reasoning that "a tile that is not a
-        project should not scroll away with them" — which is right about the
-        scrolling and wrong about the position. Below a scrolling list its
-        distance from the top grows with every project added, so the one control
-        that is always in the same place moves further down the more the rail is
-        used. Above it, it is where the pointer already is on an empty rail and
-        stays put on a full one.
-
-        Still outside `quick-rail-sessions`, which is what keeps it from
-        scrolling away — that half of the original reasoning is unchanged.
-      */}
-      <ul className="quick-rail-group">
-        {props.brand !== undefined && <li className="quick-rail-brand">{props.brand}</li>}
-        {capabilities.drive && (
-          <li>
-            <button
-              type="button"
-              className="rail-item"
-              data-rail-drive
-              data-active={driveOpen}
-              aria-pressed={driveOpen}
-              aria-label={t('drive.title')}
-              title={t('drive.title')}
-              onClick={driveOpen ? showProjects : showDrive}
-            >
-              <DriveIcon />
-            </button>
-          </li>
-        )}
-        <li>
-          <button
-            type="button"
-            className="rail-item"
-            data-rail-add-project
-            aria-label={t('rail.addProject')}
-            title={t('rail.addProject')}
-            onClick={() => {
-              void props.onAddProject()
-            }}
-          >
-            <FolderIcon />
-          </button>
-        </li>
-        <li>
-          <button
-            type="button"
-            className="rail-item"
-            data-rail-add-remote-project
-            aria-label={t('rail.addRemoteProject')}
-            title={t('rail.addRemoteProject')}
-            onClick={props.onAddRemoteProject}
-          >
-            <svg className="rail-icon" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M4 5h16v10H4zM9 19h6M12 15v4" />
-            </svg>
-          </button>
-        </li>
-      </ul>
-
-      {/*
         Projects, and **only** projects.
 
         The rail used to list every conversation as its own tile, which put four
@@ -322,56 +239,8 @@ export function QuickRail(props: QuickRailProps): React.JSX.Element {
         </ul>
       </div>
 
-      {/*
-        The order the approved composition puts them in: what the account has
-        left, then the two controls.
-
-        The terminal used to sit above the usage block, which put a control
-        between the sessions and the readings — so the column read as
-        "sessions, a button, some numbers, another button" rather than as
-        sessions, then how much is left, then the two things you press.
-      */}
       <ul className="quick-rail-group quick-rail-group--foot">
         <RailUsage />
-        {capabilities.globalTerminal && (
-          <li>
-            <button
-              type="button"
-              className="rail-item"
-              data-rail-terminal
-              aria-pressed={props.terminalOpen}
-              aria-label={props.terminalOpen ? t('terminal.closeGlobal') : t('terminal.openGlobal')}
-              title={props.terminalOpen ? t('terminal.closeGlobal') : t('terminal.openGlobal')}
-              onClick={props.onToggleTerminal}
-            >
-              <TerminalIcon />
-            </button>
-          </li>
-        )}
-        <li>
-          <button
-            type="button"
-            className="rail-item"
-            data-rail-history
-            aria-label={t('history.open')}
-            title={t('history.open')}
-            onClick={props.onOpenHistory}
-          >
-            <HistoryIcon />
-          </button>
-        </li>
-        <li>
-          <button
-            type="button"
-            className="rail-item"
-            data-rail-settings
-            aria-label={t('settings.open')}
-            title={t('settings.open')}
-            onClick={props.onOpenSettings}
-          >
-            <GearIcon />
-          </button>
-        </li>
       </ul>
     </nav>
   )
@@ -1170,32 +1039,6 @@ function RailUsage(): React.JSX.Element {
  * baseline, so it lands off-centre next to a stroked icon and changes size with
  * the type scale rather than with the button.
  */
-/**
- * The drawer control, as the direction it will move in.
- *
- * Two stacked rectangles said "sessions", which is what the drawer contains
- * rather than what the button does — and at the top of a column of session
- * tiles, a mark meaning "sessions" is the least distinguishing thing it could
- * be. A double chevron says which way the panel goes and turns round when it
- * has gone that way.
- */
-function FolderIcon(): React.JSX.Element {
-  return (
-    <svg className="rail-icon" viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-    </svg>
-  )
-}
-
-function DriveIcon(): React.JSX.Element {
-  return (
-    <svg className="rail-icon" viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M3 7h7l2 2h9v11H3V7Z" />
-      <path d="M3 7V4h7l2 3h8v2" />
-    </svg>
-  )
-}
-
 function MessageIcon(): React.JSX.Element {
   return (
     <svg className="rail-box-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -1225,39 +1068,6 @@ function CompactIcon(): React.JSX.Element {
   return (
     <svg className="rail-box-icon" viewBox="0 0 24 24" aria-hidden="true">
       <path d="M3 4h18l-9 7zM3 20h18l-9-7z" />
-    </svg>
-  )
-}
-
-function TerminalIcon(): React.JSX.Element {
-  return (
-    <svg className="rail-icon" viewBox="0 0 24 24" aria-hidden="true">
-      {/* A prompt: the chevron and the line you type on. */}
-      <path d="M5 7l4 4-4 4M12 15h7" />
-    </svg>
-  )
-}
-
-/**
- * A clock turned back — the same glyph the drawer's button used before the
- * redesign, drawn rather than typeset so it sits with the rail's other icons.
- */
-function HistoryIcon(): React.JSX.Element {
-  return (
-    <svg className="rail-icon" viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M12 4.8a7.2 7.2 0 1 1-6.8 9.6" />
-      <path d="M4.8 8.85V5.1m0 3.75h3.75" />
-      <path d="M12 8.4V12l2.7 1.65" />
-    </svg>
-  )
-}
-
-function GearIcon(): React.JSX.Element {
-  return (
-    <svg className="rail-icon" viewBox="0 0 24 24" aria-hidden="true">
-      {/* Teeth, not rays: eight spokes radiating from a circle reads as a sun. */}
-      <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2Z" />
-      <circle cx="12" cy="12" r="3" />
     </svg>
   )
 }
