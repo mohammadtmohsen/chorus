@@ -126,14 +126,38 @@ describe('ProjectRepos', () => {
   it('resolves an omitted repo only in a single-repo project', async () => {
     const one = harness([singleWith()])
     await one.repos.state('tpa')
-    expect(one.repos.resolve('tpa', undefined)).toEqual({ kind: 'repo', repo: rootRepo })
+    expect(one.repos.resolve('tpa', undefined)).toEqual({
+      kind: 'repo',
+      repo: rootRepo,
+      atRoot: true,
+      projectRoot: '/tpa',
+    })
 
     const many = harness([multi('mobile', 'web')])
     await many.repos.state('tpa')
     expect(many.repos.resolve('tpa', undefined)).toEqual({ kind: 'repo-required' })
-    expect(many.repos.resolve('tpa', '/tpa/web')).toEqual({ kind: 'repo', repo: repo('web') })
+    expect(many.repos.resolve('tpa', '/tpa/web')).toEqual({
+      kind: 'repo',
+      repo: repo('web'),
+      atRoot: false,
+      projectRoot: '/tpa',
+    })
     expect(many.repos.resolve('tpa', '/elsewhere')).toEqual({ kind: 'unknown-repo' })
     expect(many.repos.resolve('other', '/tpa/web')).toEqual({ kind: 'unknown-repo' })
+  })
+
+  it('opens a project before resolving, and lists only repos already known', async () => {
+    const { repos, discover } = harness([multi('mobile', 'web')])
+    expect(repos.knownReposOf('tpa')).toBeNull()
+    expect(discover).not.toHaveBeenCalled()
+    expect(await repos.resolveOpen('tpa', '/tpa/mobile')).toEqual({
+      kind: 'repo',
+      repo: repo('mobile'),
+      atRoot: false,
+      projectRoot: '/tpa',
+    })
+    expect(repos.knownReposOf('tpa')?.map((each) => each.name)).toEqual(['mobile', 'web'])
+    expect(repos.knownReposOf('gone')).toBeNull()
   })
 
   it('never resolves a missing root as a usable repo', async () => {
@@ -169,7 +193,12 @@ describe('ProjectRepos', () => {
     expect(after.reshaped).toBe(true)
     expect(after.repos.map((each) => each.name)).toEqual(['web'])
     expect(repos.resolve('tpa', '/tpa/mobile')).toEqual({ kind: 'unknown-repo' })
-    expect(repos.resolve('tpa', '/tpa/web')).toEqual({ kind: 'repo', repo: repo('web') })
+    expect(repos.resolve('tpa', '/tpa/web')).toEqual({
+      kind: 'repo',
+      repo: repo('web'),
+      atRoot: false,
+      projectRoot: '/tpa',
+    })
   })
 
   it('clears reshaped when the original shape returns', async () => {

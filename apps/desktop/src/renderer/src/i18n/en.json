@@ -743,6 +743,7 @@
   },
   "git": {
     "tabTitle": "Git",
+    "cloneInRepo": "{{project}} · {{repo}}",
     "expand": "Expand Git",
     "collapse": "Shrink Git to 100px",
     "loading": "Reading branches…",
@@ -923,6 +924,9 @@
     },
     "failure": {
       "not-local": "Git is available for local projects only.",
+      "repo-required": "This project holds several repositories. Git for one of them is not available here yet.",
+      "unknown-repo": "That repository is no longer part of this project.",
+      "editor-root-only": "Opening this repository's changes in the editor is not available yet.",
       "not-a-repository": "This project is not an available Git repository.",
       "dirty_one": "Checkout refused: {{count}} file has uncommitted changes.",
       "dirty_other": "Checkout refused: {{count}} files have uncommitted changes.",

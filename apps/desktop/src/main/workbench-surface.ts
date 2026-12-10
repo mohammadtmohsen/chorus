@@ -1852,6 +1852,7 @@ export function setWorkbenchReviewSource(source: WorkbenchReviewSource): void {
 }
 
 export function publishWorkbenchReview(owner: WebContents, state: GitReviewEnvelope): void {
+  if (!state.atRoot) return
   for (const surface of byId.values()) {
     if (surface.owner !== owner || surface.projectId !== state.projectId) continue
     const contents = liveContents(surface)

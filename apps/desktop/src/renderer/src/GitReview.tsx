@@ -107,6 +107,7 @@ interface RowIssue {
 
 export function GitReview(props: {
   readonly projectId: string
+  readonly repo?: string
   readonly iid: number
   readonly review: ReviewState | null
   readonly branchDiffers: boolean
@@ -154,6 +155,7 @@ export function GitReview(props: {
     try {
       const result = await window.chorus.approveGitReview({
         projectId: props.projectId,
+        ...(props.repo === undefined ? {} : { repo: props.repo }),
         iid: props.iid,
         versionId: review.version.id,
         approve: value,
@@ -187,6 +189,7 @@ export function GitReview(props: {
     )
     const request = {
       projectId: props.projectId,
+      ...(props.repo === undefined ? {} : { repo: props.repo }),
       iid: props.iid,
       versionId: review.version.id,
       path: file.path,
@@ -230,6 +233,7 @@ export function GitReview(props: {
     try {
       const result = await window.chorus.openGitAllDiffs({
         projectId: props.projectId,
+        ...(props.repo === undefined ? {} : { repo: props.repo }),
         iid: props.iid,
         versionId: review.version.id,
       })

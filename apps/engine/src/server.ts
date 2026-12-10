@@ -157,12 +157,22 @@ export async function serveEngine(
     },
     registrar
   )
+  const keyOfFolder = (path: string): string => canonicalKey(path, platformCaseSensitivity())
+  const repos = new ProjectRepos({
+    project: (id) => runtime.projects.get(id),
+    isClosed: (id) => runtime.isProjectClosed(id),
+    keyOf: keyOfFolder,
+    discover: (root) => discoverRepos(root, keyOfFolder),
+    status: readRepoStatus,
+    watch: watchTopLevel,
+  })
   const git = new GitIpc(
     {
       service: new GitBoxService({
         project: (id) => runtime.projects.get(id),
         projects: () => runtime.projects.list(),
         projectBusy: (id) => runtime.projectBusy(id),
+        repos,
         marks: runtime.reviewMarks(),
         editor: host.editor,
         log: runtime.log,
@@ -175,15 +185,6 @@ export async function serveEngine(
     },
     registrar
   )
-  const keyOfFolder = (path: string): string => canonicalKey(path, platformCaseSensitivity())
-  const repos = new ProjectRepos({
-    project: (id) => runtime.projects.get(id),
-    isClosed: (id) => runtime.isProjectClosed(id),
-    keyOf: keyOfFolder,
-    discover: (root) => discoverRepos(root, keyOfFolder),
-    status: readRepoStatus,
-    watch: watchTopLevel,
-  })
   const reposIpc = new ReposIpc(
     { repos, isAdopted: (id) => runtime.projects.get(id) !== null },
     registrar

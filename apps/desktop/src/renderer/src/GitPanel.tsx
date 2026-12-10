@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   formatGitRequestTime,
@@ -65,6 +65,7 @@ export function changeAge(changedAt: number, readAt: number | null): 'day' | 'we
 
 export function GitPanel(props: {
   readonly projectId: string
+  readonly repo?: string
   readonly collapsed: boolean
   readonly tab: 'requests' | 'branches' | undefined
   readonly onTab: (tab: 'requests' | 'branches') => void
@@ -72,6 +73,13 @@ export function GitPanel(props: {
 }): React.JSX.Element {
   const { t } = useTranslation()
   const followLink = useOpenLink()
+  const scope = useMemo(
+    () =>
+      props.repo === undefined
+        ? { projectId: props.projectId }
+        : { projectId: props.projectId, repo: props.repo },
+    [props.projectId, props.repo]
+  )
   const [state, setState] = useState<GitBoxState | null>(null)
   const [busy, setBusy] = useState<'fetch' | 'sync' | 'checkout' | null>(null)
   const [failure, setFailure] = useState<GitUiFailure | null>(null)
@@ -84,6 +92,7 @@ export function GitPanel(props: {
   const [heldReview, setHeldReview] = useState<GitReviewEnvelope | null>(null)
   const [reviewOutcome, setReviewOutcome] = useState<ReviewState | { kind: 'ready' } | null>(null)
   const reviewScope = useRef(props.projectId)
+  const reviewRepo = useRef<string | null>(null)
   const reviewRevision = useRef(-1)
   const reviewTicket = useRef(0)
   const reviewPending = useRef(false)
@@ -109,13 +118,16 @@ export function GitPanel(props: {
 
   const acceptReview = useCallback(
     (next: GitReviewEnvelope, select: boolean): boolean => {
+      const repo = props.repo ?? reviewRepo.current
       if (
         reviewScope.current !== props.projectId ||
         next.projectId !== props.projectId ||
+        (repo !== null && next.repo !== null && next.repo !== repo) ||
         next.revision < reviewRevision.current
       ) {
         return false
       }
+      if (reviewRepo.current === null && next.repo !== null) reviewRepo.current = next.repo
       reviewRevision.current = next.revision
       setHeldReview(next)
       if (select && !reviewPending.current) {
@@ -126,7 +138,7 @@ export function GitPanel(props: {
       }
       return true
     },
-    [props.projectId]
+    [props.projectId, props.repo]
   )
 
   const loadReview = useCallback(
@@ -138,7 +150,7 @@ export function GitPanel(props: {
       setReviewIid(iid)
       setReviewOutcome(null)
       try {
-        const next = await window.chorus.readGitReview({ projectId: props.projectId, iid })
+        const next = await window.chorus.readGitReview({ ...scope, iid })
         if (reviewTicket.current !== ticket || reviewScope.current !== props.projectId) return
         acceptReview(next, false)
         setReviewOutcome(next.outcome)
@@ -154,13 +166,14 @@ export function GitPanel(props: {
         if (reviewTicket.current === ticket) reviewPending.current = false
       }
     },
-    [props.projectId, acceptReview]
+    [props.projectId, scope, acceptReview]
   )
 
   useEffect(() => {
     let live = true
     let engineConnected: boolean | null = null
     reviewScope.current = props.projectId
+    reviewRepo.current = null
     reviewRevision.current = -1
     reviewTicket.current++
     reviewPending.current = false
@@ -170,7 +183,7 @@ export function GitPanel(props: {
     setHeldReview(null)
     const read = (): void => {
       void window.chorus
-        .readActiveGitReview({ projectId: props.projectId })
+        .readActiveGitReview(scope)
         .then((next) => {
           if (live) acceptReview(next, true)
         })
@@ -202,13 +215,13 @@ export function GitPanel(props: {
       unsubscribe()
       unsubscribeEngine?.()
     }
-  }, [props.projectId, acceptReview])
+  }, [props.projectId, scope, acceptReview])
 
   const closeReview = async (): Promise<void> => {
     const ticket = ++reviewTicket.current
     reviewPending.current = false
     try {
-      const next = await window.chorus.closeGitReview({ projectId: props.projectId })
+      const next = await window.chorus.closeGitReview(scope)
       if (reviewTicket.current !== ticket || reviewScope.current !== props.projectId) return
       acceptReview(next, true)
       setRequestsRevision((current) => current + 1)
@@ -239,7 +252,7 @@ export function GitPanel(props: {
     if (props.collapsed || pending.current) return undefined
     const current = ++request.current
     window.chorus
-      .readGitState({ projectId: props.projectId })
+      .readGitState(scope)
       .then((next) => {
         if (request.current !== current) return
         setState(next)
@@ -253,14 +266,14 @@ export function GitPanel(props: {
     return () => {
       if (request.current === current) request.current++
     }
-  }, [props.projectId, props.collapsed, revision])
+  }, [scope, props.collapsed, revision])
 
   useEffect(() => {
     if (props.collapsed || !gitlab) return undefined
     const current = ++requestsId.current
     setRequests(null)
     window.chorus
-      .readGitRequests({ projectId: props.projectId })
+      .readGitRequests(scope)
       .then((next) => {
         if (requestsId.current === current) setRequests(next)
       })
@@ -280,7 +293,7 @@ export function GitPanel(props: {
     return () => {
       if (requestsId.current === current) requestsId.current++
     }
-  }, [props.projectId, props.collapsed, gitlab, connected, requestsRevision])
+  }, [scope, props.collapsed, gitlab, connected, requestsRevision])
 
   const act = async (
     kind: 'fetch' | 'sync' | 'checkout',
@@ -312,18 +325,18 @@ export function GitPanel(props: {
 
   const refresh = (): Promise<boolean> =>
     act('fetch', async () => {
-      const next = await window.chorus.fetchGit({ projectId: props.projectId })
+      const next = await window.chorus.fetchGit(scope)
       return { state: next, failure: next.failure }
     })
 
   const sync = (): Promise<boolean> =>
     act('sync', async () => {
-      const next = await window.chorus.syncGit({ projectId: props.projectId })
+      const next = await window.chorus.syncGit(scope)
       return { state: next, failure: next.failure }
     })
 
   const checkout = (target: GitCheckoutTarget): Promise<boolean> =>
-    act('checkout', () => window.chorus.checkoutGit({ projectId: props.projectId, target }))
+    act('checkout', () => window.chorus.checkoutGit({ ...scope, target }))
 
   const checkoutAndReview = async (row: MrRow): Promise<void> => {
     if (pending.current) return
@@ -373,7 +386,11 @@ export function GitPanel(props: {
 
   let shownReview: ReviewState | null = null
   if (reviewOutcome?.kind === 'ready') {
-    if (heldReview?.projectId === props.projectId && heldReview.review?.mr.iid === reviewIid) {
+    if (
+      heldReview?.projectId === props.projectId &&
+      (props.repo === undefined || heldReview.repo === props.repo) &&
+      heldReview.review?.mr.iid === reviewIid
+    ) {
       shownReview = heldReview.review
     }
   } else {
@@ -398,8 +415,9 @@ export function GitPanel(props: {
       )
     return (
       <GitReview
-        key={`${props.projectId}:${String(reviewIid)}`}
+        key={`${props.projectId}:${props.repo ?? ''}:${String(reviewIid)}`}
         projectId={props.projectId}
+        {...(props.repo === undefined ? {} : { repo: props.repo })}
         iid={reviewIid}
         review={shownReview}
         branchDiffers={branchDiffers}
@@ -766,18 +784,27 @@ export function GitPanel(props: {
                         </div>
                         {row.elsewhere.length > 0 && (
                           <div className="git-row-line">
-                            {row.elsewhere.map((clone) => (
-                              <button
-                                key={clone.projectId}
-                                type="button"
-                                className="git-elsewhere"
-                                onClick={() => {
-                                  props.onOpenProject(clone.projectId)
-                                }}
-                              >
-                                {t('git.checkedOutIn', { name: clone.name })}
-                              </button>
-                            ))}
+                            {row.elsewhere.map((clone) =>
+                              clone.atRoot ? (
+                                <button
+                                  key={`${clone.projectId}:${clone.repo ?? ''}`}
+                                  type="button"
+                                  className="git-elsewhere"
+                                  onClick={() => {
+                                    props.onOpenProject(clone.projectId)
+                                  }}
+                                >
+                                  {t('git.checkedOutIn', { name: clone.name })}
+                                </button>
+                              ) : (
+                                <span
+                                  key={`${clone.projectId}:${clone.repo ?? ''}`}
+                                  className="git-elsewhere"
+                                >
+                                  {t('git.checkedOutIn', { name: clone.name })}
+                                </span>
+                              )
+                            )}
                           </div>
                         )}
                       </li>
@@ -901,18 +928,27 @@ export function GitPanel(props: {
                     </div>
                     {branch.elsewhere.length > 0 && (
                       <div className="git-row-line">
-                        {branch.elsewhere.map((clone) => (
-                          <button
-                            key={clone.projectId}
-                            type="button"
-                            className="git-elsewhere"
-                            onClick={() => {
-                              props.onOpenProject(clone.projectId)
-                            }}
-                          >
-                            {t('git.checkedOutIn', { name: clone.name })}
-                          </button>
-                        ))}
+                        {branch.elsewhere.map((clone) =>
+                          clone.atRoot ? (
+                            <button
+                              key={`${clone.projectId}:${clone.repo ?? ''}`}
+                              type="button"
+                              className="git-elsewhere"
+                              onClick={() => {
+                                props.onOpenProject(clone.projectId)
+                              }}
+                            >
+                              {t('git.checkedOutIn', { name: clone.name })}
+                            </button>
+                          ) : (
+                            <span
+                              key={`${clone.projectId}:${clone.repo ?? ''}`}
+                              className="git-elsewhere"
+                            >
+                              {t('git.checkedOutIn', { name: clone.name })}
+                            </span>
+                          )
+                        )}
                       </div>
                     )}
                   </li>

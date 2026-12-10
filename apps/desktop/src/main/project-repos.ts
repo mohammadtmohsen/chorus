@@ -22,7 +22,12 @@ export interface ProjectReposDeps {
 }
 
 export type RepoResolution =
-  | { readonly kind: 'repo'; readonly repo: Repo }
+  | {
+      readonly kind: 'repo'
+      readonly repo: Repo
+      readonly atRoot: boolean
+      readonly projectRoot: string
+    }
   | { readonly kind: 'repo-required' }
   | { readonly kind: 'unknown-repo' }
 
@@ -90,10 +95,25 @@ export class ProjectRepos {
     if (repo === undefined) {
       if (entry.shape === 'multi') return { kind: 'repo-required' }
       const only = entry.repos.length === 1 ? entry.repos[0] : undefined
-      return only === undefined ? { kind: 'unknown-repo' } : { kind: 'repo', repo: only }
+      return only === undefined ? { kind: 'unknown-repo' } : this.found(entry, only)
     }
     const found = entry.repos.find((each) => each.id === repo)
-    return found === undefined ? { kind: 'unknown-repo' } : { kind: 'repo', repo: found }
+    return found === undefined ? { kind: 'unknown-repo' } : this.found(entry, found)
+  }
+
+  async resolveOpen(projectId: string, repo: string | undefined): Promise<RepoResolution> {
+    await this.open(projectId)
+    return this.resolve(projectId, repo)
+  }
+
+  rootRepoOf(project: { readonly canonicalRoot: string }): Repo {
+    const root = project.canonicalRoot
+    return { id: this.deps.keyOf(root), root, name: basename(root), worktreeOf: null }
+  }
+
+  knownReposOf(projectId: string): readonly Repo[] | null {
+    const entry = this.entries.get(projectId)
+    return entry !== undefined && entry.local && this.isCurrent(entry) ? entry.repos : null
   }
 
   projectsContaining(repoId: string): readonly string[] {
@@ -132,6 +152,15 @@ export class ProjectRepos {
       this.release(projectId)
     }
     this.listeners.clear()
+  }
+
+  private found(entry: Entry, repo: Repo): RepoResolution {
+    return {
+      kind: 'repo',
+      repo,
+      atRoot: repo.id === this.deps.keyOf(entry.root),
+      projectRoot: entry.root,
+    }
   }
 
   private generationOf(projectId: string): number {

@@ -92,19 +92,20 @@ export class GitIpc {
     if (!this.mayInspect(role, projectId)) {
       throw new Error('That project is not this shell’s to inspect')
     }
+    const repo = request.repo
     switch (channel) {
       case 'git:state':
-        return this.deps.service.state(projectId)
+        return this.deps.service.state(projectId, repo)
       case 'git:requests':
-        return this.deps.service.requests(projectId)
+        return this.deps.service.requests(projectId, repo)
       case 'git:review':
-        return this.deps.service.review(projectId, (request as GitRequest<'git:review'>).iid)
+        return this.deps.service.review(projectId, (request as GitRequest<'git:review'>).iid, repo)
       case 'git:reviewFile':
         return this.deps.service.reviewFile(request as GitRequest<'git:reviewFile'>)
       case 'git:activeReview':
-        return this.deps.service.activeReview(projectId)
+        return this.deps.service.activeReview(projectId, repo)
       case 'git:closeReview':
-        return this.deps.service.closeReview(projectId)
+        return this.deps.service.closeReview(projectId, repo)
       case 'git:comment':
         return this.deps.service.comment(request as GitRequest<'git:comment'>)
       case 'git:reply':
@@ -118,11 +119,15 @@ export class GitIpc {
       case 'git:openAllDiffs':
         return this.deps.service.openAllDiffs(request as GitRequest<'git:openAllDiffs'>)
       case 'git:fetch':
-        return this.deps.service.fetch(projectId)
+        return this.deps.service.fetch(projectId, repo)
       case 'git:sync':
-        return this.deps.service.sync(projectId)
+        return this.deps.service.sync(projectId, repo)
       case 'git:checkout':
-        return this.deps.service.checkout(projectId, (request as GitRequest<'git:checkout'>).target)
+        return this.deps.service.checkout(
+          projectId,
+          (request as GitRequest<'git:checkout'>).target,
+          repo
+        )
     }
   }
 

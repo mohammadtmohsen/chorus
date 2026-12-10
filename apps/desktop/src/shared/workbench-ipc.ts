@@ -135,20 +135,24 @@ export const WORKBENCH_REVIEW_CHANGED_CHANNEL = 'workbench:review:changed'
 export const WORKBENCH_REVIEW_ACTION_CHANNEL = 'workbench:review:action'
 export const WORKBENCH_REVIEW_FILE_CHANNEL = 'workbench:review:file'
 
-export const WorkbenchReviewState = GitReviewEnvelope.omit({ projectId: true })
+export const WorkbenchReviewState = GitReviewEnvelope.omit({
+  projectId: true,
+  repo: true,
+  atRoot: true,
+})
 export type WorkbenchReviewState = z.infer<typeof WorkbenchReviewState>
 
 export const WorkbenchReviewAction = z.discriminatedUnion('kind', [
-  GitOpenDiffRequest.omit({ projectId: true })
+  GitOpenDiffRequest.omit({ projectId: true, repo: true })
     .extend({ kind: z.literal('openDiff') })
     .strict(),
-  GitCommentRequest.omit({ projectId: true })
+  GitCommentRequest.omit({ projectId: true, repo: true })
     .extend({ kind: z.literal('comment') })
     .strict(),
-  GitReplyRequest.omit({ projectId: true })
+  GitReplyRequest.omit({ projectId: true, repo: true })
     .extend({ kind: z.literal('reply') })
     .strict(),
-  GitResolveRequest.omit({ projectId: true })
+  GitResolveRequest.omit({ projectId: true, repo: true })
     .extend({ kind: z.literal('resolve') })
     .strict(),
 ])
@@ -162,6 +166,7 @@ export type WorkbenchReviewActionResult = z.infer<typeof WorkbenchReviewActionRe
 
 export const WorkbenchReviewFileRequest = GitReviewFileReadRequest.omit({
   projectId: true,
+  repo: true,
 }).strict()
 export type WorkbenchReviewFileRequest = z.infer<typeof WorkbenchReviewFileRequest>
 

@@ -1,4 +1,5 @@
 import { readFile, stat } from 'node:fs/promises'
+import { isAbsolute, relative } from 'node:path'
 import {
   fastForward,
   fetchBranches,
@@ -6,6 +7,7 @@ import {
   fetchRef,
   hasCommit,
   isSafeRef,
+  mapLimit,
   mapsBranch,
   parseRemoteUrl,
   readBranchInventory,
@@ -18,6 +20,7 @@ import {
   switchTo,
   type BranchEntry,
   type RemoteLocation,
+  type Repo,
   type SwitchTarget,
 } from '@chorus/workspace'
 import { LOCAL_HOST, type Project, type ReviewMarksStore } from '@chorus/event-store'
@@ -46,6 +49,7 @@ import type {
 import { positionFor } from './gitlab-client.js'
 import type { EditorPort } from './host-ports.js'
 import { mainT } from './i18n.js'
+import type { ProjectRepos, RepoResolution } from './project-repos.js'
 
 const MAX_REVIEW_TEXT_BYTES = 16 * 1024 * 1024
 
@@ -59,6 +63,10 @@ export interface GitBoxDeps {
   readonly project: (projectId: string) => Project | null
   readonly projects: () => readonly Project[]
   readonly projectBusy: (projectId: string) => boolean
+  readonly repos: Pick<
+    ProjectRepos,
+    'resolve' | 'resolveOpen' | 'knownReposOf' | 'rootRepoOf' | 'projectsContaining'
+  >
   readonly gitlab: GitLabDirectory
   readonly marks: ReviewMarksStore
   readonly editor: EditorPort
@@ -66,10 +74,29 @@ export interface GitBoxDeps {
   readonly now: () => number
 }
 
+const CLONE_READS = 8
+
 interface Clone {
   readonly projectId: string
+  readonly repo: string
+  readonly atRoot: boolean
   readonly name: string
   readonly branch: string | null
+}
+
+interface Place {
+  readonly projectId: string
+  readonly repoId: string
+  readonly key: string
+  readonly root: string
+  readonly atRoot: boolean
+}
+
+interface CloneCandidate {
+  readonly projectId: string
+  readonly repo: Repo
+  readonly name: string
+  readonly atRoot: boolean
 }
 
 interface Outcome {
@@ -109,9 +136,13 @@ export class GitBoxService {
 
   constructor(private readonly deps: GitBoxDeps) {}
 
-  async state(projectId: string, note: GitSyncNote | null = null): Promise<GitBoxState> {
-    const cwd = this.localRoot(projectId)
-    if (cwd === null) return unavailable('not-local')
+  async state(projectId: string, repo?: string): Promise<GitBoxState> {
+    const place = await this.placeOf(projectId, repo)
+    return typeof place === 'string' ? unavailable(place) : this.stateAt(place)
+  }
+
+  private async stateAt(place: Place, note: GitSyncNote | null = null): Promise<GitBoxState> {
+    const cwd = place.root
     const [status, branches, origin] = await Promise.all([
       readStatus({ cwd }),
       readBranchInventory({ cwd }),
@@ -120,7 +151,7 @@ export class GitBoxService {
     if (!status.ok) return { ...unavailable('not-a-repository'), error: status.error.message }
     if (!branches.ok) return { ...unavailable('not-a-repository'), error: branches.error.message }
     const location = origin.ok ? parseRemoteUrl(origin.value) : null
-    const clones = await this.clonesOf(projectId, location)
+    const clones = await this.clonesOf(place, location)
     const head = branches.value.find((entry) => entry.head && !entry.remote)
     const gitlab = this.deps.gitlab
     return {
@@ -141,56 +172,58 @@ export class GitBoxService {
             }
           : { kind: 'other', host: location?.host ?? null },
       readAt: this.deps.now(),
-      syncedAt: this.synced.get(projectId) ?? null,
+      syncedAt: this.synced.get(place.key) ?? null,
       syncNote: note,
       error: null,
     }
   }
 
-  async fetch(projectId: string): Promise<GitBoxState> {
-    const cwd = this.localRoot(projectId)
-    if (cwd === null) return unavailable('not-local')
+  async fetch(projectId: string, repo?: string): Promise<GitBoxState> {
+    const place = await this.placeOf(projectId, repo)
+    if (typeof place === 'string') return unavailable(place)
+    const cwd = place.root
     const fetched = await fetchBranches({ cwd, remote: 'origin' })
     await this.invalidateRequests(cwd)
     if (!fetched.ok) {
       return {
-        ...(await this.state(projectId)),
+        ...(await this.stateAt(place)),
         failure: 'git-failed',
         error: fetched.error.message,
       }
     }
-    this.synced.set(projectId, this.deps.now())
-    return this.state(projectId, 'fetched')
+    this.synced.set(place.key, this.deps.now())
+    return this.stateAt(place, 'fetched')
   }
 
-  async sync(projectId: string): Promise<GitBoxState> {
-    const cwd = this.localRoot(projectId)
-    if (cwd === null) return unavailable('not-local')
+  async sync(projectId: string, repo?: string): Promise<GitBoxState> {
+    const place = await this.placeOf(projectId, repo)
+    if (typeof place === 'string') return unavailable(place)
+    const cwd = place.root
     const fetched = await fetchBranches({ cwd, remote: 'origin' })
     await this.invalidateRequests(cwd)
     if (!fetched.ok) {
       return {
-        ...(await this.state(projectId)),
+        ...(await this.stateAt(place)),
         failure: 'git-failed',
         error: fetched.error.message,
       }
     }
-    this.synced.set(projectId, this.deps.now())
+    this.synced.set(place.key, this.deps.now())
     const outcome = await this.exclusive(cwd, async (): Promise<Outcome> => {
-      const note = await this.forwardable(projectId, cwd)
-      if (note !== null) return { state: await this.state(projectId, note), failure: null }
+      const note = await this.forwardable(place)
+      if (note !== null) return { state: await this.stateAt(place, note), failure: null }
       const forwarded = await fastForward({ cwd })
       return forwarded.ok
-        ? { state: await this.state(projectId, 'fast-forwarded'), failure: null }
+        ? { state: await this.stateAt(place, 'fast-forwarded'), failure: null }
         : {
-            state: { ...(await this.state(projectId)), error: forwarded.error.message },
+            state: { ...(await this.stateAt(place)), error: forwarded.error.message },
             failure: 'git-failed',
           }
     })
     return { ...outcome.state, failure: outcome.failure }
   }
 
-  async requests(projectId: string): Promise<GitRequests> {
+  async requests(projectId: string, repo?: string): Promise<GitRequests> {
     const empty: GitRequests = {
       rows: [],
       complete: true,
@@ -201,9 +234,11 @@ export class GitBoxService {
       protectedBranches: [],
       defaultBranch: null,
     }
-    const cwd = this.localRoot(projectId)
-    if (cwd === null) return { ...empty, failure: 'not-gitlab' }
-    const origin = await readRemoteUrl({ cwd, remote: 'origin' })
+    const place = await this.placeOf(projectId, repo)
+    if (typeof place === 'string') {
+      return { ...empty, failure: place === 'not-local' ? 'not-gitlab' : place }
+    }
+    const origin = await readRemoteUrl({ cwd: place.root, remote: 'origin' })
     const location = origin.ok ? parseRemoteUrl(origin.value) : null
     const gitlab = this.deps.gitlab
     if (location === null || !gitlab.handles(location.host)) {
@@ -218,7 +253,7 @@ export class GitBoxService {
           : result.failure
       return { ...empty, failure, retryAt: result.retryAt }
     }
-    const clones = await this.clonesOf(projectId, location)
+    const clones = await this.clonesOf(place, location)
     return {
       rows: result.value.rows.map((row) => ({
         ...row,
@@ -227,7 +262,12 @@ export class GitBoxService {
           ? []
           : clones
               .filter((clone) => clone.branch === row.sourceBranch)
-              .map((clone) => ({ projectId: clone.projectId, name: clone.name })),
+              .map((clone) => ({
+                projectId: clone.projectId,
+                repo: clone.repo,
+                atRoot: clone.atRoot,
+                name: clone.name,
+              })),
       })),
       complete: result.value.complete,
       fetchedAt: result.fetchedAt,
@@ -246,36 +286,40 @@ export class GitBoxService {
     }
   }
 
-  activeReview(projectId: string): GitReviewEnvelope {
-    const session = this.reviews.get(projectId)
-    return {
-      projectId,
-      revision: this.reviewRevisions.get(projectId) ?? 0,
-      review: session === undefined ? null : this.reviewState(session),
+  activeReview(projectId: string, repo?: string): GitReviewEnvelope {
+    const place = this.knownPlace(projectId, repo)
+    return typeof place === 'string' ? emptyEnvelope(projectId) : this.envelopeOf(place)
+  }
+
+  closeReview(projectId: string, repo?: string): GitReviewEnvelope {
+    const read = readKeyOf(projectId, repo)
+    this.reviewReads.set(read, (this.reviewReads.get(read) ?? 0) + 1)
+    const place = this.knownPlace(projectId, repo)
+    if (typeof place === 'string') return emptyEnvelope(projectId)
+    this.reviews.delete(place.key)
+    return this.publishReview(place)
+  }
+
+  async review(projectId: string, iid: number, repo?: string): Promise<GitReviewReply> {
+    const read = readKeyOf(projectId, repo)
+    const ticket = (this.reviewReads.get(read) ?? 0) + 1
+    this.reviewReads.set(read, ticket)
+    const place = await this.placeOf(projectId, repo)
+    if (typeof place === 'string') {
+      return { ...emptyEnvelope(projectId), outcome: reviewFailed(place) }
     }
-  }
-
-  closeReview(projectId: string): GitReviewEnvelope {
-    this.reviewReads.set(projectId, (this.reviewReads.get(projectId) ?? 0) + 1)
-    this.reviews.delete(projectId)
-    return this.publishReview(projectId)
-  }
-
-  async review(projectId: string, iid: number): Promise<GitReviewReply> {
-    const ticket = (this.reviewReads.get(projectId) ?? 0) + 1
-    this.reviewReads.set(projectId, ticket)
+    const key = place.key
     const finish = (outcome: GitReviewOutcome): GitReviewReply => {
-      if (this.reviewReads.get(projectId) !== ticket) {
-        return { ...this.activeReview(projectId), outcome: reviewFailed('head-moved') }
+      if (this.reviewReads.get(read) !== ticket) {
+        return { ...this.envelopeOf(place), outcome: reviewFailed('head-moved') }
       }
-      if (this.reviews.get(projectId)?.snapshot.mr.iid === iid) {
-        return { ...this.activeReview(projectId), outcome }
+      if (this.reviews.get(key)?.snapshot.mr.iid === iid) {
+        return { ...this.envelopeOf(place), outcome }
       }
-      this.reviews.delete(projectId)
-      return { ...this.publishReview(projectId), outcome }
+      this.reviews.delete(key)
+      return { ...this.publishReview(place), outcome }
     }
-    const cwd = this.localRoot(projectId)
-    if (cwd === null) return finish(reviewFailed('not-local'))
+    const cwd = place.root
     const origin = await readRemoteUrl({ cwd, remote: 'origin' })
     const location = origin.ok ? parseRemoteUrl(origin.value) : null
     const gitlab = this.deps.gitlab
@@ -285,7 +329,7 @@ export class GitBoxService {
     const identity = gitlab.identity(location.host)
     if (identity === null) return finish(reviewFailed('no-token'))
     const result = await gitlab.review(location, iid)
-    if (this.reviewReads.get(projectId) !== ticket) return finish(reviewFailed('head-moved'))
+    if (this.reviewReads.get(read) !== ticket) return finish(reviewFailed('head-moved'))
     if (!result.ok) return finish(reviewFailed(gitFailure(result.failure), result.retryAt))
     if (result.value.kind === 'preparing') return finish(result.value)
     if (gitlab.identity(location.host) !== identity) return finish(reviewFailed('head-moved'))
@@ -304,21 +348,33 @@ export class GitBoxService {
       this.deps.now(),
       snapshot.notes
     )
-    this.reviews.set(projectId, session)
-    return { ...this.publishReview(projectId), outcome: { kind: 'ready' } }
+    this.reviews.set(key, session)
+    return { ...this.publishReview(place), outcome: { kind: 'ready' } }
   }
 
-  private publishReview(projectId: string): GitReviewEnvelope {
-    this.reviewRevisions.set(projectId, ++this.revision)
-    const state = this.activeReview(projectId)
+  private envelopeOf(place: Place): GitReviewEnvelope {
+    const session = this.reviews.get(place.key)
+    return {
+      projectId: place.projectId,
+      repo: place.repoId,
+      atRoot: place.atRoot,
+      revision: this.reviewRevisions.get(place.key) ?? 0,
+      review: session === undefined ? null : this.reviewState(session),
+    }
+  }
+
+  private publishReview(place: Place): GitReviewEnvelope {
+    this.reviewRevisions.set(place.key, ++this.revision)
+    const state = this.envelopeOf(place)
     for (const listener of this.reviewListeners) listener(state)
     return state
   }
 
-  comment(request: GitRequest<'git:comment'>): Promise<GitResponse<'git:comment'>> {
-    const key = `review:${request.projectId}`
-    return this.exclusive(key, async (): Promise<GitResponse<'git:comment'>> => {
-      const guarded = await this.guardReview(request)
+  async comment(request: GitRequest<'git:comment'>): Promise<GitResponse<'git:comment'>> {
+    const place = await this.placeOf(request.projectId, request.repo)
+    if (typeof place === 'string') return { failure: place, retryAt: null, error: null }
+    return this.exclusive(`review:${place.key}`, async (): Promise<GitResponse<'git:comment'>> => {
+      const guarded = await this.guardReview(request, place)
       if ('failure' in guarded) return { ...guarded, error: null }
       const { session, file } = guarded
       const position = positionFor(
@@ -329,20 +385,21 @@ export class GitBoxService {
         file.summary.commentable
       )
       if (position === null) return { failure: 'refused-target', retryAt: null, error: null }
-      return this.writeReview(request.projectId, session, 'POST', '/discussions', {
+      return this.writeReview(place, session, 'POST', '/discussions', {
         body: request.body,
         position,
       })
     })
   }
 
-  reply(request: GitRequest<'git:reply'>): Promise<GitResponse<'git:reply'>> {
-    const key = `review:${request.projectId}`
-    return this.exclusive(key, async (): Promise<GitResponse<'git:reply'>> => {
-      const guarded = await this.guardDiscussion(request)
+  async reply(request: GitRequest<'git:reply'>): Promise<GitResponse<'git:reply'>> {
+    const place = await this.placeOf(request.projectId, request.repo)
+    if (typeof place === 'string') return { failure: place, retryAt: null, error: null }
+    return this.exclusive(`review:${place.key}`, async (): Promise<GitResponse<'git:reply'>> => {
+      const guarded = await this.guardDiscussion(request, place)
       if ('failure' in guarded) return { ...guarded, error: null }
       return this.writeReview(
-        request.projectId,
+        place,
         guarded.session,
         'POST',
         `/discussions/${encodeURIComponent(request.discussionId)}/notes`,
@@ -351,13 +408,14 @@ export class GitBoxService {
     })
   }
 
-  resolve(request: GitRequest<'git:resolve'>): Promise<GitResponse<'git:resolve'>> {
-    const key = `review:${request.projectId}`
-    return this.exclusive(key, async (): Promise<GitResponse<'git:resolve'>> => {
-      const guarded = await this.guardDiscussion(request)
+  async resolve(request: GitRequest<'git:resolve'>): Promise<GitResponse<'git:resolve'>> {
+    const place = await this.placeOf(request.projectId, request.repo)
+    if (typeof place === 'string') return { failure: place, retryAt: null, error: null }
+    return this.exclusive(`review:${place.key}`, async (): Promise<GitResponse<'git:resolve'>> => {
+      const guarded = await this.guardDiscussion(request, place)
       if ('failure' in guarded) return { ...guarded, error: null }
       return this.writeReview(
-        request.projectId,
+        place,
         guarded.session,
         'PUT',
         `/discussions/${encodeURIComponent(request.discussionId)}`,
@@ -366,13 +424,14 @@ export class GitBoxService {
     })
   }
 
-  approve(request: GitRequest<'git:approve'>): Promise<GitResponse<'git:approve'>> {
-    const key = `review:${request.projectId}`
-    return this.exclusive(key, async (): Promise<GitResponse<'git:approve'>> => {
-      const guarded = await this.guardReviewVersion(request)
+  async approve(request: GitRequest<'git:approve'>): Promise<GitResponse<'git:approve'>> {
+    const place = await this.placeOf(request.projectId, request.repo)
+    if (typeof place === 'string') return { failure: place, retryAt: null, error: null }
+    return this.exclusive(`review:${place.key}`, async (): Promise<GitResponse<'git:approve'>> => {
+      const guarded = await this.guardReviewVersion(request, place)
       if ('failure' in guarded) return { ...guarded, error: null }
       return this.writeReview(
-        request.projectId,
+        place,
         guarded.session,
         'POST',
         request.approve ? '/approve' : '/unapprove',
@@ -383,7 +442,7 @@ export class GitBoxService {
   }
 
   private async writeReview(
-    projectId: string,
+    place: Place,
     session: HeldReview,
     method: 'POST' | 'PUT',
     suffix: string,
@@ -391,7 +450,7 @@ export class GitBoxService {
     approving = false
   ): Promise<GitResponse<'git:approve'>> {
     if (
-      this.reviews.get(projectId) !== session ||
+      this.reviews.get(place.key) !== session ||
       this.deps.gitlab.identity(session.location.host) !== session.identity
     ) {
       return { failure: 'head-moved', retryAt: null, error: null }
@@ -413,7 +472,7 @@ export class GitBoxService {
     }
     const posted = mainT('git.review.writeRefreshFailed')
     if (
-      this.reviews.get(projectId) !== session ||
+      this.reviews.get(place.key) !== session ||
       this.deps.gitlab.identity(session.location.host) !== session.identity
     ) {
       return { failure: null, retryAt: null, error: posted }
@@ -425,7 +484,7 @@ export class GitBoxService {
     if (
       refreshed.value.kind !== 'ready' ||
       refreshed.value.snapshot.version.id !== session.snapshot.version.id ||
-      this.reviews.get(projectId) !== session ||
+      this.reviews.get(place.key) !== session ||
       this.deps.gitlab.identity(session.location.host) !== session.identity
     ) {
       return { failure: null, retryAt: null, error: posted }
@@ -438,30 +497,37 @@ export class GitBoxService {
       this.deps.now(),
       snapshot.notes
     )
-    this.reviews.set(projectId, { ...session, snapshot })
-    this.publishReview(projectId)
+    this.reviews.set(place.key, { ...session, snapshot })
+    this.publishReview(place)
     return { failure: null, retryAt: null, error: null }
   }
 
   private async guardDiscussion(
-    request: GitRequest<'git:reply'> | GitRequest<'git:resolve'>
+    request: GitRequest<'git:reply'> | GitRequest<'git:resolve'>,
+    place: Place
   ): Promise<ReviewVersionGuard> {
-    const session = this.reviews.get(request.projectId)
+    const session = this.reviews.get(place.key)
     if (
       session?.snapshot.mr.iid !== request.iid ||
       !session.snapshot.threads.some((thread) => thread.id === request.discussionId)
     ) {
       return { failure: 'head-moved', retryAt: null }
     }
-    return this.guardReviewVersion({
-      projectId: request.projectId,
-      iid: request.iid,
-      versionId: session.snapshot.version.id,
-    })
+    return this.guardReviewVersion(
+      {
+        projectId: request.projectId,
+        iid: request.iid,
+        versionId: session.snapshot.version.id,
+      },
+      place
+    )
   }
 
   async openDiff(request: GitRequest<'git:openDiff'>): Promise<GitResponse<'git:openDiff'>> {
-    const guarded = this.localReviewFile(request)
+    const place = await this.placeOf(request.projectId, request.repo)
+    if (typeof place === 'string') return { failure: place, retryAt: null, error: null }
+    if (!place.atRoot) return { failure: 'editor-root-only', retryAt: null, error: null }
+    const guarded = this.localReviewFile(request, place)
     if ('failure' in guarded) {
       return { failure: guarded.failure, retryAt: guarded.retryAt, error: null }
     }
@@ -499,7 +565,7 @@ export class GitBoxService {
       return { failure: 'not-text', retryAt: null, error: null }
     }
     if (
-      this.reviews.get(request.projectId) !== session ||
+      this.reviews.get(place.key) !== session ||
       this.deps.gitlab.identity(session.location.host) !== session.identity
     ) {
       return { failure: 'head-moved', retryAt: null, error: null }
@@ -530,7 +596,12 @@ export class GitBoxService {
   async openAllDiffs(
     request: GitRequest<'git:openAllDiffs'>
   ): Promise<GitResponse<'git:openAllDiffs'>> {
-    const guarded = this.localReviewVersion(request)
+    const place = await this.placeOf(request.projectId, request.repo)
+    if (typeof place === 'string') return { failure: place, retryAt: null, error: null, skipped: 0 }
+    if (!place.atRoot) {
+      return { failure: 'editor-root-only', retryAt: null, error: null, skipped: 0 }
+    }
+    const guarded = this.localReviewVersion(request, place)
     if ('failure' in guarded) {
       return { failure: guarded.failure, retryAt: guarded.retryAt, error: null, skipped: 0 }
     }
@@ -594,7 +665,7 @@ export class GitBoxService {
       })
     }
     if (
-      this.reviews.get(request.projectId) !== session ||
+      this.reviews.get(place.key) !== session ||
       this.deps.gitlab.identity(session.location.host) !== session.identity
     ) {
       return { failure: 'head-moved', retryAt: null, error: null, skipped }
@@ -619,37 +690,40 @@ export class GitBoxService {
     }
   }
 
-  checkout(projectId: string, target: GitRequest<'git:checkout'>['target']): Promise<Outcome> {
-    const cwd = this.localRoot(projectId)
-    if (cwd === null)
-      return Promise.resolve({ state: unavailable('not-local'), failure: 'not-local' })
+  async checkout(
+    projectId: string,
+    target: GitRequest<'git:checkout'>['target'],
+    repo?: string
+  ): Promise<Outcome> {
+    const place = await this.placeOf(projectId, repo)
+    if (typeof place === 'string') return { state: unavailable(place), failure: place }
+    const cwd = place.root
     return this.exclusive(cwd, async (): Promise<Outcome> => {
-      if (this.deps.projectBusy(projectId)) return this.refused(projectId, 'agent-busy')
+      if (this.busy(place)) return this.refused(place, 'agent-busy')
       const status = await readStatus({ cwd })
-      if (!status.ok) return this.refused(projectId, 'not-a-repository', status.error.message)
-      if (!status.value.clean) return this.refused(projectId, 'dirty')
+      if (!status.ok) return this.refused(place, 'not-a-repository', status.error.message)
+      if (!status.value.clean) return this.refused(place, 'dirty')
       const resolved = await this.resolveTarget(cwd, target)
-      if ('failure' in resolved) return this.refused(projectId, resolved.failure, resolved.error)
+      if ('failure' in resolved) return this.refused(place, resolved.failure, resolved.error)
       const current = await readStatus({ cwd })
-      if (!current.ok) return this.refused(projectId, 'git-failed', current.error.message)
-      if (!current.value.clean) return this.refused(projectId, 'dirty')
-      if (current.value.branch !== status.value.branch)
-        return this.refused(projectId, 'refused-target')
-      if (this.deps.projectBusy(projectId)) return this.refused(projectId, 'agent-busy')
+      if (!current.ok) return this.refused(place, 'git-failed', current.error.message)
+      if (!current.value.clean) return this.refused(place, 'dirty')
+      if (current.value.branch !== status.value.branch) return this.refused(place, 'refused-target')
+      if (this.busy(place)) return this.refused(place, 'agent-busy')
       const switched = await switchTo({ cwd, target: resolved.target })
       const forwarded =
         switched.ok && resolved.fastForwardSha !== undefined
           ? await fastForward({ cwd, sha: resolved.fastForwardSha })
           : switched
       return forwarded.ok
-        ? { state: await this.state(projectId), failure: null }
+        ? { state: await this.stateAt(place), failure: null }
         : {
-            state: { ...(await this.state(projectId)), error: forwarded.error.message },
+            state: { ...(await this.stateAt(place)), error: forwarded.error.message },
             failure: 'git-failed',
           }
     }).then((outcome) => {
       if (outcome.failure === null) {
-        void this.reopenReview(projectId).catch((error: unknown) => {
+        void this.reopenReview(place).catch((error: unknown) => {
           this.deps.log?.error('review diff could not be reopened after checkout', error, {
             projectId,
           })
@@ -659,10 +733,11 @@ export class GitBoxService {
     })
   }
 
-  private async reopenReview(projectId: string): Promise<void> {
-    const session = this.reviews.get(projectId)
+  private async reopenReview(place: Place): Promise<void> {
+    if (!place.atRoot) return
+    const session = this.reviews.get(place.key)
     if (session === undefined || !(await this.onReviewBranch(session))) return
-    if (this.reviews.get(projectId) !== session) return
+    if (this.reviews.get(place.key) !== session) return
     const result = await this.deps.editor.openReviewDiff(session.root, {
       kind: 'reopenActive',
       iid: session.snapshot.mr.iid,
@@ -670,20 +745,49 @@ export class GitBoxService {
     })
     if (!result.ok) {
       this.deps.log?.error('review diff could not be reopened after checkout', undefined, {
-        projectId,
+        projectId: place.projectId,
         failure: result.failure,
         message: result.message,
       })
     }
   }
 
-  async clonesOf(projectId: string, wanted: RemoteLocation | null): Promise<Clone[]> {
+  private async clonesOf(place: Place, wanted: RemoteLocation | null): Promise<Clone[]> {
     if (wanted === null) return []
-    const others = this.deps
-      .projects()
-      .filter((project) => project.id !== projectId && project.host === LOCAL_HOST)
-    const clones = await Promise.all(others.map((project) => cloneOf(project, wanted)))
+    const candidates = new Map<string, CloneCandidate>()
+    for (const project of this.deps.projects()) {
+      if (project.host !== LOCAL_HOST) continue
+      const root = this.deps.repos.rootRepoOf(project)
+      const repos = this.deps.repos.knownReposOf(project.id) ?? [root]
+      for (const repo of repos) {
+        if (repo.id === place.repoId) continue
+        const atRoot = repo.id === root.id
+        const known = candidates.get(repo.id)
+        if (known !== undefined && (known.atRoot || !atRoot)) continue
+        candidates.set(repo.id, {
+          projectId: project.id,
+          repo,
+          name: atRoot
+            ? project.name
+            : mainT('git.cloneInRepo', { project: project.name, repo: repo.name }),
+          atRoot,
+        })
+      }
+    }
+    const clones = await mapLimit([...candidates.values()], CLONE_READS, (candidate) =>
+      cloneOf(candidate, wanted)
+    )
     return clones.filter((clone): clone is Clone => clone !== null)
+  }
+
+  private busy(place: Place): boolean {
+    const holders = new Set([place.projectId, ...this.deps.repos.projectsContaining(place.repoId)])
+    for (const project of this.deps.projects()) {
+      if (project.host === LOCAL_HOST && contains(project.canonicalRoot, place.root)) {
+        holders.add(project.id)
+      }
+    }
+    return [...holders].some((id) => this.deps.projectBusy(id))
   }
 
   private async onReviewBranch(session: HeldReview): Promise<boolean> {
@@ -726,7 +830,11 @@ export class GitBoxService {
   }
 
   async reviewFile(request: GitRequest<'git:reviewFile'>): Promise<GitResponse<'git:reviewFile'>> {
-    const guarded = this.localReviewVersion(request)
+    const place = await this.placeOf(request.projectId, request.repo)
+    if (typeof place === 'string') {
+      return { failure: place, retryAt: null, error: null, text: null }
+    }
+    const guarded = this.localReviewVersion(request, place)
     if ('failure' in guarded) return { ...guarded, error: null, text: null }
     const { session } = guarded
     const file = session.snapshot.files.find((entry) =>
@@ -756,8 +864,8 @@ export class GitBoxService {
           path: original ? file.summary.oldPath : file.summary.path,
         })
     if (
-      this.reviews.get(request.projectId) !== session ||
-      session.root !== this.localRoot(request.projectId) ||
+      this.reviews.get(place.key) !== session ||
+      session.root !== place.root ||
       this.deps.gitlab.identity(session.location.host) !== session.identity
     ) {
       return { failure: 'head-moved', retryAt: null, error: null, text: null }
@@ -776,27 +884,33 @@ export class GitBoxService {
     return { failure: null, retryAt: null, error: null, text: content.value.text }
   }
 
-  private localReviewFile(request: GitRequest<'git:openDiff'>): ReviewGuard {
-    const guarded = this.localReviewVersion(request)
+  private localReviewFile(request: GitRequest<'git:openDiff'>, place: Place): ReviewGuard {
+    const guarded = this.localReviewVersion(request, place)
     if ('failure' in guarded) return guarded
     const { session } = guarded
     const file = session.snapshot.files.find((entry) => entry.summary.path === request.path)
     return file === undefined ? { failure: 'refused-target', retryAt: null } : { session, file }
   }
 
-  private async guardReview(request: GitRequest<'git:openDiff'>): Promise<ReviewGuard> {
-    const guarded = await this.guardReviewVersion(request)
+  private async guardReview(
+    request: GitRequest<'git:openDiff'>,
+    place: Place
+  ): Promise<ReviewGuard> {
+    const guarded = await this.guardReviewVersion(request, place)
     if ('failure' in guarded) return guarded
     const { session } = guarded
     const file = session.snapshot.files.find((entry) => entry.summary.path === request.path)
     return file === undefined ? { failure: 'refused-target', retryAt: null } : { session, file }
   }
 
-  private localReviewVersion(request: GitRequest<'git:openAllDiffs'>): ReviewVersionGuard {
-    const session = this.reviews.get(request.projectId)
+  private localReviewVersion(
+    request: GitRequest<'git:openAllDiffs'>,
+    place: Place
+  ): ReviewVersionGuard {
+    const session = this.reviews.get(place.key)
     if (session === undefined) return { failure: 'head-moved', retryAt: null }
     if (
-      session.root !== this.localRoot(request.projectId) ||
+      session.root !== place.root ||
       session.snapshot.mr.iid !== request.iid ||
       session.snapshot.version.id !== request.versionId
     ) {
@@ -809,16 +923,17 @@ export class GitBoxService {
   }
 
   private async guardReviewVersion(
-    request: GitRequest<'git:openAllDiffs'>
+    request: GitRequest<'git:openAllDiffs'>,
+    place: Place
   ): Promise<ReviewVersionGuard> {
-    const guarded = this.localReviewVersion(request)
+    const guarded = this.localReviewVersion(request, place)
     if ('failure' in guarded) return guarded
     const { session } = guarded
     const latest = await this.deps.gitlab.latestVersion(session.location, request.iid)
     if (!latest.ok) return { failure: gitFailure(latest.failure), retryAt: latest.retryAt }
     if (
       latest.value !== request.versionId ||
-      this.reviews.get(request.projectId) !== session ||
+      this.reviews.get(place.key) !== session ||
       this.deps.gitlab.identity(session.location.host) !== session.identity
     ) {
       return { failure: 'head-moved', retryAt: null }
@@ -894,7 +1009,8 @@ export class GitBoxService {
     return { failure: null, retryAt: null, error: null }
   }
 
-  private async forwardable(projectId: string, cwd: string): Promise<GitSyncNote | null> {
+  private async forwardable(place: Place): Promise<GitSyncNote | null> {
+    const cwd = place.root
     const [status, branches] = await Promise.all([
       readStatus({ cwd }),
       readBranchInventory({ cwd }),
@@ -911,7 +1027,7 @@ export class GitBoxService {
     if (head.track.behind === 0) return head.track.ahead > 0 ? 'ahead' : 'up-to-date'
     if (head.track.ahead > 0) return 'diverged'
     if (!status.value.clean) return 'dirty'
-    return this.deps.projectBusy(projectId) ? 'agent-busy' : null
+    return this.busy(place) ? 'agent-busy' : null
   }
 
   private async resolveTarget(
@@ -1013,8 +1129,8 @@ export class GitBoxService {
     return next
   }
 
-  private async refused(projectId: string, failure: GitFailure, error?: string): Promise<Outcome> {
-    return { state: { ...(await this.state(projectId)), failure, error: error ?? null }, failure }
+  private async refused(place: Place, failure: GitFailure, error?: string): Promise<Outcome> {
+    return { state: { ...(await this.stateAt(place)), failure, error: error ?? null }, failure }
   }
 
   private async invalidateRequests(cwd: string): Promise<void> {
@@ -1025,11 +1141,62 @@ export class GitBoxService {
     }
   }
 
-  private localRoot(projectId: string): string | null {
+  private async placeOf(projectId: string, repo: string | undefined): Promise<Place | GitFailure> {
+    const before = this.deps.project(projectId)
+    if (before === null) throw new Error(`No project ${projectId}`)
+    if (before.host !== LOCAL_HOST) return 'not-local'
+    const resolved = await this.deps.repos.resolveOpen(projectId, repo)
     const project = this.deps.project(projectId)
     if (project === null) throw new Error(`No project ${projectId}`)
-    return project.host === LOCAL_HOST ? project.canonicalRoot : null
+    return this.placeFrom(project, resolved, repo)
   }
+
+  private knownPlace(projectId: string, repo: string | undefined): Place | GitFailure {
+    const project = this.deps.project(projectId)
+    if (project === null) return 'unknown-repo'
+    if (project.host !== LOCAL_HOST) return 'not-local'
+    return this.placeFrom(project, this.deps.repos.resolve(projectId, repo), repo)
+  }
+
+  private placeFrom(
+    project: Project,
+    resolved: RepoResolution,
+    repo: string | undefined
+  ): Place | GitFailure {
+    if (resolved.kind === 'repo') {
+      return {
+        projectId: project.id,
+        repoId: resolved.repo.id,
+        key: `${project.id}\u0000${resolved.repo.id}`,
+        root: resolved.atRoot ? resolved.projectRoot : resolved.repo.root,
+        atRoot: resolved.atRoot,
+      }
+    }
+    if (resolved.kind === 'unknown-repo' && repo === undefined) {
+      const root = this.deps.repos.rootRepoOf(project)
+      return {
+        projectId: project.id,
+        repoId: root.id,
+        key: `${project.id}\u0000${root.id}`,
+        root: project.canonicalRoot,
+        atRoot: true,
+      }
+    }
+    return resolved.kind
+  }
+}
+
+function readKeyOf(projectId: string, repo: string | undefined): string {
+  return `${projectId}\u0000${repo ?? ''}`
+}
+
+function contains(parent: string, child: string): boolean {
+  const path = relative(parent, child)
+  return path === '' || (!path.startsWith('..') && !isAbsolute(path))
+}
+
+function emptyEnvelope(projectId: string): GitReviewEnvelope {
+  return { projectId, repo: null, atRoot: true, revision: 0, review: null }
 }
 
 function gitFailure(failure: GitLabFailure): GitFailure {
@@ -1043,8 +1210,8 @@ function reviewFailed(
   return { kind: 'failed', failure, retryAt }
 }
 
-async function cloneOf(project: Project, wanted: RemoteLocation): Promise<Clone | null> {
-  const cwd = project.canonicalRoot
+async function cloneOf(candidate: CloneCandidate, wanted: RemoteLocation): Promise<Clone | null> {
+  const cwd = candidate.repo.root
   const [origin, status] = await Promise.all([
     readRemoteUrl({ cwd, remote: 'origin' }),
     readStatus({ cwd }),
@@ -1052,8 +1219,10 @@ async function cloneOf(project: Project, wanted: RemoteLocation): Promise<Clone 
   const location = origin.ok ? parseRemoteUrl(origin.value) : null
   if (location?.host !== wanted.host || location.path !== wanted.path) return null
   return {
-    projectId: project.id,
-    name: project.name,
+    projectId: candidate.projectId,
+    repo: candidate.repo.id,
+    atRoot: candidate.atRoot,
+    name: candidate.name,
     branch: status.ok ? status.value.branch : null,
   }
 }
@@ -1083,7 +1252,12 @@ function rowsOf(entries: readonly BranchEntry[], clones: readonly Clone[]): GitB
         author: latestAuthor === '' ? null : latestAuthor,
         elsewhere: clones
           .filter((clone) => clone.branch === entry.name)
-          .map((clone) => ({ projectId: clone.projectId, name: clone.name })),
+          .map((clone) => ({
+            projectId: clone.projectId,
+            repo: clone.repo,
+            atRoot: clone.atRoot,
+            name: clone.name,
+          })),
       }
     })
     .sort((a, b) => b.changedAt - a.changedAt)

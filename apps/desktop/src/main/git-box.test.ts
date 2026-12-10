@@ -19,7 +19,9 @@ import type {
   ReviewVersion,
 } from '../shared/git-ipc.js'
 import en from '../renderer/src/i18n/en.json'
+import type { Repo } from '@chorus/workspace'
 import { GitBoxService } from './git-box.js'
+import type { RepoResolution } from './project-repos.js'
 import {
   GitLabDirectory,
   type GitLabReviewFile,
@@ -154,12 +156,38 @@ let current: GitLabReviewSnapshot
 let editor: EditorPort
 let service: GitBoxService
 let network: ReturnType<typeof vi.fn<typeof fetch>>
+let others: Project[] = []
+
+function adopted(): Project[] {
+  return [project, ...others]
+}
+
+function rootRepo(of: { readonly canonicalRoot: string } = project): Repo {
+  return { id: of.canonicalRoot, root: of.canonicalRoot, name: 'repo', worktreeOf: null }
+}
+
+function rootResolution(id: string, repo: string | undefined): RepoResolution {
+  const owner = adopted().find((each) => each.id === id)
+  return owner !== undefined && (repo === undefined || repo === owner.canonicalRoot)
+    ? { kind: 'repo', repo: rootRepo(owner), atRoot: true, projectRoot: owner.canonicalRoot }
+    : { kind: 'unknown-repo' }
+}
 
 function createService(): GitBoxService {
   return new GitBoxService({
-    project: (id) => (id === project.id ? project : null),
-    projects: () => [project],
+    project: (id) => adopted().find((each) => each.id === id) ?? null,
+    projects: () => adopted(),
     projectBusy: () => false,
+    repos: {
+      resolve: rootResolution,
+      resolveOpen: (id, repo) => Promise.resolve(rootResolution(id, repo)),
+      knownReposOf: (id) => {
+        const owner = adopted().find((each) => each.id === id)
+        return owner === undefined ? null : [rootRepo(owner)]
+      },
+      rootRepoOf: (of) => rootRepo(of),
+      projectsContaining: () => [],
+    },
     gitlab: directory,
     marks,
     editor,
@@ -184,6 +212,7 @@ function checkedOut(branch: string | null): void {
 
 beforeEach(() => {
   vi.resetAllMocks()
+  others = []
   db = openSqlite({ path: ':memory:' })
   EventStore.open(db)
   project = new ProjectStore(db).create({
@@ -414,16 +443,26 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
 
 describe('the active review', () => {
   it('numbers every change across projects and stops pushing after unsubscribe', async () => {
+    const second = new ProjectStore(db).create({
+      name: 'Second project',
+      host: LOCAL_HOST,
+      root: '/fictional/second-project',
+      canonicalRoot: '/fictional/second-project',
+      now: NOW,
+    })
+    others = [second]
     const listener = vi.fn<(state: GitReviewEnvelope) => void>()
     const unsubscribe = service.subscribe(listener)
     expect(service.activeReview(project.id)).toEqual({
       projectId: project.id,
+      repo: ROOT,
+      atRoot: true,
       revision: 0,
       review: null,
     })
     const ready = await service.review(project.id, KEY.iid)
     const reopened = await service.review(project.id, KEY.iid)
-    const other = service.closeReview('another-project')
+    const other = service.closeReview(second.id)
     const closed = service.closeReview(project.id)
 
     expect([ready.revision, reopened.revision, other.revision, closed.revision]).toEqual([
@@ -1872,5 +1911,180 @@ describe('Git box MR card review flags', () => {
     })
     expect((await service.requests(project.id)).rows[0]?.reviewed).toBeNull()
     expect(marks.readSeen(KEY)).toBeNull()
+  })
+})
+
+describe('a project with several repositories', () => {
+  const MOBILE = `${ROOT}/mobile`
+  const WEB = `${ROOT}/web`
+  const child = (root: string): Repo => ({
+    id: root,
+    root,
+    name: root.slice(ROOT.length + 1),
+    worktreeOf: null,
+  })
+
+  function multiService(
+    options: { readonly busy?: readonly string[]; readonly containing?: readonly string[] } = {}
+  ): GitBoxService {
+    const repos = [child(MOBILE), child(WEB)]
+    const resolution = (id: string, repo: string | undefined): RepoResolution => {
+      if (id !== project.id) return { kind: 'unknown-repo' }
+      if (repo === undefined) return { kind: 'repo-required' }
+      const found = repos.find((each) => each.id === repo)
+      return found === undefined
+        ? { kind: 'unknown-repo' }
+        : { kind: 'repo', repo: found, atRoot: false, projectRoot: ROOT }
+    }
+    return new GitBoxService({
+      project: (id) => adopted().find((each) => each.id === id) ?? null,
+      projects: () => adopted(),
+      projectBusy: (id) => options.busy?.includes(id) ?? false,
+      repos: {
+        resolve: resolution,
+        resolveOpen: (id, repo) => Promise.resolve(resolution(id, repo)),
+        knownReposOf: (id) => (id === project.id ? repos : null),
+        rootRepoOf: (of) => rootRepo(of),
+        projectsContaining: () => options.containing ?? [],
+      },
+      gitlab: directory,
+      marks,
+      editor,
+      now: () => NOW,
+    })
+  }
+
+  const branch = (name: string): workspace.BranchEntry => ({
+    name,
+    remote: false,
+    head: true,
+    sha: 'a'.repeat(40),
+    committedAt: 1,
+    author: 'Author',
+    upstream: null,
+    track: { kind: 'none' },
+  })
+
+  it('asks for a repository instead of reading the project folder', async () => {
+    const multi = multiService()
+    expect(await multi.state(project.id)).toMatchObject({
+      available: false,
+      failure: 'repo-required',
+    })
+    expect(await multi.state(project.id, '/elsewhere')).toMatchObject({
+      available: false,
+      failure: 'unknown-repo',
+    })
+    expect(workspace.readStatus).not.toHaveBeenCalled()
+  })
+
+  it('reads git in the chosen repository, never the project folder', async () => {
+    vi.mocked(workspace.readBranchInventory).mockResolvedValue({ ok: true, value: [] })
+    const state = await multiService().state(project.id, MOBILE)
+    const folders = vi.mocked(workspace.readStatus).mock.calls.map(([options]) => options.cwd)
+    expect(state.available).toBe(true)
+    expect(folders).toContain(MOBILE)
+    expect(folders).not.toContain(ROOT)
+  })
+
+  it('keeps each repository’s review apart', async () => {
+    const multi = multiService()
+    await multi.review(project.id, KEY.iid, MOBILE)
+    expect(multi.activeReview(project.id, MOBILE)).toMatchObject({
+      repo: MOBILE,
+      review: { mr: { iid: KEY.iid } },
+    })
+    expect(multi.activeReview(project.id, WEB).review).toBeNull()
+    expect(multi.activeReview(project.id).review).toBeNull()
+  })
+
+  it('refuses to open a child repository’s changes in the editor', async () => {
+    const multi = multiService()
+    await multi.review(project.id, KEY.iid, MOBILE)
+    await expect(multi.openDiff({ ...fileRequest(), repo: MOBILE })).resolves.toEqual({
+      failure: 'editor-root-only',
+      retryAt: null,
+      error: null,
+    })
+    await expect(multi.openAllDiffs({ ...allRequest(), repo: MOBILE })).resolves.toMatchObject({
+      failure: 'editor-root-only',
+    })
+    expect(openReviewDiff).not.toHaveBeenCalled()
+  })
+
+  it('refuses a checkout while an agent works in another project holding the repository', async () => {
+    vi.mocked(workspace.readBranchInventory).mockResolvedValue({ ok: true, value: [] })
+    const outcome = await multiService({ busy: ['other'], containing: ['other'] }).checkout(
+      project.id,
+      { kind: 'local', name: 'main' },
+      MOBILE
+    )
+    expect(outcome.failure).toBe('agent-busy')
+    expect(workspace.switchTo).not.toHaveBeenCalled()
+  })
+
+  it('lists another checkout of the same remote in this project by project and repository', async () => {
+    vi.mocked(workspace.readBranchInventory).mockResolvedValue({
+      ok: true,
+      value: [branch('main')],
+    })
+    const state = await multiService().state(project.id, MOBILE)
+    expect(state.branches[0]?.elsewhere).toEqual([
+      { projectId: project.id, repo: WEB, atRoot: false, name: 'Review project · web' },
+    ])
+  })
+
+  it('refuses a checkout while a project whose folder holds the repository works, unread or not', async () => {
+    vi.mocked(workspace.readBranchInventory).mockResolvedValue({ ok: true, value: [] })
+    const parent = new ProjectStore(db).create({
+      name: 'Parent',
+      host: LOCAL_HOST,
+      root: '/fictional',
+      canonicalRoot: '/fictional',
+      now: NOW,
+    })
+    others = [parent]
+    const outcome = await multiService({ busy: [parent.id] }).checkout(
+      project.id,
+      { kind: 'local', name: 'main' },
+      MOBILE
+    )
+    expect(outcome.failure).toBe('agent-busy')
+    expect(workspace.switchTo).not.toHaveBeenCalled()
+  })
+})
+
+describe('resolving a repository for a single-repo project', () => {
+  it('cancels a pending review read when the review is closed before discovery answers', async () => {
+    const pending = service.review(project.id, KEY.iid)
+    service.closeReview(project.id)
+    await expect(pending).resolves.toMatchObject({
+      outcome: { kind: 'failed', failure: 'head-moved' },
+    })
+    expect(service.activeReview(project.id).review).toBeNull()
+  })
+
+  it('keeps answering from the project folder when its repositories are not known', async () => {
+    await service.review(project.id, KEY.iid)
+    const forgetful = new GitBoxService({
+      project: (id) => (id === project.id ? project : null),
+      projects: () => [project],
+      projectBusy: () => false,
+      repos: {
+        resolve: () => ({ kind: 'unknown-repo' }),
+        resolveOpen: () => Promise.resolve({ kind: 'unknown-repo' }),
+        knownReposOf: () => null,
+        rootRepoOf: (of) => rootRepo(of),
+        projectsContaining: () => [],
+      },
+      gitlab: directory,
+      marks,
+      editor,
+      now: () => NOW,
+    })
+    vi.mocked(workspace.readBranchInventory).mockResolvedValue({ ok: true, value: [] })
+    await expect(forgetful.state(project.id)).resolves.toMatchObject({ available: true })
+    expect(vi.mocked(workspace.readStatus).mock.calls.at(-1)?.[0].cwd).toBe(ROOT)
+    expect(forgetful.activeReview(project.id)).toMatchObject({ repo: ROOT, atRoot: true })
   })
 })

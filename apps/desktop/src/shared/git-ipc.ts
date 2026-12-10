@@ -1,9 +1,14 @@
 import { z } from 'zod'
 
-export const GitProject = z.object({ projectId: z.string().min(1) }).strict()
+export const GitProject = z
+  .object({ projectId: z.string().min(1), repo: z.string().min(1).optional() })
+  .strict()
 
 export const GitFailure = z.enum([
   'not-local',
+  'repo-required',
+  'unknown-repo',
+  'editor-root-only',
   'not-a-repository',
   'dirty',
   'agent-busy',
@@ -23,7 +28,12 @@ export const GitFailure = z.enum([
 ])
 export type GitFailure = z.infer<typeof GitFailure>
 
-export const GitClone = z.object({ projectId: z.string().min(1), name: z.string() })
+export const GitClone = z.object({
+  projectId: z.string().min(1),
+  repo: z.string().min(1).nullable().default(null),
+  atRoot: z.boolean().default(true),
+  name: z.string(),
+})
 
 export const MrRow = z.object({
   iid: z.number().int().positive(),
@@ -170,6 +180,8 @@ export type GitReview = z.infer<typeof GitReview>
 
 export const GitReviewEnvelope = z.object({
   projectId: z.string().min(1),
+  repo: z.string().min(1).nullable().default(null),
+  atRoot: z.boolean().default(true),
   revision: z.number().int().nonnegative(),
   review: GitReviewReady.nullable(),
 })
