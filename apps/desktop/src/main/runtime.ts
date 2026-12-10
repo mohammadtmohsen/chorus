@@ -3755,6 +3755,10 @@ export class ChorusRuntime {
     return { sessions, layout: kept.layout }
   }
 
+  isProjectClosed(projectId: string): boolean {
+    return this.closingProjects.has(projectId) || this.closedProjects.has(projectId)
+  }
+
   openProject(projectId: string): void {
     if (this.closing) throw new Error('Chorus is shutting down')
     if (this.closingProjects.has(projectId))

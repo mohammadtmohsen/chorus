@@ -47,6 +47,7 @@ import {
   useEditorWidthFraction,
   useGitPanel,
   usePane,
+  useProjectRepos,
   useProjectRun,
   useProjectTerminalPane,
   useRowScroll,
@@ -289,6 +290,7 @@ export function EditorPane(
   const traffic = useTrafficPanel(projectId)
   const trafficLive = useTrafficLive(projectId)
   const run = useProjectRun(projectId)
+  const repos = useProjectRepos(embeddedEditor ? projectId : null)
   const terminalPane = useProjectTerminalPane(projectId)
   const devtools = useDevtoolsPanel(projectId)
   const git = useGitPanel(projectId)
@@ -544,6 +546,30 @@ export function EditorPane(
               onSaveSize={props.onSetProjectNoteSize}
               onSendSelection={props.onSendProjectNoteSelection}
             />
+            {repos !== null && (repos.repos.length > 0 || repos.reshaped) && (
+              <div className="project-repos">
+                {repos.repos.length > 0 && (
+                  <ul className="project-repo-list" aria-label={t('project.repos.label')}>
+                    {repos.repos.map((repo) => (
+                      <li key={repo.id} className="project-repo">
+                        <span className="project-repo-name">{repo.name}</span>
+                        {repo.branch !== null && (
+                          <span className="project-repo-branch">{repo.branch}</span>
+                        )}
+                        {repo.changed !== null && repo.changed > 0 && (
+                          <span className="project-repo-changed">
+                            {t('project.repos.changed', { count: repo.changed })}
+                          </span>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {repos.reshaped && (
+                  <p className="project-repos-reshaped">{t('project.repos.reshaped')}</p>
+                )}
+              </div>
+            )}
             <div className="project-run" ref={setRunHost} />
             <button
               type="button"

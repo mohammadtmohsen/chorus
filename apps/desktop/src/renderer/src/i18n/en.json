@@ -1090,7 +1090,13 @@
     "folderMissing": "This folder is no longer there. It may have been renamed, moved, deleted, or it is on a drive that is not connected.",
     "locateFolder": "Locate folder…",
     "removeProject": "Remove project",
-    "removeProjectNote": "Deletes its conversations and history. This cannot be undone."
+    "removeProjectNote": "Deletes its conversations and history. This cannot be undone.",
+    "repos": {
+      "label": "Repositories in this project",
+      "changed_one": "{{count}} changed",
+      "changed_other": "{{count}} changed",
+      "reshaped": "The repositories in this folder changed. Reopen the project to apply it."
+    }
   },
   "workbench": {
     "probeTitle": "Workbench containment probe",

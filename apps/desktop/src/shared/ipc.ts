@@ -14,6 +14,7 @@ import type { DetachedWindowApi } from './detached-window-ipc.js'
 import type { BrowserApi } from './browser-ipc.js'
 import type { ConsoleApi } from './console-ipc.js'
 import type { RunApi } from './run-ipc.js'
+import type { ReposApi } from './repos-ipc.js'
 import type { GitApi } from './git-ipc.js'
 import type { TrafficApi } from './traffic-ipc.js'
 
@@ -2559,6 +2560,7 @@ export interface ChorusApi
     DetachedWindowApi,
     TrafficApi,
     RunApi,
+    ReposApi,
     GitApi,
     BrowserApi,
     ConsoleApi,

@@ -95,8 +95,25 @@ export async function isRepository(options: GitOptions): Promise<boolean> {
   return result.ok && result.value.trim() === 'true'
 }
 
-export async function readStatus(options: GitOptions): Promise<Result<WorkspaceStatus, GitError>> {
-  const result = await git(options, ['status', '--porcelain=v2', '--branch'])
+export async function readTopLevel(options: GitOptions): Promise<string | null> {
+  const result = await git(options, ['rev-parse', '--show-toplevel'])
+  if (!result.ok) return null
+  const top = result.value.replace(/\r?\n$/, '')
+  return top === '' ? null : top
+}
+
+export interface StatusOptions extends GitOptions {
+  readonly optionalLocks?: boolean
+}
+
+export async function readStatus(
+  options: StatusOptions
+): Promise<Result<WorkspaceStatus, GitError>> {
+  const args = ['status', '--porcelain=v2', '--branch']
+  const result = await git(
+    options,
+    options.optionalLocks === false ? ['--no-optional-locks', ...args] : args
+  )
   if (!result.ok) return result
   return ok(parseStatus(result.value))
 }

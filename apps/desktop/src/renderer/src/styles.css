@@ -12737,6 +12737,68 @@ html.continuous-row .global-note {
   margin-top: calc(var(--step) * 1.5);
 }
 
+.project-repos {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  gap: calc(var(--step) / 2);
+  min-width: 0;
+  max-width: 50%;
+  margin-top: calc(var(--step) * 1.5);
+}
+
+.project-repo-list {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: var(--step);
+  margin: 0;
+  padding: 0;
+  overflow-x: auto;
+  list-style: none;
+}
+
+.project-repo {
+  display: inline-flex;
+  flex: none;
+  align-items: baseline;
+  gap: var(--step);
+  padding: calc(var(--step) / 2) var(--step);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius);
+  background: var(--bg-control);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.project-repo-name {
+  overflow: hidden;
+  max-width: 20ch;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+}
+
+.project-repo-branch {
+  overflow: hidden;
+  max-width: 16ch;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-repo-changed {
+  color: var(--alert);
+}
+
+.project-repos-reshaped {
+  overflow: hidden;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .conversation-scroller {
   display: flex;
   flex: 1 1 auto;

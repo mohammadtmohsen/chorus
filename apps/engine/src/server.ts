@@ -21,6 +21,14 @@ import { Logger, type AgentId } from '@chorus/shared'
 import { ChorusRuntime, type ProjectConsoles } from '../../desktop/src/main/runtime.js'
 import { TrafficIpc } from '../../desktop/src/main/traffic-ipc.js'
 import { RunIpc } from '../../desktop/src/main/run-ipc.js'
+import {
+  ProjectRepos,
+  readRepoStatus,
+  watchTopLevel,
+} from '../../desktop/src/main/project-repos.js'
+import { ReposIpc } from '../../desktop/src/main/repos-ipc.js'
+import { canonicalKey, platformCaseSensitivity } from '@chorus/event-store'
+import { discoverRepos } from '@chorus/workspace'
 import { GitBoxService } from '../../desktop/src/main/git-box.js'
 import { GitLabDirectory } from '../../desktop/src/main/gitlab-client.js'
 import { GitIpc } from '../../desktop/src/main/git-ipc.js'
@@ -165,6 +173,19 @@ export async function serveEngine(
       }),
       isAdopted: (id) => runtime.projects.get(id) !== null,
     },
+    registrar
+  )
+  const keyOfFolder = (path: string): string => canonicalKey(path, platformCaseSensitivity())
+  const repos = new ProjectRepos({
+    project: (id) => runtime.projects.get(id),
+    isClosed: (id) => runtime.isProjectClosed(id),
+    keyOf: keyOfFolder,
+    discover: (root) => discoverRepos(root, keyOfFolder),
+    status: readRepoStatus,
+    watch: watchTopLevel,
+  })
+  const reposIpc = new ReposIpc(
+    { repos, isAdopted: (id) => runtime.projects.get(id) !== null },
     registrar
   )
   const drive = new DriveIpc(runtime.drive, registrar)
@@ -437,6 +458,15 @@ export async function serveEngine(
         peer.projectIds.add(session.projectId)
       }
     }
+    if (channel === 'project:close' || channel === 'project:forget') {
+      const parsed = z.object({ projectId: z.string() }).safeParse(raw)
+      if (parsed.success) repos.release(parsed.data.projectId)
+    }
+    if (channel === 'project:relocate') {
+      const request = IPC_CONTRACT['project:relocate'].request.parse(raw)
+      const moved = IPC_CONTRACT['project:relocate'].response.safeParse(result)
+      if (moved.success && moved.data.root !== null) repos.release(request.projectId)
+    }
     if (channel === 'conversation:close') {
       const request = IPC_CONTRACT['conversation:close'].request.parse(raw)
       peer.state.conversationIds.delete(request.conversationId)
@@ -524,6 +554,7 @@ export async function serveEngine(
         })
         traffic.registerShell(peer, peer.role)
         run.registerShell(peer, peer.role)
+        reposIpc.registerShell(peer, peer.role)
         git.registerShell(peer, peer.role)
         if (peer.client.kind === 'desktop' && peer.role.kind === 'main') drive.registerShell(peer)
         generation.registerShell(peer)
@@ -682,6 +713,7 @@ export async function serveEngine(
         if (closing === null) host.projectVisibilityChanged(previousProjects)
         traffic.releaseShell(peer)
         run.releaseShell(peer)
+        reposIpc.releaseShell(peer)
         git.releaseShell(peer)
         drive.releaseShell(peer)
         generation.releaseShell(peer)
@@ -826,6 +858,8 @@ export async function serveEngine(
       await Promise.all(draining)
       traffic.close()
       run.close()
+      reposIpc.close()
+      repos.close()
       git.close()
       drive.close()
       generation.close()

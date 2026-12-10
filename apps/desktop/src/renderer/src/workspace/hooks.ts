@@ -1,5 +1,6 @@
 import type { IdeContextPush } from '../../../shared/ipc.js'
 import type { RunState } from '../../../shared/run-ipc.js'
+import type { ReposState } from '../../../shared/repos-ipc.js'
 import {
   useCallback,
   useEffect,
@@ -379,6 +380,48 @@ export function useProjectRun(projectId: string | null): RunState | null {
     }
   }, [projectId])
   return run !== null && run.projectId === projectId ? run.state : null
+}
+
+export function useProjectRepos(projectId: string | null): ReposState | null {
+  const [repos, setRepos] = useState<{
+    readonly projectId: string
+    readonly state: ReposState
+  } | null>(null)
+  useEffect(() => {
+    if (projectId === null) return undefined
+    let mounted = true
+    let pushes = 0
+    let reads = 0
+    const stop = window.chorus.onProjectRepos((push) => {
+      if (push.projectId !== projectId) return
+      pushes += 1
+      setRepos({ projectId, state: push })
+    })
+    const read = (refresh: boolean): void => {
+      reads += 1
+      const ticket = reads
+      const pushesBefore = pushes
+      void window.chorus
+        .readProjectRepos({ projectId, refresh })
+        .then((state) => {
+          if (mounted && ticket === reads && pushes === pushesBefore) {
+            setRepos({ projectId, state })
+          }
+        })
+        .catch(() => undefined)
+    }
+    read(false)
+    const onFocus = (): void => {
+      read(true)
+    }
+    window.addEventListener('focus', onFocus)
+    return () => {
+      mounted = false
+      stop()
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [projectId])
+  return repos !== null && repos.projectId === projectId ? repos.state : null
 }
 
 const GESTURES = ['wheel', 'pointerdown', 'keydown', 'touchstart'] as const

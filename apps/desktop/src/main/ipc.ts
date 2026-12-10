@@ -7,6 +7,7 @@ import {
 } from '../shared/ipc.js'
 import { TRAFFIC_CONTRACT } from '../shared/traffic-ipc.js'
 import { RUN_CONTRACT } from '../shared/run-ipc.js'
+import { REPOS_CONTRACT } from '../shared/repos-ipc.js'
 import { GIT_CONTRACT } from '../shared/git-ipc.js'
 import type { EngineClient } from '../../../engine/src/client.js'
 import messages from '../renderer/src/i18n/en.json'
@@ -17,6 +18,7 @@ export function registerIpcHandlers(clientFor: (sender: WebContents) => EngineCl
     ...Object.keys(IPC_CONTRACT),
     ...Object.keys(TRAFFIC_CONTRACT),
     ...Object.keys(RUN_CONTRACT),
+    ...Object.keys(REPOS_CONTRACT),
     ...Object.keys(GIT_CONTRACT),
   ])
   for (const channel of channels) {

@@ -33,6 +33,7 @@ vi.mock('./hooks.js', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   useTrafficLive: () => false,
   useProjectRun: () => null,
+  useProjectRepos: () => null,
 }))
 
 class FakeObserver {

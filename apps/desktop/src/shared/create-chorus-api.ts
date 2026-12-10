@@ -76,6 +76,13 @@ import {
   type RunResponse,
 } from './run-ipc.js'
 import {
+  REPOS_CONTRACT,
+  REPOS_PUSH_CHANNEL,
+  ReposPush,
+  type ReposChannel,
+  type ReposResponse,
+} from './repos-ipc.js'
+import {
   GIT_CONTRACT,
   GIT_REVIEW_PUSH_CHANNEL,
   GitReviewEnvelope,
@@ -191,6 +198,17 @@ export function createChorusApi(transport: ShellTransport): ChorusApi {
         throw new Error(`Malformed response on "${channel}": ${parsed.error.message}`)
       }
       return parsed.data as RunResponse<C>
+    }
+  }
+
+  function invokeRepos<C extends ReposChannel>(channel: C) {
+    return async (request: unknown): Promise<ReposResponse<C>> => {
+      const raw: unknown = await transport.invoke(channel, request)
+      const parsed = REPOS_CONTRACT[channel].response.safeParse(raw)
+      if (!parsed.success) {
+        throw new Error(`Malformed response on "${channel}": ${parsed.error.message}`)
+      }
+      return parsed.data as ReposResponse<C>
     }
   }
 
@@ -372,6 +390,7 @@ export function createChorusApi(transport: ShellTransport): ChorusApi {
     expandConsole: invokeConsole('console:expand'),
     clearConsole: invokeConsole('console:clear'),
     readRunState: invokeRun('run:state'),
+    readProjectRepos: invokeRepos('repos:state'),
     readGitState: invokeGit('git:state'),
     readGitRequests: invokeGit('git:requests'),
     readGitReview: invokeGit('git:review'),
@@ -554,6 +573,13 @@ export function createChorusApi(transport: ShellTransport): ChorusApi {
         if (parsed.success) listener(parsed.data)
       }
       return transport.on(RUN_PUSH_CHANNEL, wrapped)
+    },
+    onProjectRepos: (listener) => {
+      const wrapped = (payload: unknown): void => {
+        const parsed = ReposPush.safeParse(payload)
+        if (parsed.success) listener(parsed.data)
+      }
+      return transport.on(REPOS_PUSH_CHANNEL, wrapped)
     },
     onGitReviewChanged: (listener) => {
       const wrapped = (payload: unknown): void => {
