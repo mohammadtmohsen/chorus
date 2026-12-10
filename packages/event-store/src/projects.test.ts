@@ -16,6 +16,7 @@ import {
   UnknownTrafficOwnershipError,
   UnresolvedLegacyTrafficError,
 } from './projects.js'
+import { FolderSettingsConflictError } from './repos.js'
 import { openSqlite, type SqliteHandle } from './sqlite.js'
 
 let db: SqliteHandle
@@ -666,6 +667,93 @@ describe('traffic configuration', () => {
     expect(moved.trafficAccess).toBe('lan')
   })
 
+  it('keeps settings with the folder: a relocate moves them, a forget drops them', () => {
+    const store = sensitive()
+    const project = add(store, '/code/one')
+    store.setTrafficConfig(project.id, {
+      trafficOrigin: 'http://127.0.0.1:8080',
+      trafficPort: 30_150,
+      trafficEnvVar: 'API_URL',
+    })
+    store.setRunCommands(project.id, {
+      version: 1,
+      defaultId: 'dev',
+      commands: [{ id: 'dev', label: 'dev', command: 'npm run dev' }],
+    })
+
+    store.relocate(project.id, { root: '/code/moved', canonicalRoot: '/code/moved' })
+    const readded = add(store, '/code/one', 'Again')
+    expect(readded.trafficPort).toBeNull()
+    expect(sensitive().get(readded.id)?.trafficOrigin).toBeNull()
+    expect(sensitive().get(readded.id)?.runCommands).toBeNull()
+    expect(sensitive().get(project.id)?.runCommands?.defaultId).toBe('dev')
+
+    store.remove(project.id)
+    const back = add(store, '/code/moved', 'Back')
+    expect(sensitive().get(back.id)?.trafficPort).toBeNull()
+    expect(sensitive().get(back.id)?.trafficEnvVar).toBeNull()
+    expect(store.nextTrafficPort(back.id, 30_150)).toBe(30_150)
+  })
+
+  it('refuses to relocate onto a folder that has its own settings, keeping both', () => {
+    const store = sensitive()
+    const project = add(store, '/code/one')
+    store.setTrafficConfig(project.id, { trafficEnvVar: 'API_URL', trafficPort: 30_160 })
+    db.prepare(
+      `INSERT INTO repos (host, canonical_key, canonical_root, traffic_env_var)
+       VALUES ('', '/code/held', '/code/held', 'HELD')`
+    ).run()
+
+    expect(() =>
+      store.relocate(project.id, { root: '/code/held', canonicalRoot: '/code/held' })
+    ).toThrow(FolderSettingsConflictError)
+    expect(sensitive().get(project.id)).toMatchObject({
+      root: '/code/one',
+      trafficEnvVar: 'API_URL',
+      trafficPort: 30_160,
+    })
+    expect(
+      db.prepare(`SELECT traffic_env_var FROM repos WHERE canonical_key = '/code/held'`).get()
+    ).toEqual({ traffic_env_var: 'HELD' })
+  })
+
+  it('relocates a project with no settings onto a folder that holds a port, and reads it', () => {
+    const store = sensitive()
+    const project = add(store, '/code/one')
+    db.prepare(
+      `INSERT INTO repo_ports (port, host, canonical_key, role)
+       VALUES (30170, '', '/code/held', 'traffic')`
+    ).run()
+
+    const moved = store.relocate(project.id, { root: '/code/held', canonicalRoot: '/code/held' })
+    expect(moved.trafficPort).toBe(30_170)
+  })
+
+  it('adopts a folder that already has settings with those settings', () => {
+    db.prepare(
+      `INSERT INTO repos (host, canonical_key, canonical_root, traffic_env_var)
+       VALUES ('', '/code/known', '/code/known', 'API_URL')`
+    ).run()
+
+    const project = add(sensitive(), '/code/known')
+    expect(project.trafficEnvVar).toBe('API_URL')
+    expect(sensitive().get(project.id)).toEqual(project)
+  })
+
+  it('refuses a folder’s own dev port as its traffic port', () => {
+    const store = sensitive()
+    const project = add(store, '/code/one')
+    db.prepare(
+      `INSERT INTO repo_ports (port, host, canonical_key, role)
+       VALUES (32000, '', '/code/one', 'dev')`
+    ).run()
+
+    expect(() => store.setTrafficConfig(project.id, { trafficPort: 32_000 })).toThrow(
+      ReservedTrafficPortError
+    )
+    expect(sensitive().get(project.id)?.trafficPort).toBeNull()
+  })
+
   it('frees the adopted port when its project is forgotten, and stays decided', () => {
     const store = sensitive()
     store.recordLegacyTrafficCandidate(shared(30_100), null)
@@ -857,10 +945,11 @@ describe('saved run commands', () => {
   it('reads an unreadable or invalid stored value as null and still loads the project', () => {
     const project = add(sensitive(), '/code/mobile', 'Mobile')
     const write = (value: string): void => {
-      db.prepare(`UPDATE projects SET run_commands = @value WHERE id = @id`).run({
-        value,
-        id: project.id,
-      })
+      db.prepare(
+        `INSERT INTO repos (host, canonical_key, canonical_root, run_commands)
+         VALUES (@host, @key, @root, @value)
+         ON CONFLICT (host, canonical_key) DO UPDATE SET run_commands = excluded.run_commands`
+      ).run({ host: LOCAL_HOST, key: '/code/mobile', root: '/code/mobile', value })
     }
 
     for (const value of [

@@ -1407,7 +1407,10 @@ export class ChorusRuntime {
      * share a transaction if anything ever needs them to. Nothing does today, and
      * the point is that the option was not designed away.
      */
-    const projects = new ProjectService(new ProjectStore(db), db)
+    const projects = new ProjectService(
+      new ProjectStore(db, { importSettings: !readOnlyProfiling() }),
+      db
+    )
 
     const driveListeners = new Set<(event: DriveEvent) => void>()
     const driveDirectory = join(userDataPath, 'drive')

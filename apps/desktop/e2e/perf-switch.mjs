@@ -192,11 +192,13 @@ function prepareProfile(label, repos) {
       })
     }
   }
-  const traffic = db
-    .prepare(
-      'SELECT id, traffic_origin, traffic_port, traffic_access, traffic_env_var FROM projects'
-    )
-    .all()
+  const traffic = projects.list().map((project) => ({
+    id: project.id,
+    traffic_origin: project.trafficOrigin,
+    traffic_port: project.trafficPort,
+    traffic_access: project.trafficAccess,
+    traffic_env_var: project.trafficEnvVar,
+  }))
   db.close()
   const forwarding = traffic.filter(
     (row) =>

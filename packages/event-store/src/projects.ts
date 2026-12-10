@@ -1,6 +1,7 @@
 import { newProjectId, type ProjectId } from '@chorus/shared'
 import { z } from 'zod'
 import type { Database } from './port.js'
+import { RepoSettingsStore, type RepoFolder } from './repos.js'
 
 /**
  * The Project, and why it is not in the event log.
@@ -419,7 +420,17 @@ function parseAgentIds(raw: string | null): readonly string[] | null {
   }
 }
 
-const COLUMNS = `id, name, host, root, canonical_root, workspace_file, agent_cwd, permission_profile_id, agent_ids, created_at, last_opened_at, sort_order, notes, note_width, note_height, traffic_origin, traffic_port, traffic_access, traffic_env_var, run_commands`
+const PROJECT_SELECT = `
+  SELECT p.id, p.name, p.host, p.root, p.canonical_root, p.workspace_file, p.agent_cwd,
+         p.permission_profile_id, p.agent_ids, p.created_at, p.last_opened_at, p.sort_order,
+         p.notes, p.note_width, p.note_height,
+         r.traffic_origin, t.port AS traffic_port,
+         COALESCE(r.traffic_access, '${DEFAULT_TRAFFIC_ACCESS}') AS traffic_access,
+         r.traffic_env_var, r.run_commands
+    FROM projects p
+    LEFT JOIN repos r ON r.host = p.host AND r.canonical_key = p.canonical_key
+    LEFT JOIN repo_ports t
+           ON t.host = p.host AND t.canonical_key = p.canonical_key AND t.role = 'traffic'`
 
 /**
  * The project registry — create, find, rename, relocate, forget.
@@ -435,12 +446,15 @@ const COLUMNS = `id, name, host, root, canonical_root, workspace_file, agent_cwd
  */
 export class ProjectStore {
   private readonly caseSensitive: boolean
+  private readonly repos: RepoSettingsStore
 
   constructor(
     private readonly db: Database,
-    options: { readonly caseSensitivePaths?: boolean } = {}
+    options: { readonly caseSensitivePaths?: boolean; readonly importSettings?: boolean } = {}
   ) {
     this.caseSensitive = options.caseSensitivePaths ?? platformCaseSensitivity()
+    this.repos = new RepoSettingsStore(db)
+    if (options.importSettings !== false) this.repos.importFromProjects(Date.now())
   }
 
   /** The key this store would enforce uniqueness on for a given canonical root. */
@@ -499,6 +513,7 @@ export class ProjectStore {
           now: parsed.now,
           sortOrder: next,
         })
+      if (this.repos.ready()) return this.require(id)
       return {
         id,
         name: parsed.name,
@@ -532,9 +547,8 @@ export class ProjectStore {
   }
 
   get(projectId: string): Project | null {
-    const row = this.db
-      .prepare(`SELECT ${COLUMNS} FROM projects WHERE id = @projectId`)
-      .get({ projectId }) as ProjectRow | undefined
+    const row = this.db.prepare(`${PROJECT_SELECT} WHERE p.id = @projectId`).get({ projectId }) as
+      ProjectRow | undefined
     return row === undefined ? null : toProject(row)
   }
 
@@ -545,7 +559,7 @@ export class ProjectStore {
   findByRoot(input: { readonly host: string; readonly canonicalRoot: string }): Project | null {
     const host = ProjectHost.parse(input.host)
     const row = this.db
-      .prepare(`SELECT ${COLUMNS} FROM projects WHERE host = @host AND canonical_key = @key`)
+      .prepare(`${PROJECT_SELECT} WHERE p.host = @host AND p.canonical_key = @key`)
       .get({ host, key: this.keyFor(input.canonicalRoot) }) as ProjectRow | undefined
     return row === undefined ? null : toProject(row)
   }
@@ -567,8 +581,8 @@ export class ProjectStore {
   list(): readonly Project[] {
     const rows = this.db
       .prepare(
-        `SELECT ${COLUMNS} FROM projects
-          ORDER BY sort_order IS NULL, sort_order ASC, last_opened_at DESC, created_at DESC`
+        `${PROJECT_SELECT}
+          ORDER BY p.sort_order IS NULL, p.sort_order ASC, p.last_opened_at DESC, p.created_at DESC`
       )
       .all() as ProjectRow[]
     return rows.map(toProject)
@@ -671,8 +685,8 @@ export class ProjectStore {
 
     const move = this.db.transaction((): void => {
       const existing = this.db
-        .prepare(`SELECT id, host FROM projects WHERE id = @projectId`)
-        .get({ projectId }) as { id: string; host: string } | undefined
+        .prepare(`SELECT id, host, canonical_key FROM projects WHERE id = @projectId`)
+        .get({ projectId }) as { id: string; host: string; canonical_key: string } | undefined
       if (existing === undefined) throw new UnknownProjectError(projectId)
       const host = existing.host
 
@@ -702,6 +716,7 @@ export class ProjectStore {
           workspaceFile: parsed.workspaceFile,
           projectId,
         })
+      this.repos.move(host, existing.canonical_key, { key, root: parsed.canonicalRoot })
     })
 
     move()
@@ -778,11 +793,11 @@ export class ProjectStore {
 
   setRunCommands(projectId: string, commands: RunCommands | null): Project {
     const value = commands === null ? null : JSON.stringify(RunCommands.parse(commands))
-    const changed = this.db
-      .prepare(`UPDATE projects SET run_commands = @value WHERE id = @projectId`)
-      .run({ value, projectId }).changes
-    if (changed === 0) throw new UnknownProjectError(projectId)
-    return this.require(projectId)
+    const run = this.db.transaction((): Project => {
+      this.repos.setRunCommands(this.folderOf(projectId), value)
+      return this.require(projectId)
+    })
+    return run()
   }
 
   setTrafficConfig(
@@ -863,11 +878,12 @@ export class ProjectStore {
     const run = this.db.transaction((): boolean => {
       if (this.legacyTrafficImport().completed) return false
       if (next.port !== null && next.port > 0) {
-        const held = this.db
-          .prepare(`SELECT id FROM projects WHERE traffic_port = @port`)
-          .get({ port: next.port }) as { id: string } | undefined
-        if (held !== undefined) {
-          throw new DuplicateTrafficPortError(next.port, held.id as ProjectId)
+        const holder = this.repos.holderOf(next.port)
+        if (holder !== null) {
+          const project = this.projectAt(holder.host, holder.key)
+          throw project === null
+            ? new ReservedTrafficPortError(next.port)
+            : new DuplicateTrafficPortError(next.port, project)
         }
       }
       this.db
@@ -939,11 +955,7 @@ export class ProjectStore {
   }
 
   private reservedPorts(): ReadonlySet<number> {
-    const ports = new Set<number>()
-    const rows = this.db
-      .prepare(`SELECT traffic_port FROM projects WHERE traffic_port IS NOT NULL`)
-      .all() as { traffic_port: number }[]
-    for (const row of rows) ports.add(row.traffic_port)
+    const ports = new Set(this.repos.reservedPorts())
     const pending = this.pendingLegacyPort()
     if (pending !== null) ports.add(pending)
     return ports
@@ -965,13 +977,33 @@ export class ProjectStore {
     return !state.completed && state.candidate !== null && state.candidate.port === null
   }
 
-  private trafficPortRefusal(port: number, projectId: string): Error | null {
-    const held = this.db
-      .prepare(`SELECT id FROM projects WHERE traffic_port = @port AND id <> @projectId`)
-      .get({ port, projectId }) as { id: string } | undefined
-    if (held !== undefined) return new DuplicateTrafficPortError(port, held.id as ProjectId)
+  private trafficPortRefusal(port: number, folder: RepoFolder): Error | null {
+    const holder = this.repos.holderOf(port)
+    const ours = holder?.host === folder.host && holder.key === folder.key
+    if (holder !== null && !(ours && holder.role === 'traffic')) {
+      const project = ours ? null : this.projectAt(holder.host, holder.key)
+      return project === null
+        ? new ReservedTrafficPortError(port)
+        : new DuplicateTrafficPortError(port, project)
+    }
     if (this.pendingLegacyPort() === port) return new ReservedTrafficPortError(port)
     return null
+  }
+
+  private folderOf(projectId: string): RepoFolder {
+    const row = this.db
+      .prepare(`SELECT host, canonical_key, canonical_root FROM projects WHERE id = @projectId`)
+      .get({ projectId }) as
+      { host: string; canonical_key: string; canonical_root: string } | undefined
+    if (row === undefined) throw new UnknownProjectError(projectId)
+    return { host: row.host, key: row.canonical_key, root: row.canonical_root }
+  }
+
+  private projectAt(host: string, key: string): ProjectId | null {
+    const row = this.db
+      .prepare(`SELECT id FROM projects WHERE host = @host AND canonical_key = @key`)
+      .get({ host, key }) as { id: string } | undefined
+    return row === undefined ? null : (row.id as ProjectId)
   }
 
   private writeTrafficConfig(
@@ -983,27 +1015,20 @@ export class ProjectStore {
       readonly envVar: string | null
     }
   ): void {
+    const folder = this.folderOf(projectId)
     if (next.port !== null) {
       if (next.port !== this.require(projectId).trafficPort && this.trafficOwnershipUnknown()) {
         throw new UnknownTrafficOwnershipError()
       }
-      const refusal = this.trafficPortRefusal(next.port, projectId)
+      const refusal = this.trafficPortRefusal(next.port, folder)
       if (refusal !== null) throw refusal
     }
-    this.db
-      .prepare(
-        `UPDATE projects
-            SET traffic_origin = @origin, traffic_port = @port, traffic_access = @access,
-                traffic_env_var = @envVar
-          WHERE id = @projectId`
-      )
-      .run({
-        origin: next.origin,
-        port: next.port,
-        access: next.access,
-        envVar: next.envVar,
-        projectId,
-      })
+    this.repos.setTraffic(folder, {
+      origin: next.origin,
+      access: next.access,
+      envVar: next.envVar,
+    })
+    this.repos.setPort(folder, 'traffic', next.port)
   }
 
   /**
@@ -1028,9 +1053,18 @@ export class ProjectStore {
    * nobody has asked for yet.
    */
   remove(projectId: string): boolean {
-    return (
-      this.db.prepare(`DELETE FROM projects WHERE id = @projectId`).run({ projectId }).changes > 0
-    )
+    const run = this.db.transaction((): boolean => {
+      const folder = this.db
+        .prepare(`SELECT host, canonical_key FROM projects WHERE id = @projectId`)
+        .get({ projectId }) as { host: string; canonical_key: string } | undefined
+      if (folder === undefined) return false
+      this.db.prepare(`DELETE FROM projects WHERE id = @projectId`).run({ projectId })
+      if (this.projectAt(folder.host, folder.canonical_key) === null) {
+        this.repos.forget(folder.host, folder.canonical_key)
+      }
+      return true
+    })
+    return run()
   }
 
   private require(projectId: string): Project {

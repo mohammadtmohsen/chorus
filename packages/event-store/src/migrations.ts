@@ -759,6 +759,34 @@ export const MIGRATIONS: readonly Migration[] = [
         CHECK (notes_seen IS NULL OR notes_seen >= 0);
     `,
   },
+  {
+    version: 28,
+    name: 'settings-belong-to-the-folder',
+    up: `
+      CREATE TABLE repos (
+        host            TEXT NOT NULL DEFAULT '',
+        canonical_key   TEXT NOT NULL,
+        canonical_root  TEXT NOT NULL,
+        traffic_origin  TEXT,
+        traffic_access  TEXT NOT NULL DEFAULT 'lan'
+          CHECK (traffic_access IN ('loopback', 'lan')),
+        traffic_env_var TEXT,
+        run_commands    TEXT,
+        PRIMARY KEY (host, canonical_key)
+      );
+      CREATE TABLE repo_ports (
+        port          INTEGER PRIMARY KEY CHECK (port BETWEEN 1 AND 65535),
+        host          TEXT NOT NULL,
+        canonical_key TEXT NOT NULL,
+        role          TEXT NOT NULL CHECK (role IN ('traffic', 'dev')),
+        UNIQUE (host, canonical_key, role)
+      );
+      CREATE TABLE repo_settings_import (
+        id           INTEGER PRIMARY KEY CHECK (id = 1),
+        completed_at INTEGER NOT NULL
+      );
+    `,
+  },
 ]
 
 export interface MigrationResult {
