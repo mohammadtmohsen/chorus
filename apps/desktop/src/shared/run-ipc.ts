@@ -70,9 +70,19 @@ export const RunSnapshotShape = z.object({
 })
 export type RunSnapshotShape = z.infer<typeof RunSnapshotShape>
 
+export const DevPortRefusalShape = z.object({
+  reason: z.enum(['taken', 'reserved', 'ownership-unknown', 'running']),
+  port: z.number().int().nullable(),
+  project: z.string().nullable(),
+})
+export type DevPortRefusal = z.infer<typeof DevPortRefusalShape>
+
 export const RunStateShape = RunSnapshotShape.extend({
   commands: RunCommandsShape.nullable(),
   available: z.boolean(),
+  devPort: z.number().int().nullable().optional(),
+  devPortSuggestion: z.number().int().nullable().optional(),
+  devPortRefused: DevPortRefusalShape.optional(),
 })
 export type RunState = z.infer<typeof RunStateShape>
 
@@ -94,7 +104,14 @@ export const RUN_CONTRACT = {
   'run:state': { request: RunProject, response: RunStateShape },
   'run:detect': { request: RunProject, response: DetectedScriptsShape },
   'run:configure': {
-    request: RunProject.extend({ commands: RunCommandsShape.nullable() }).strict(),
+    request: RunProject.extend({
+      commands: RunCommandsShape.nullable().optional(),
+      devPort: z.number().int().min(1).max(65_535).nullable().optional(),
+    })
+      .strict()
+      .refine((change) => change.commands !== undefined || change.devPort !== undefined, {
+        message: 'run:configure needs commands, a dev port, or both',
+      }),
     response: RunStateShape,
   },
   'run:start': {

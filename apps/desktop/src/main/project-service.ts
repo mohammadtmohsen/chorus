@@ -17,7 +17,7 @@ import {
   UnresolvedLegacyTrafficError,
 } from '@chorus/event-store'
 import { remoteProjectRoot } from '@chorus/workspace'
-import { DEFAULT_TRAFFIC_PORT } from '../shared/ipc.js'
+import { DEFAULT_DEV_PORT, DEFAULT_TRAFFIC_PORT } from '../shared/ipc.js'
 import { readSavedTrafficConnection, type SavedTrafficConnection } from './settings.js'
 import { approveProjectRoot, type WorkbenchPlace } from './project-root.js'
 
@@ -399,6 +399,18 @@ export class ProjectService {
 
   setFolderRunCommands(folder: RepoFolder, commands: RunCommands | null): FolderSettings {
     return this.projects.setFolderRunCommands(folder, commands)
+  }
+
+  setDevPort(projectId: string, port: number | null): Project {
+    return this.projects.setDevPort(projectId, port)
+  }
+
+  setFolderDevPort(folder: RepoFolder, port: number | null): FolderSettings {
+    return this.projects.setFolderDevPort(folder, port)
+  }
+
+  suggestDevPort(): number | null {
+    return this.projects.nextFreePort(DEFAULT_DEV_PORT)
   }
 
   setFolderTrafficConfig(folder: RepoFolder, input: TrafficConfigInput): FolderSettings {

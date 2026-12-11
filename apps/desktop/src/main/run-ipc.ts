@@ -4,6 +4,7 @@ import {
   RUN_CONTRACT,
   RUN_PUSH_CHANNEL,
   type RunChannel,
+  type DevPortRefusal,
   type RunCommandsShape,
   type RunPush,
   type RunRequest,
@@ -32,6 +33,12 @@ export interface RunIpcDeps {
     repo: string | undefined
   ) => readonly { readonly projectId: string; readonly repo?: string }[]
   readonly live?: (projectId: string, repo: string) => boolean
+  readonly setDevPort: (
+    projectId: string,
+    repo: string | undefined,
+    port: number | null
+  ) => DevPortRefusal | null
+  readonly suggestDevPort: () => number | null
   readonly detect: (root: string) => Promise<DetectedScripts>
   readonly platform: NodeJS.Platform
 }
@@ -109,12 +116,21 @@ export class RunIpc {
         return this.stateOf(projectId, repo)
       case 'run:detect':
         return this.detect(projectId, repo)
-      case 'run:configure':
-        this.deps.setCommands(projectId, repo, (request as RunRequest<'run:configure'>).commands)
+      case 'run:configure': {
+        const change = request as RunRequest<'run:configure'>
+        const refused =
+          change.devPort === undefined
+            ? null
+            : this.deps.setDevPort(projectId, repo, change.devPort)
+        if (refused === null && change.commands !== undefined) {
+          this.deps.setCommands(projectId, repo, change.commands)
+        }
         for (const unit of this.deps.sharing?.(projectId, repo) ?? [{ projectId, repo }]) {
           this.announce(unit.projectId, unit.repo)
         }
-        return this.stateOf(projectId, repo)
+        const state = this.stateOf(projectId, repo)
+        return refused === null ? state : { ...state, devPortRefused: refused }
+      }
       case 'run:start':
         return runner.run(projectId, (request as RunRequest<'run:start'>).commandId, repo)
       case 'run:restart':
@@ -156,6 +172,8 @@ export class RunIpc {
       ...this.deps.runner.snapshot(projectId, repo),
       commands: project?.runCommands ?? null,
       available: project !== null && this.available(project),
+      devPort: project?.devPort ?? null,
+      devPortSuggestion: this.deps.suggestDevPort(),
     }
   }
 

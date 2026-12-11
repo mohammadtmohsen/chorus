@@ -67,7 +67,7 @@ export interface RunChange extends RunSnapshot {
 
 export type RunProject = Pick<
   Project,
-  'host' | 'canonicalRoot' | 'runCommands' | 'trafficOrigin' | 'trafficEnvVar'
+  'host' | 'canonicalRoot' | 'runCommands' | 'trafficOrigin' | 'trafficEnvVar' | 'devPort'
 >
 
 export interface ProjectRunnerDeps {
@@ -93,6 +93,7 @@ interface Prepared {
   readonly shell: string
   readonly active: ActiveCommand
   readonly captureTraffic: boolean
+  readonly devPort: number | null
 }
 
 type Outcome = 'gone' | 'present' | 'superseded'
@@ -164,10 +165,16 @@ export const runAvailable = (
 
 const quote = (value: string): string => `'${value.replaceAll("'", `'\\''`)}'`
 
-const scriptOf = (redirect: WorkbenchTerminalEnv | null, command: string): string =>
-  redirect === null
-    ? `set +m; ${command}`
-    : `set +m; export ${redirect.name}=${quote(redirect.value)}; ${command}`
+export const devPortEnv = (port: number | null): readonly WorkbenchTerminalEnv[] =>
+  port === null
+    ? []
+    : [
+        { name: 'PORT', value: String(port) },
+        { name: 'RCT_METRO_PORT', value: String(port) },
+      ]
+
+const scriptOf = (exports: readonly WorkbenchTerminalEnv[], command: string): string =>
+  `set +m; ${exports.map(({ name, value }) => `export ${name}=${quote(value)}; `).join('')}${command}`
 
 const noop = (): void => undefined
 
@@ -501,7 +508,7 @@ export class ProjectRunner {
       project.trafficOrigin !== null && project.trafficOrigin !== '' && variable !== null
     const shell = this.deps.shell().file
     if (!SHELLS.has(basename(shell))) return 'unsupported-shell'
-    return { cwd: project.canonicalRoot, shell, active, captureTraffic }
+    return { cwd: project.canonicalRoot, shell, active, captureTraffic, devPort: project.devPort }
   }
 
   private launchWith(
@@ -577,15 +584,19 @@ export class ProjectRunner {
     prepared: Prepared,
     redirect: WorkbenchTerminalEnv | null
   ): number | null {
+    const exports = [...(redirect === null ? [] : [redirect]), ...devPortEnv(prepared.devPort)]
     try {
       const result = this.deps.terminals.launch(runRef(run.projectId, run.repo), {
         cwd: prepared.cwd,
         env:
-          redirect === null
+          exports.length === 0
             ? this.deps.env()
-            : { ...this.deps.env(), [redirect.name]: redirect.value },
+            : {
+                ...this.deps.env(),
+                ...Object.fromEntries(exports.map(({ name, value }) => [name, value])),
+              },
         file: prepared.shell,
-        args: ['-l', '-i', '-c', scriptOf(redirect, run.active.command)],
+        args: ['-l', '-i', '-c', scriptOf(exports, run.active.command)],
         generation: run.token,
       })
       return result.kind === 'launched' ? result.pid : null

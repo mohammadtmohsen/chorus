@@ -225,3 +225,39 @@ describe('a child repository’s shell', () => {
     expect(spawnRequested).not.toHaveBeenCalled()
   })
 })
+
+describe('a shell’s dev port', () => {
+  it('gives a child repository’s shell the child’s dev port, and the project’s shell its own', () => {
+    const projectId = localProject('chorus-shells-child-dev-port-')
+    const project = runtime.projects.get(projectId)
+    const root = project?.canonicalRoot ?? ''
+    const child = { id: 'child-key', root: join(root, 'mobile'), name: 'mobile', worktreeOf: null }
+    const found = { kind: 'repo' as const, repo: child, atRoot: false, projectRoot: root }
+    runtime.useRepos({
+      resolve: () => found,
+      resolveOpen: () => Promise.resolve(found),
+      knownReposOf: () => [child],
+    })
+    runtime.projects.setDevPort(projectId, 32_000)
+    runtime.projects.setFolderDevPort(
+      { host: project?.host ?? '', key: child.id, root: child.root },
+      32_001
+    )
+    const service = Reflect.get(runtime, 'terminals') as unknown as object
+    const envFor = Reflect.get(service, 'envFor') as (of: TerminalRef) => NodeJS.ProcessEnv
+    const childShell: TerminalRef = { scope: 'shell', projectId, id: 's2', repo: child.id }
+    expect(envFor(childShell)['PORT']).toBe('32001')
+    expect(envFor(childShell)['RCT_METRO_PORT']).toBe('32001')
+    expect(envFor(shell(projectId))['PORT']).toBe('32000')
+    expect(envFor(shell(projectId))['RCT_METRO_PORT']).toBe('32000')
+  })
+
+  it('gives a shell the project’s dev port as PORT and RCT_METRO_PORT', () => {
+    const projectId = localProject('chorus-shells-dev-port-')
+    runtime.projects.setDevPort(projectId, 32_000)
+    const service = Reflect.get(runtime, 'terminals') as unknown as object
+    const envFor = Reflect.get(service, 'envFor') as (of: TerminalRef) => NodeJS.ProcessEnv
+    expect(envFor(shell(projectId))['PORT']).toBe('32000')
+    expect(envFor(shell(projectId))['RCT_METRO_PORT']).toBe('32000')
+  })
+})

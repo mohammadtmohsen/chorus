@@ -740,7 +740,7 @@ describe('traffic configuration', () => {
     expect(sensitive().get(project.id)).toEqual(project)
   })
 
-  it('refuses a folder’s own dev port as its traffic port', () => {
+  it('refuses a folder’s own dev port as its traffic port, naming its own project', () => {
     const store = sensitive()
     const project = add(store, '/code/one')
     db.prepare(
@@ -748,9 +748,14 @@ describe('traffic configuration', () => {
        VALUES (32000, '', '/code/one', 'dev')`
     ).run()
 
-    expect(() => store.setTrafficConfig(project.id, { trafficPort: 32_000 })).toThrow(
-      ReservedTrafficPortError
-    )
+    let refused: unknown = null
+    try {
+      store.setTrafficConfig(project.id, { trafficPort: 32_000 })
+    } catch (error) {
+      refused = error
+    }
+    expect(refused).toBeInstanceOf(DuplicateTrafficPortError)
+    expect((refused as DuplicateTrafficPortError).existingProjectId).toBe(project.id)
     expect(sensitive().get(project.id)?.trafficPort).toBeNull()
   })
 
@@ -1004,6 +1009,7 @@ describe('settings read and written by folder', () => {
       trafficPort: null,
       trafficAccess: 'lan',
       runCommands: null,
+      devPort: null,
     })
     const mobile = add(store, '/tpa/mobile')
     store.setTrafficConfig(mobile.id, {
@@ -1213,5 +1219,52 @@ describe('child folders on unusual paths', () => {
       runCommands: null,
       trafficPort: null,
     })
+  })
+})
+
+describe('dev ports', () => {
+  const holderOf = (attempt: () => unknown): string | null => {
+    try {
+      attempt()
+      return null
+    } catch (error) {
+      return error instanceof DuplicateTrafficPortError ? error.existingProjectId : null
+    }
+  }
+
+  it('saves a dev port on the project and its folder, and clears it', () => {
+    const store = sensitive()
+    const one = add(store, '/code/one')
+    expect(store.setDevPort(one.id, 32_000).devPort).toBe(32_000)
+    expect(store.folderSettings({ host: LOCAL_HOST, key: '/code/one' }).devPort).toBe(32_000)
+    expect(store.setDevPort(one.id, null).devPort).toBeNull()
+  })
+
+  it('refuses a port its own Traffic or another project holds, naming that project', () => {
+    const store = sensitive()
+    const one = add(store, '/code/one')
+    const two = add(store, '/code/two')
+    store.setTrafficConfig(one.id, { trafficOrigin: 'http://127.0.0.1:8080', trafficPort: 30_140 })
+    store.setDevPort(two.id, 32_000)
+
+    expect(holderOf(() => store.setDevPort(one.id, 30_140))).toBe(one.id)
+    expect(holderOf(() => store.setDevPort(one.id, 32_000))).toBe(two.id)
+    expect(store.get(one.id)?.devPort).toBeNull()
+  })
+
+  it('names the parent project when a child folder holds the port', () => {
+    const store = sensitive()
+    const tpa = add(store, '/tpa')
+    const other = add(store, '/code/other')
+    store.setFolderDevPort({ host: LOCAL_HOST, key: '/tpa/web', root: '/tpa/web' }, 32_010)
+    expect(holderOf(() => store.setDevPort(other.id, 32_010))).toBe(tpa.id)
+  })
+
+  it('suggests the first free port from where it is asked to start', () => {
+    const store = sensitive()
+    const one = add(store, '/code/one')
+    expect(store.nextFreePort(32_000)).toBe(32_000)
+    store.setDevPort(one.id, 32_000)
+    expect(store.nextFreePort(32_000)).toBe(32_001)
   })
 })

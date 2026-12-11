@@ -1,7 +1,7 @@
 import { newProjectId, type ProjectId } from '@chorus/shared'
 import { z } from 'zod'
 import type { Database } from './port.js'
-import { RepoSettingsStore, type RepoFolder } from './repos.js'
+import { RepoSettingsStore, type RepoFolder, type RepoPortRole } from './repos.js'
 
 /**
  * The Project, and why it is not in the event log.
@@ -89,6 +89,7 @@ export interface Project {
   readonly trafficAccess: TrafficAccess
   readonly trafficEnvVar: string | null
   readonly runCommands: RunCommands | null
+  readonly devPort: number | null
 }
 
 export const RunCommand = z.object({
@@ -343,6 +344,7 @@ interface ProjectRow {
   traffic_port: number | null
   traffic_access: string
   run_commands: string | null
+  dev_port: number | null
 }
 
 function toProject(row: ProjectRow): Project {
@@ -367,6 +369,7 @@ function toProject(row: ProjectRow): Project {
     trafficPort: measure(row.traffic_port),
     trafficAccess: trafficAccessOf(row.traffic_access),
     runCommands: parseRunCommands(row.run_commands),
+    devPort: measure(row.dev_port),
   }
 }
 
@@ -426,24 +429,28 @@ const PROJECT_SELECT = `
          p.notes, p.note_width, p.note_height,
          r.traffic_origin, t.port AS traffic_port,
          COALESCE(r.traffic_access, '${DEFAULT_TRAFFIC_ACCESS}') AS traffic_access,
-         r.traffic_env_var, r.run_commands
+         r.traffic_env_var, r.run_commands, d.port AS dev_port
     FROM projects p
     LEFT JOIN repos r ON r.host = p.host AND r.canonical_key = p.canonical_key
     LEFT JOIN repo_ports t
-           ON t.host = p.host AND t.canonical_key = p.canonical_key AND t.role = 'traffic'`
+           ON t.host = p.host AND t.canonical_key = p.canonical_key AND t.role = 'traffic'
+    LEFT JOIN repo_ports d
+           ON d.host = p.host AND d.canonical_key = p.canonical_key AND d.role = 'dev'`
 
 const FOLDER_SETTINGS_SELECT = `
   SELECT r.traffic_origin, t.port AS traffic_port,
          COALESCE(r.traffic_access, '${DEFAULT_TRAFFIC_ACCESS}') AS traffic_access,
-         r.traffic_env_var, r.run_commands
+         r.traffic_env_var, r.run_commands, d.port AS dev_port
     FROM (SELECT @host AS host, @key AS canonical_key) f
     LEFT JOIN repos r ON r.host = f.host AND r.canonical_key = f.canonical_key
     LEFT JOIN repo_ports t
-           ON t.host = f.host AND t.canonical_key = f.canonical_key AND t.role = 'traffic'`
+           ON t.host = f.host AND t.canonical_key = f.canonical_key AND t.role = 'traffic'
+    LEFT JOIN repo_ports d
+           ON d.host = f.host AND d.canonical_key = f.canonical_key AND d.role = 'dev'`
 
 export type FolderSettings = Pick<
   Project,
-  'trafficOrigin' | 'trafficEnvVar' | 'trafficPort' | 'trafficAccess' | 'runCommands'
+  'trafficOrigin' | 'trafficEnvVar' | 'trafficPort' | 'trafficAccess' | 'runCommands' | 'devPort'
 >
 
 export interface TrafficConfigInput {
@@ -462,7 +469,12 @@ interface FolderTraffic {
 
 type FolderSettingsRow = Pick<
   ProjectRow,
-  'traffic_origin' | 'traffic_env_var' | 'traffic_port' | 'traffic_access' | 'run_commands'
+  | 'traffic_origin'
+  | 'traffic_env_var'
+  | 'traffic_port'
+  | 'traffic_access'
+  | 'run_commands'
+  | 'dev_port'
 >
 
 function parentKeyOf(key: string): string | null {
@@ -614,6 +626,7 @@ export class ProjectStore {
         trafficAccess: DEFAULT_TRAFFIC_ACCESS,
         trafficEnvVar: null,
         runCommands: null,
+        devPort: null,
       }
     })
 
@@ -913,7 +926,34 @@ export class ProjectStore {
       trafficPort: measure(row.traffic_port),
       trafficAccess: trafficAccessOf(row.traffic_access),
       runCommands: parseRunCommands(row.run_commands),
+      devPort: measure(row.dev_port),
     }
+  }
+
+  setDevPort(projectId: string, port: number | null): Project {
+    const run = this.db.transaction((): void => {
+      this.writeDevPort(this.folderOf(projectId), this.require(projectId).devPort, port)
+    })
+    run()
+    return this.require(projectId)
+  }
+
+  setFolderDevPort(folder: RepoFolder, port: number | null): FolderSettings {
+    const run = this.db.transaction((): void => {
+      this.writeDevPort(folder, this.folderSettings(folder).devPort, port)
+    })
+    run()
+    return this.folderSettings(folder)
+  }
+
+  nextFreePort(from: number): number | null {
+    if (this.trafficOwnershipUnknown()) return null
+    const base = TrafficPort.parse(from)
+    const taken = this.reservedPorts()
+    for (let port = base; port <= 65_535; port += 1) {
+      if (!taken.has(port)) return port
+    }
+    return null
   }
 
   setFolderRunCommands(folder: RepoFolder, commands: RunCommands | null): FolderSettings {
@@ -1081,17 +1121,36 @@ export class ProjectStore {
     return !state.completed && state.candidate !== null && state.candidate.port === null
   }
 
-  private trafficPortRefusal(port: number, folder: RepoFolder): Error | null {
+  private portRefusal(port: number, folder: RepoFolder, role: RepoPortRole): Error | null {
     const holder = this.repos.holderOf(port)
     const ours = holder?.host === folder.host && holder.key === folder.key
-    if (holder !== null && !(ours && holder.role === 'traffic')) {
-      const project = ours ? null : this.projectAt(holder.host, holder.key)
+    if (holder !== null && !(ours && holder.role === role)) {
+      const project = this.holdingProject(holder.host, holder.key)
       return project === null
         ? new ReservedTrafficPortError(port)
         : new DuplicateTrafficPortError(port, project)
     }
     if (this.pendingLegacyPort() === port) return new ReservedTrafficPortError(port)
     return null
+  }
+
+  private holdingProject(host: string, key: string): ProjectId | null {
+    const own = this.projectAt(host, key)
+    if (own !== null) return own
+    const parent = parentKeyOf(key)
+    return parent === null ? null : this.projectAt(host, parent)
+  }
+
+  private writeDevPort(folder: RepoFolder, current: number | null, next: number | null): void {
+    if (next !== null) {
+      const port = TrafficPort.parse(next)
+      if (port !== current && this.trafficOwnershipUnknown()) {
+        throw new UnknownTrafficOwnershipError()
+      }
+      const refusal = this.portRefusal(port, folder, 'dev')
+      if (refusal !== null) throw refusal
+    }
+    this.repos.setPort(folder, 'dev', next)
   }
 
   private folderOf(projectId: string): RepoFolder {
@@ -1139,7 +1198,7 @@ export class ProjectStore {
       if (next.port !== currentPort && this.trafficOwnershipUnknown()) {
         throw new UnknownTrafficOwnershipError()
       }
-      const refusal = this.trafficPortRefusal(next.port, folder)
+      const refusal = this.portRefusal(next.port, folder, 'traffic')
       if (refusal !== null) throw refusal
     }
     this.repos.setTraffic(folder, {

@@ -12,6 +12,7 @@ import {
 } from '../../shared/ipc.js'
 import type {
   DetectedScriptsShape,
+  DevPortRefusal,
   RunCommandsShape,
   RunFailureShape,
   RunState,
@@ -239,6 +240,9 @@ export function TrafficPanel(props: {
   const [customLabel, setCustomLabel] = useState('')
   const [customCommand, setCustomCommand] = useState('')
   const [setupError, setSetupError] = useState<string | null>(null)
+  const [devPortDraft, setDevPortDraft] = useState<string | null>(null)
+  const [devPortRefusal, setDevPortRefusal] = useState<string | null>(null)
+  const devPortSending = useRef<{ readonly lifetime: object; readonly text: string } | null>(null)
   const [runRefused, setRunRefused] = useState(false)
   const [savingChoice, setSavingChoice] = useState<RunChoice | null>(null)
   const [choiceRefused, setChoiceRefused] = useState(false)
@@ -298,6 +302,9 @@ export function TrafficPanel(props: {
     setSetupOpen(false)
     setDetected(null)
     setSetupError(null)
+    setDevPortDraft(null)
+    setDevPortRefusal(null)
+    devPortSending.current = null
     setRunRefused(false)
     setSavingChoice(null)
     setChoiceRefused(false)
@@ -762,6 +769,60 @@ export function TrafficPanel(props: {
       return
     }
     commitSetup({ origin })
+  }
+
+  const devPortRefusalText = (refused: DevPortRefusal): string => {
+    switch (refused.reason) {
+      case 'taken':
+        return refused.project === null
+          ? t('run.devPortReserved', { port: refused.port })
+          : t('run.devPortTaken', { port: refused.port, project: refused.project })
+      case 'reserved':
+        return t('run.devPortReserved', { port: refused.port })
+      case 'ownership-unknown':
+        return t('traffic.ownershipUnknown')
+      case 'running':
+        return t('run.devPortRunning')
+    }
+  }
+
+  const commitDevPort = (): void => {
+    const lifetime = actingFor.current
+    const draft = devPortDraft
+    if (lifetime === null || draft === null) return
+    const pending = devPortSending.current
+    if (pending?.lifetime === lifetime && pending.text === draft) return
+    const text = draft.trim()
+    const port = text === '' ? null : Number(text)
+    if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65_535)) {
+      setDevPortRefusal(t('run.devPortInvalid'))
+      return
+    }
+    if (port === (run?.devPort ?? null)) {
+      setDevPortDraft(null)
+      setDevPortRefusal(null)
+      return
+    }
+    const sending = { lifetime, text: draft }
+    devPortSending.current = sending
+    void window.chorus
+      .configureRun({ projectId, devPort: port })
+      .then((reply) => {
+        if (actingFor.current !== lifetime) return
+        if (devPortSending.current === sending) devPortSending.current = null
+        const refused = reply.devPortRefused
+        if (refused === undefined) {
+          setDevPortDraft((current) => (current === draft ? null : current))
+          setDevPortRefusal(null)
+          return
+        }
+        setDevPortRefusal(devPortRefusalText(refused))
+      })
+      .catch(() => {
+        if (actingFor.current !== lifetime) return
+        if (devPortSending.current === sending) devPortSending.current = null
+        setDevPortRefusal(t('run.actionFailed'))
+      })
   }
 
   const commitSetupVariable = (name: string): void => {
@@ -1356,6 +1417,39 @@ export function TrafficPanel(props: {
                     ))}
                   </span>
                 )}
+              </div>
+            )}
+            {run?.devPort !== undefined && (
+              <div className="traffic-field" data-run-field="dev-port">
+                <label className="traffic-field-name" htmlFor={`${fields}-run-dev-port`}>
+                  {t('run.devPort')}
+                </label>
+                <input
+                  id={`${fields}-run-dev-port`}
+                  className="traffic-origin"
+                  type="text"
+                  inputMode="numeric"
+                  spellCheck={false}
+                  placeholder={
+                    run.devPortSuggestion === null || run.devPortSuggestion === undefined
+                      ? undefined
+                      : String(run.devPortSuggestion)
+                  }
+                  value={devPortDraft ?? (run.devPort === null ? '' : String(run.devPort))}
+                  onChange={(event) => {
+                    setDevPortDraft(event.target.value)
+                  }}
+                  onBlur={commitDevPort}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') commitDevPort()
+                  }}
+                />
+                <span
+                  className="traffic-field-hint"
+                  data-refused={devPortRefusal === null ? 'false' : 'true'}
+                >
+                  {devPortRefusal ?? t('run.devPortHint')}
+                </span>
               </div>
             )}
             {capture.capturing && <p className="traffic-field-hint">{t('run.whileRecording')}</p>}

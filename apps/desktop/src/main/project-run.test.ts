@@ -41,6 +41,7 @@ const project = (over: Partial<RunProject> = {}): RunProject => ({
   runCommands: COMMANDS,
   trafficOrigin: 'http://10.0.0.5:8080',
   trafficEnvVar: VARIABLE,
+  devPort: null,
   ...over,
 })
 
@@ -1407,5 +1408,48 @@ describe('a child repository', () => {
       ])
     )
     expect(runner.busy('p1')).toBe(false)
+  })
+})
+
+describe('a dev port', () => {
+  it('reaches the run as PORT and RCT_METRO_PORT, exported after the Traffic variable', async () => {
+    const { runner, projects, terminals } = build()
+    projects.set('p1', project({ devPort: 32_000 }))
+    await runner.run('p1')
+    const spec = terminals.launches[0]?.spec
+    expect(spec?.env['PORT']).toBe('32000')
+    expect(spec?.env['RCT_METRO_PORT']).toBe('32000')
+    expect(spec?.args.at(-1)).toBe(
+      `set +m; export ${VARIABLE}='${REDIRECT}'; export PORT='32000'; export RCT_METRO_PORT='32000'; npm run dev:clean`
+    )
+  })
+
+  it('gives a child repository its own dev port, apart from the project’s', async () => {
+    const { runner, projects, terminals } = build()
+    projects.set('p1', project({ devPort: 32_000 }))
+    projects.set(
+      unitOf('p1', 'mobile'),
+      project({
+        canonicalRoot: '/repo/p1/mobile',
+        trafficOrigin: null,
+        trafficEnvVar: null,
+        devPort: 32_001,
+      })
+    )
+    await runner.run('p1')
+    await runner.run('p1', undefined, 'mobile')
+    expect(terminals.launches.map((launch) => launch.spec.env['PORT'])).toEqual(['32000', '32001'])
+    expect(terminals.launches.map((launch) => launch.spec.env['RCT_METRO_PORT'])).toEqual([
+      '32000',
+      '32001',
+    ])
+  })
+
+  it('adds nothing when none is set', async () => {
+    const { runner, terminals } = build()
+    await runner.run('p1')
+    const spec = terminals.launches[0]?.spec
+    expect(spec?.env['PORT']).toBeUndefined()
+    expect(spec?.args.at(-1)).toBe(scriptFor('npm run dev:clean'))
   })
 })

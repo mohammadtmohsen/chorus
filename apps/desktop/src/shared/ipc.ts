@@ -519,6 +519,7 @@ export const TRAFFIC_CAPTURE = 1_000
 export const DEFAULT_LOGCAT_FILTER = 'ReactNativeJS:V AndroidRuntime:E'
 
 export const DEFAULT_TRAFFIC_PORT = 30_100
+export const DEFAULT_DEV_PORT = 32_000
 
 /**
  * What a paged transcript read cannot fold for itself.

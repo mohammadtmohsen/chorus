@@ -71,6 +71,7 @@ import {
   AppNoteStore,
   canonicalKey,
   ConversationNoteStore,
+  DuplicateTrafficPortError,
   EventStore,
   FORWARDED_PAGE,
   KeptNoteStore,
@@ -78,7 +79,9 @@ import {
   openSqlite,
   platformCaseSensitivity,
   ProjectStore,
+  ReservedTrafficPortError,
   ReviewMarksStore,
+  UnknownTrafficOwnershipError,
   type AppNote,
   type AsideSummary,
   type ConversationSummary,
@@ -177,7 +180,8 @@ import {
   type ProjectTrafficState,
 } from './project-traffic.js'
 import { LineCarries } from './log-lines.js'
-import { ProjectRunner, runAvailable, type RunProject } from './project-run.js'
+import { devPortEnv, ProjectRunner, runAvailable, type RunProject } from './project-run.js'
+import type { DevPortRefusal } from '../shared/run-ipc.js'
 import {
   FolderLeases,
   unitKey,
@@ -1359,6 +1363,7 @@ export class ChorusRuntime {
       runCommands: settings.runCommands,
       trafficOrigin: settings.trafficOrigin,
       trafficEnvVar: settings.trafficEnvVar,
+      devPort: settings.devPort,
     }
   }
 
@@ -1483,7 +1488,13 @@ export class ChorusRuntime {
 
   private shellEnv(projectId: string, repo: string | undefined): NodeJS.ProcessEnv {
     const redirect = terminalEnvOf(this.traffic.state(projectId, repo))
-    return redirect === null ? process.env : { ...process.env, [redirect.name]: redirect.value }
+    const extra = [
+      ...(redirect === null ? [] : [redirect]),
+      ...devPortEnv(this.runProject(projectId, repo)?.devPort ?? null),
+    ]
+    return extra.length === 0
+      ? process.env
+      : { ...process.env, ...Object.fromEntries(extra.map(({ name, value }) => [name, value])) }
   }
 
   private disposeProjectShells(projectId: string): void {
@@ -7056,6 +7067,45 @@ export class ChorusRuntime {
     const folder = this.repoFolder(projectId, repo)
     if (folder === null) throw new Error('That repository is not part of this project')
     this.projects.setFolderRunCommands(folder, commands)
+  }
+
+  setDevPort(projectId: string, port: number | null, repo?: string): DevPortRefusal | null {
+    const current = this.runProject(projectId, repo)?.devPort ?? null
+    const running = this.unitsSharing(projectId, repo).some((unit) =>
+      this.runner.holds(unit.projectId, unit.repo)
+    )
+    if (current !== null && port !== current && running) {
+      return { reason: 'running', port, project: null }
+    }
+    try {
+      if (repo === undefined) {
+        this.projects.setDevPort(projectId, port)
+        return null
+      }
+      const folder = this.repoFolder(projectId, repo)
+      if (folder === null) throw new Error('That repository is not part of this project')
+      this.projects.setFolderDevPort(folder, port)
+      return null
+    } catch (error) {
+      if (error instanceof DuplicateTrafficPortError) {
+        return {
+          reason: 'taken',
+          port: error.trafficPort,
+          project: this.projects.get(error.existingProjectId)?.name ?? null,
+        }
+      }
+      if (error instanceof UnknownTrafficOwnershipError) {
+        return { reason: 'ownership-unknown', port, project: null }
+      }
+      if (error instanceof ReservedTrafficPortError) {
+        return { reason: 'reserved', port, project: null }
+      }
+      throw error
+    }
+  }
+
+  suggestDevPort(): number | null {
+    return this.projects.suggestDevPort()
   }
 
   /**

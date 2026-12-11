@@ -562,7 +562,11 @@ const drawRun = async (
     restartRun: vi.fn<Chorus['restartRun']>(() => Promise.resolve(IDLE_RUN)),
     stopRunRecording: vi.fn<Chorus['stopRunRecording']>(() => Promise.resolve(IDLE_RUN)),
     configureRun: vi.fn<Chorus['configureRun']>((request) =>
-      Promise.resolve({ ...IDLE_RUN, commands: request.commands, available: true })
+      Promise.resolve({
+        ...IDLE_RUN,
+        commands: request.commands === undefined ? run.commands : request.commands,
+        available: true,
+      })
     ),
     detectRunScripts: vi.fn<Chorus['detectRunScripts']>(() => Promise.resolve(detected)),
     configureTraffic: vi.fn<Chorus['configureTraffic']>((request) =>
@@ -1739,3 +1743,130 @@ function deferred<T>(): {
   })
   return { promise, resolve, reject }
 }
+
+describe('the dev port field', () => {
+  const devPortHint = (container: HTMLElement): string | null | undefined =>
+    container.querySelector('[data-run-field="dev-port"] .traffic-field-hint')?.textContent
+
+  const devPortSaves = (configureRun: { mock: { calls: unknown[][] } }): unknown[] =>
+    configureRun.mock.calls
+      .map(([request]) => request as { devPort?: unknown })
+      .filter((request) => request.devPort !== undefined)
+
+  const CLEAR = { capturing: false, origin: null, envVar: null }
+
+  it('saves a typed port on Enter and offers the next free one until one is set', async () => {
+    const { container, calls } = await drawRun(
+      runState({ commands: null, devPort: null, devPortSuggestion: 32_000 }),
+      CLEAR,
+      NO_VARIABLES
+    )
+    await openSetupIn(container)
+    const input = container.querySelector<HTMLInputElement>('[data-run-field="dev-port"] input')
+    expect(input?.placeholder).toBe('32000')
+
+    typeInto(container, 'dev-port', '32001')
+    await enterIn(container, 'dev-port')
+    expect(devPortSaves(calls.configureRun)).toEqual([{ projectId: 'p1', devPort: 32_001 }])
+    expect(devPortHint(container)).toBe('run.devPortHint')
+  })
+
+  it('sends one save for Enter then blur, and clears the port with an empty field', async () => {
+    const { container, calls } = await drawRun(
+      runState({ commands: null, devPort: 32_000 }),
+      CLEAR,
+      NO_VARIABLES
+    )
+    await openSetupIn(container)
+    typeInto(container, 'dev-port', '')
+    const input = container.querySelector<HTMLInputElement>('[data-run-field="dev-port"] input')
+    if (input === null) throw new Error('the dev-port field is not drawn')
+    fireEvent.keyDown(input, { key: 'Enter' })
+    fireEvent.blur(input)
+    await settle()
+    expect(devPortSaves(calls.configureRun)).toEqual([{ projectId: 'p1', devPort: null }])
+  })
+
+  it('names why a port was refused, and sends nothing for a port out of range', async () => {
+    const configureRun = vi.fn<Chorus['configureRun']>(() =>
+      Promise.resolve({
+        ...IDLE_RUN,
+        commands: null,
+        available: true,
+        devPortRefused: { reason: 'taken', port: 30_100, project: 'TPA' },
+      })
+    )
+    const { container } = await drawRun(
+      runState({ commands: null, devPort: null }),
+      CLEAR,
+      NO_VARIABLES,
+      { configureRun }
+    )
+    await openSetupIn(container)
+
+    typeInto(container, 'dev-port', '70000')
+    await enterIn(container, 'dev-port')
+    expect(devPortSaves(configureRun)).toEqual([])
+    expect(devPortHint(container)).toBe('run.devPortInvalid')
+
+    typeInto(container, 'dev-port', '30100')
+    await enterIn(container, 'dev-port')
+    expect(devPortSaves(configureRun)).toEqual([{ projectId: 'p1', devPort: 30_100 }])
+    expect(devPortHint(container)).toBe('run.devPortTaken')
+  })
+
+  it('keeps a newer edit when an older save answers after it', async () => {
+    let answer: (reply: RunState) => void = () => undefined
+    const configureRun = vi.fn<Chorus['configureRun']>(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve
+        })
+    )
+    const { container } = await drawRun(
+      runState({ commands: null, devPort: null }),
+      CLEAR,
+      NO_VARIABLES,
+      { configureRun }
+    )
+    await openSetupIn(container)
+    typeInto(container, 'dev-port', '32000')
+    await enterIn(container, 'dev-port')
+    typeInto(container, 'dev-port', '32001')
+    answer(runState({ commands: null, devPort: 32_000 }))
+    await settle()
+    expect(fieldValue(container, 'dev-port')).toBe('32001')
+  })
+
+  it('drops an answer that arrives after the panel moved to another project', async () => {
+    let answer: (reply: RunState) => void = () => undefined
+    const configureRun = vi.fn<Chorus['configureRun']>(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve
+        })
+    )
+    const run = runState({ commands: null, devPort: null })
+    const { container, rerender } = await drawRun(run, CLEAR, NO_VARIABLES, { configureRun })
+    await openSetupIn(container)
+    typeInto(container, 'dev-port', '30100')
+    await enterIn(container, 'dev-port')
+
+    rerender(<TrafficPanel projectId="p2" terminals={[]} run={run} />)
+    await settle()
+    answer({
+      ...run,
+      devPortRefused: { reason: 'taken', port: 30_100, project: 'TPA' },
+    })
+    await settle()
+    await openSetupIn(container)
+    expect(devPortHint(container)).toBe('run.devPortHint')
+  })
+
+  it('is not offered by an engine that cannot save it', async () => {
+    const { container } = await drawRun(runState({ commands: null }), CLEAR, NO_VARIABLES)
+    await openSetupIn(container)
+    expect(container.querySelector('.run-setup')).not.toBeNull()
+    expect(container.querySelector('[data-run-field="dev-port"]')).toBeNull()
+  })
+})

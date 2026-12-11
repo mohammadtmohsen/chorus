@@ -32,6 +32,8 @@ const COMMANDS: RunCommands = {
 
 const IDLE: RunSnapshot = { process: { kind: 'idle' }, cleanupPending: false }
 
+const NO_DEV_PORT = { devPort: null, devPortSuggestion: 32_005 }
+
 const MOBILE: Repo = {
   id: '/repo/p1/mobile',
   root: '/repo/p1/mobile',
@@ -102,6 +104,7 @@ interface Harness {
   readonly emit: (change: RunChange) => void
   readonly shell: (id: number, role: ShellRole) => Sender
   readonly live: Set<string>
+  readonly devPorts: [string, number | null][]
 }
 
 function build(platform: NodeJS.Platform = 'darwin'): Harness {
@@ -115,6 +118,7 @@ function build(platform: NodeJS.Platform = 'darwin'): Harness {
         runCommands: COMMANDS,
         trafficOrigin: 'http://10.0.0.5:8080',
         trafficEnvVar: 'EXPO_PUBLIC_API_BASE_URL',
+        devPort: null,
       },
     ],
     [
@@ -125,6 +129,7 @@ function build(platform: NodeJS.Platform = 'darwin'): Harness {
         runCommands: null,
         trafficOrigin: null,
         trafficEnvVar: null,
+        devPort: null,
       },
     ],
     [
@@ -135,6 +140,7 @@ function build(platform: NodeJS.Platform = 'darwin'): Harness {
         runCommands: null,
         trafficOrigin: null,
         trafficEnvVar: null,
+        devPort: null,
       },
     ],
     [
@@ -145,6 +151,7 @@ function build(platform: NodeJS.Platform = 'darwin'): Harness {
         runCommands: null,
         trafficOrigin: null,
         trafficEnvVar: null,
+        devPort: null,
       },
     ],
   ])
@@ -152,6 +159,7 @@ function build(platform: NodeJS.Platform = 'darwin'): Harness {
   const detected: string[] = []
   const calls: string[] = []
   const live = new Set<string>()
+  const devPorts: [string, number | null][] = []
   let listener: (change: RunChange) => void = () => undefined
   const answer = (name: string, projectId: string): Promise<RunSnapshot> => {
     calls.push(`${name} ${projectId}`)
@@ -183,6 +191,15 @@ function build(platform: NodeJS.Platform = 'darwin'): Harness {
           ? [{ projectId: 'p1', repo: MOBILE.id }, { projectId: STANDALONE }]
           : [{ projectId, ...(repo === undefined ? {} : { repo }) }],
       live: (projectId, repo) => live.has(unitOf(projectId, repo)),
+      setDevPort: (projectId, repo, port) => {
+        devPorts.push([rowOf(projectId, repo), port])
+        if (port === 30_100) return { reason: 'taken', port, project: 'TPA' }
+        const row = rowOf(projectId, repo)
+        const current = projects.get(row)
+        if (current !== undefined) projects.set(row, { ...current, devPort: port })
+        return null
+      },
+      suggestDevPort: () => 32_005,
       setCommands: (projectId, repo, commands) => {
         const row = rowOf(projectId, repo)
         saved.push([row, commands])
@@ -212,6 +229,7 @@ function build(platform: NodeJS.Platform = 'darwin'): Harness {
       return made
     },
     live,
+    devPorts,
   }
 }
 
@@ -277,6 +295,8 @@ describe('what the state says', () => {
       ...IDLE,
       commands: COMMANDS,
       available: true,
+      devPort: null,
+      devPortSuggestion: 32_005,
     })
   })
 
@@ -318,7 +338,9 @@ describe('telling every window', () => {
 
     expect(saved).toEqual([['p2', commands]])
     expect(answered).toMatchObject({ commands, available: true })
-    expect(pushes(main)).toEqual([{ projectId: 'p2', ...IDLE, commands, available: true }])
+    expect(pushes(main)).toEqual([
+      { projectId: 'p2', ...IDLE, commands, available: true, ...NO_DEV_PORT },
+    ])
     expect(pushes(owner)).toEqual(pushes(main))
     expect(pushes(other)).toEqual([])
   })
@@ -349,7 +371,9 @@ describe('telling every window', () => {
     emit({ projectId: 'p1', ...IDLE })
 
     expect(pushes(main)).toHaveLength(1)
-    expect(pushes(own)).toEqual([{ projectId: 'p1', ...IDLE, commands: COMMANDS, available: true }])
+    expect(pushes(own)).toEqual([
+      { projectId: 'p1', ...IDLE, commands: COMMANDS, available: true, ...NO_DEV_PORT },
+    ])
     expect(pushes(other)).toEqual([])
   })
 
@@ -419,7 +443,14 @@ describe('a repository named in the request', () => {
     const main = shell(1, { kind: 'main' })
     emit({ projectId: 'p1', repo: MOBILE.id, ...IDLE })
     expect(pushes(main)).toEqual([
-      { projectId: 'p1', repo: MOBILE.id, ...IDLE, commands: null, available: true },
+      {
+        projectId: 'p1',
+        repo: MOBILE.id,
+        ...IDLE,
+        commands: null,
+        available: true,
+        ...NO_DEV_PORT,
+      },
     ])
   })
 })
@@ -446,5 +477,41 @@ describe('a run-command change in a folder two projects show', () => {
       [unitOf('p1', MOBILE.id), COMMANDS],
       [STANDALONE, COMMANDS],
     ])
+  })
+})
+
+describe('a dev port', () => {
+  it('saves the port alone and answers with it and the next free one', async () => {
+    const { shell, saved, devPorts } = build()
+    const main = shell(1, { kind: 'main' })
+    const answer = await call('run:configure', eventFrom(main), {
+      projectId: 'p1',
+      devPort: 32_000,
+    })
+    expect(saved).toEqual([])
+    expect(devPorts).toEqual([['p1', 32_000]])
+    expect(answer).toMatchObject({ devPort: 32_000, devPortSuggestion: 32_005 })
+    expect(answer).not.toHaveProperty('devPortRefused')
+  })
+
+  it('names the project holding a taken port, and saves nothing else from that request', async () => {
+    const { shell, saved } = build()
+    const main = shell(1, { kind: 'main' })
+    const refused = await call('run:configure', eventFrom(main), {
+      projectId: 'p2',
+      commands: COMMANDS,
+      devPort: 30_100,
+    })
+    expect(refused).toMatchObject({
+      devPortRefused: { reason: 'taken', port: 30_100, project: 'TPA' },
+      commands: null,
+    })
+    expect(saved).toEqual([])
+  })
+
+  it('refuses a request that changes nothing', async () => {
+    const { shell } = build()
+    const main = shell(1, { kind: 'main' })
+    await expect(call('run:configure', eventFrom(main), { projectId: 'p1' })).rejects.toThrow()
   })
 })

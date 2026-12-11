@@ -168,6 +168,8 @@ export async function serveEngine(
       },
       sharing: (id, repo) => runtime.unitsSharing(id, repo),
       live: (id, repo) => runtime.unitLive(id, repo),
+      setDevPort: (id, repo, port) => runtime.setDevPort(id, port, repo),
+      suggestDevPort: () => runtime.suggestDevPort(),
       detect: detectScripts,
       platform: process.platform,
     },
