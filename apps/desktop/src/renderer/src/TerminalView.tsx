@@ -125,12 +125,13 @@ export function TerminalView(props: TerminalViewProps): React.JSX.Element {
   const scope = terminal.scope
   const owner = terminalOwner(terminal)
   const id = terminal.id
+  const repo = terminal.scope === 'project' ? terminal.repo : undefined
 
   useEffect(() => {
     const element = host.current
     if (element === null) return
 
-    const ref = terminalRefFrom(scope, owner, id)
+    const ref = terminalRefFrom(scope, owner, id, repo)
 
     const style = getComputedStyle(document.documentElement)
     const term = new Terminal({
@@ -360,7 +361,7 @@ export function TerminalView(props: TerminalViewProps): React.JSX.Element {
       }
       term.dispose()
     }
-  }, [scope, owner, id])
+  }, [scope, owner, id, repo])
 
   const surface = props.surface
   return surface === undefined ? (

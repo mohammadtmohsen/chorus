@@ -27,7 +27,7 @@ export function sameTerminal(a: TerminalRefShape, b: TerminalRefShape): boolean 
     case 'session':
       return b.scope === 'session' && a.conversationId === b.conversationId
     case 'project':
-      return b.scope === 'project' && a.projectId === b.projectId
+      return b.scope === 'project' && a.projectId === b.projectId && a.repo === b.repo
     case 'shell':
       return b.scope === 'shell' && a.projectId === b.projectId
   }
@@ -36,7 +36,8 @@ export function sameTerminal(a: TerminalRefShape, b: TerminalRefShape): boolean 
 export function terminalRefFrom(
   scope: TerminalRefShape['scope'],
   owner: string,
-  id: string
+  id: string,
+  repo?: string
 ): TerminalRefShape {
   switch (scope) {
     case 'global':
@@ -44,7 +45,7 @@ export function terminalRefFrom(
     case 'session':
       return { scope, conversationId: owner, id }
     case 'project':
-      return { scope, projectId: owner, id: 'run' }
+      return { scope, projectId: owner, id: 'run', ...(repo === undefined ? {} : { repo }) }
     case 'shell':
       return { scope, projectId: owner, id }
   }

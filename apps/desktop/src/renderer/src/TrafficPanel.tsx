@@ -77,6 +77,7 @@ export const FAILURE_KEYS: Record<TrafficFailure, string> = {
   'ownership-unknown': 'traffic.ownershipUnknown',
   unresolved: 'traffic.unresolved',
   'invalid-host': 'traffic.hostInvalid',
+  'owned-elsewhere': 'traffic.ownedElsewhere',
 }
 
 export const RUN_FAILURE_KEYS: Record<RunFailureShape, string> = {
@@ -91,6 +92,7 @@ export const RUN_FAILURE_KEYS: Record<RunFailureShape, string> = {
   'spawn-failed': 'run.failedSpawn',
   cancelled: 'run.failedCancelled',
   'stop-incomplete': 'run.failedStopIncomplete',
+  'owned-elsewhere': 'run.failedOwnedElsewhere',
 }
 
 export function runBusy(run: RunState | null): boolean {

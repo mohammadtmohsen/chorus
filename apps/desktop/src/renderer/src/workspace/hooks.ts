@@ -364,7 +364,7 @@ export function useProjectRun(projectId: string | null): RunState | null {
     let mounted = true
     let pushed = false
     const stop = window.chorus.onRun((push) => {
-      if (push.projectId !== projectId) return
+      if (push.projectId !== projectId || push.repo !== undefined) return
       pushed = true
       setRun({ projectId, state: push })
     })

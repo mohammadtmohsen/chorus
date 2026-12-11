@@ -988,3 +988,59 @@ describe('saved run commands', () => {
     expect(after.setRunCommands(before.id, saved).runCommands).toEqual(saved)
   })
 })
+
+describe('settings read and written by folder', () => {
+  const COMMANDS = {
+    version: 1 as const,
+    defaultId: 'dev',
+    commands: [{ id: 'dev', label: 'dev', command: 'npm run dev' }],
+  }
+
+  it('answers defaults for a folder with none, and what a project wrote to its own folder', () => {
+    const store = sensitive()
+    expect(store.folderSettings({ host: LOCAL_HOST, key: '/tpa/mobile' })).toEqual({
+      trafficOrigin: null,
+      trafficEnvVar: null,
+      trafficPort: null,
+      trafficAccess: 'lan',
+      runCommands: null,
+    })
+    const mobile = add(store, '/tpa/mobile')
+    store.setTrafficConfig(mobile.id, {
+      trafficOrigin: 'http://10.0.0.5:8080',
+      trafficPort: 30_100,
+    })
+    expect(store.folderSettings({ host: LOCAL_HOST, key: '/tpa/mobile' })).toMatchObject({
+      trafficOrigin: 'http://10.0.0.5:8080',
+      trafficPort: 30_100,
+    })
+  })
+
+  it('writes a child folder’s run commands and Traffic, which a project at that folder then reads', () => {
+    const store = sensitive()
+    const folder = { host: LOCAL_HOST, key: '/tpa/web', root: '/tpa/web' }
+    store.setFolderRunCommands(folder, COMMANDS)
+    expect(
+      store.setFolderTrafficConfig(folder, {
+        trafficOrigin: 'http://localhost:3000',
+        trafficPort: 30_101,
+      })
+    ).toMatchObject({
+      runCommands: COMMANDS,
+      trafficOrigin: 'http://localhost:3000',
+      trafficPort: 30_101,
+    })
+    const web = add(store, '/tpa/web')
+    expect(store.get(web.id)).toMatchObject({ runCommands: COMMANDS, trafficPort: 30_101 })
+  })
+
+  it('refuses a folder a port another project holds, and allocates around it', () => {
+    const store = sensitive()
+    const one = add(store, '/code/one')
+    store.setTrafficConfig(one.id, { trafficPort: 30_100 })
+    const folder = { host: LOCAL_HOST, key: '/tpa/web', root: '/tpa/web' }
+    expect(() => store.setFolderTrafficConfig(folder, { trafficPort: 30_100 })).toThrow()
+    expect(store.folderSettings(folder).trafficPort).toBeNull()
+    expect(store.nextFolderTrafficPort(30_100)).toBe(30_101)
+  })
+})

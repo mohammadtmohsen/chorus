@@ -114,6 +114,18 @@ describe('terminalRefFrom', () => {
       expect(terminalRefFrom(ref.scope, terminalOwner(ref), ref.id)).toEqual(ref)
     }
   })
+
+  it('keeps a child repository’s run apart from the project’s own', () => {
+    const child: TerminalRefShape = {
+      scope: 'project',
+      projectId: 'p1',
+      id: 'run',
+      repo: '/p1/mobile',
+    }
+    expect(terminalRefFrom('project', 'p1', 'run', '/p1/mobile')).toEqual(child)
+    expect(sameTerminal(child, P1)).toBe(false)
+    expect(sameTerminal(child, { ...child })).toBe(true)
+  })
 })
 
 describe('shouldApply', () => {

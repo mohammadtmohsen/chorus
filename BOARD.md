@@ -30,6 +30,56 @@ Nothing here can be finished by me alone.
 
 ## Open
 
+### C-076 · Two first starts at once can be offered the same Traffic port
+
+**Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3b.1, and confirmed by
+claude in the source; older than that phase. A capture with no saved port asks
+`nextTrafficPort` (`packages/event-store/src/projects.ts:1012`) for the first port no
+row reserves, binds it asynchronously
+(`apps/desktop/src/main/project-traffic.ts:782`), and only then saves it (`:800`).
+Two projects starting together — and, from Phase 3d, two repositories of one
+project — read the same free port before either saves it.
+
+**Why it matters.** One of them fails with "port in use" while the next port is
+free, and a retry is what fixes it, which reads as flakiness.
+
+**Done when** an allocation is held from the moment it is offered until the bind
+either saves it or fails and gives it back, leaving explicitly configured ports as
+they are, with a test that starts two captures together.
+
+### C-075 · Choosing the device logcat as a Traffic source never starts `adb`
+
+**Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3b.1, and confirmed by
+claude in the source; older than that phase. The panel's source picker goes through
+`traffic:selectSource`, which calls the registry directly
+(`apps/desktop/src/main/traffic-ipc.ts:212`). The runtime method that also starts
+and stops `adb` (`selectTrafficSource`, `apps/desktop/src/main/runtime.ts:7014`) has
+no production caller. A failed `source-busy` choice is also not cleared by a later
+successful one.
+
+**Why it matters.** Selecting logcat records the choice and shows it, but no device
+lines arrive, with nothing on screen to say why.
+
+**Done when** source selection goes through the runtime with the full project and
+repository identity, `adb` starts and stops with the choice, and a retry after
+`source-busy` clears the failure, with a test through the IPC path.
+
+### C-074 · A project closed while capturing stays in Traffic's live list
+
+**Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3b.1, and confirmed by
+claude in the source; older than that phase. The live list
+(`apps/desktop/src/main/traffic-ipc.ts:419`) adds a project on a state push with
+`capturing: true` and removes it only on one with `capturing: false`. Closing a
+project disposes its capture
+(`apps/desktop/src/main/runtime.ts:3738`, `project-traffic.ts:571`) without one, so
+a project closed mid-capture keeps its live marker.
+
+**Why it matters.** Every window goes on showing that project as recording after it
+is closed, until some later state push for it says otherwise.
+
+**Done when** disposal tells the live list, or the list is derived from the entries
+recording now, with a test that closes a capturing project.
+
 ### C-073 · The review diff cache can pair an old file's bytes with a new commit
 
 **Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3a.2, and confirmed by

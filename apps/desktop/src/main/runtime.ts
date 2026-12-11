@@ -69,12 +69,14 @@ import { editorApprovalRequest } from './editor-preview.js'
 import type { WorkbenchPlace } from './project-root.js'
 import {
   AppNoteStore,
+  canonicalKey,
   ConversationNoteStore,
   EventStore,
   FORWARDED_PAGE,
   KeptNoteStore,
   LOCAL_HOST,
   openSqlite,
+  platformCaseSensitivity,
   ProjectStore,
   ReviewMarksStore,
   type AppNote,
@@ -83,6 +85,7 @@ import {
   type ConversationTitleState,
   type KeptNote,
   type LiveState,
+  type RepoFolder,
   type RunCommands,
   type SqliteHandle,
   type StoredEvent,
@@ -174,7 +177,8 @@ import {
   type ProjectTrafficState,
 } from './project-traffic.js'
 import { LineCarries } from './log-lines.js'
-import { ProjectRunner, runAvailable } from './project-run.js'
+import { ProjectRunner, runAvailable, type RunProject } from './project-run.js'
+import { FolderLeases, unitKey, type ProjectRepos } from './project-repos.js'
 import { projectReader } from './project-read.js'
 import type { ConsoleReadRequest, ConsoleRunRequest } from './browser-console.js'
 import { resolveShell } from './shell.js'
@@ -1128,6 +1132,8 @@ export class ChorusRuntime {
   })
   private readonly traffic: ProjectTrafficRegistry
   private readonly runner: ProjectRunner
+  private readonly leases = new FolderLeases()
+  private repos: Pick<ProjectRepos, 'resolve'> | null = null
   private browserConsoles: ProjectConsoles | null = null
   /**
    * Partial lines, one per terminal — see `LineCarries`.
@@ -1259,19 +1265,30 @@ export class ChorusRuntime {
       this.followHandoffs(events)
     })
     this.traffic = new ProjectTrafficRegistry({
-      config: (projectId) => this.projectTrafficConfig(projectId),
-      nextPort: (projectId) => this.projects.nextTrafficPort(projectId),
-      remember: (projectId, config) => {
-        this.projects.setTrafficConfig(projectId, {
+      config: (projectId, repo) => this.projectTrafficConfig(projectId, repo),
+      nextPort: (projectId, repo) =>
+        repo === undefined
+          ? this.projects.nextTrafficPort(projectId)
+          : this.projects.nextFolderTrafficPort(),
+      remember: (projectId, repo, config) => {
+        const input = {
           trafficOrigin: config.origin,
           trafficPort: config.port,
           trafficAccess: config.access,
           trafficEnvVar: config.envVar,
-        })
+        }
+        if (repo === undefined) {
+          this.projects.setTrafficConfig(projectId, input)
+          return
+        }
+        const folder = this.repoFolder(projectId, repo)
+        if (folder === null) throw new Error('That repository is not part of this project')
+        this.projects.setFolderTrafficConfig(folder, input)
       },
       address: () => lanAddress(),
       wantsReady: (projectId) => this.ownsLocalSurface(projectId),
       localProject: (projectId) => this.projects.get(projectId)?.host === LOCAL_HOST,
+      lease: this.leaseFor('traffic'),
     })
     this.logcat.subscribe((line) => {
       this.traffic.routeLogcatLine(line)
@@ -1285,7 +1302,8 @@ export class ChorusRuntime {
       this.traffic.setForwarded((port) => this.adbReverse.forwarded(port))
     })
     this.runner = new ProjectRunner({
-      project: (projectId) => this.projects.get(projectId),
+      project: (projectId, repo) => this.runProject(projectId, repo),
+      lease: this.leaseFor('run'),
       traffic: this.traffic,
       terminals: this.terminals,
       shell: () => resolveShell(process.env, process.platform),
@@ -1317,7 +1335,72 @@ export class ChorusRuntime {
     })
   }
 
-  private projectTrafficConfig(projectId: string): ProjectTrafficConfig | null {
+  useRepos(repos: Pick<ProjectRepos, 'resolve'>): void {
+    this.repos = repos
+  }
+
+  runProject(projectId: string, repo: string | undefined): RunProject | null {
+    const project = this.projects.get(projectId)
+    if (project === null || repo === undefined) return project
+    const folder = this.repoFolder(projectId, repo)
+    if (folder === null) return null
+    const settings = this.projects.folderSettings(folder)
+    return {
+      host: project.host,
+      canonicalRoot: folder.root,
+      runCommands: settings.runCommands,
+      trafficOrigin: settings.trafficOrigin,
+      trafficEnvVar: settings.trafficEnvVar,
+    }
+  }
+
+  private repoFolder(projectId: string, repo: string): RepoFolder | null {
+    const project = this.projects.get(projectId)
+    const resolved = this.repos?.resolve(projectId, repo)
+    if (project === null || resolved?.kind !== 'repo' || resolved.atRoot) return null
+    return { host: project.host, key: resolved.repo.id, root: resolved.repo.root }
+  }
+
+  private leaseFor(holder: 'run' | 'traffic'): {
+    readonly acquire: (projectId: string, repo: string | undefined) => boolean
+    readonly release: (projectId: string, repo: string | undefined) => void
+  } {
+    const holderOf = (projectId: string, repo: string | undefined): string =>
+      `${holder}\u0000${unitKey(projectId, repo)}`
+    return {
+      acquire: (projectId, repo) => {
+        const project = this.projects.get(projectId)
+        if (project === null) return false
+        const key =
+          repo === undefined
+            ? canonicalKey(project.canonicalRoot, platformCaseSensitivity())
+            : this.repoFolder(projectId, repo)?.key
+        return (
+          key !== undefined &&
+          this.leases.acquire(`${project.host}\u0000${key}`, projectId, holderOf(projectId, repo))
+        )
+      },
+      release: (projectId, repo) => {
+        this.leases.release(projectId, holderOf(projectId, repo))
+      },
+    }
+  }
+
+  private projectTrafficConfig(
+    projectId: string,
+    repo: string | undefined
+  ): ProjectTrafficConfig | null {
+    if (repo !== undefined) {
+      const folder = this.repoFolder(projectId, repo)
+      if (folder === null) return null
+      const settings = this.projects.folderSettings(folder)
+      return {
+        origin: settings.trafficOrigin,
+        port: settings.trafficPort,
+        access: settings.trafficAccess,
+        envVar: settings.trafficEnvVar,
+      }
+    }
     const project = this.projects.get(projectId)
     if (project === null) return null
     return {
@@ -4467,15 +4550,7 @@ export class ChorusRuntime {
     }
     const runs = this.projects
       .list()
-      .filter((project) => {
-        const state = this.runner.snapshot(project.id)
-        return (
-          state.process.kind === 'running' ||
-          state.process.kind === 'starting' ||
-          state.process.kind === 'stopping' ||
-          state.cleanupPending
-        )
-      })
+      .filter((project) => this.runner.busy(project.id))
       .map((project) => project.id)
     const starting =
       this.startupWork.size +
@@ -6918,8 +6993,14 @@ export class ChorusRuntime {
     return this.runner
   }
 
-  setRunCommands(projectId: string, commands: RunCommands | null): void {
-    this.projects.setRunCommands(projectId, commands)
+  setRunCommands(projectId: string, commands: RunCommands | null, repo?: string): void {
+    if (repo === undefined) {
+      this.projects.setRunCommands(projectId, commands)
+      return
+    }
+    const folder = this.repoFolder(projectId, repo)
+    if (folder === null) throw new Error('That repository is not part of this project')
+    this.projects.setFolderRunCommands(folder, commands)
   }
 
   /**

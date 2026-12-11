@@ -10,6 +10,7 @@ import {
   type RunState,
 } from '../shared/run-ipc.js'
 import { runAvailable, type ProjectRunner, type RunProject } from './project-run.js'
+import type { ProjectRepos } from './project-repos.js'
 import type { DetectedScripts } from './project-scripts.js'
 import type { ShellRole } from './traffic-ipc.js'
 
@@ -18,9 +19,14 @@ export interface RunIpcDeps {
     ProjectRunner,
     'run' | 'restart' | 'stop' | 'stopRecording' | 'snapshot' | 'subscribe'
   >
-  readonly project: (projectId: string) => RunProject | null
+  readonly project: (projectId: string, repo: string | undefined) => RunProject | null
+  readonly repos: Pick<ProjectRepos, 'resolveOpen'>
   readonly isAdopted: (projectId: string) => boolean
-  readonly setCommands: (projectId: string, commands: RunCommandsShape | null) => void
+  readonly setCommands: (
+    projectId: string,
+    repo: string | undefined,
+    commands: RunCommandsShape | null
+  ) => void
   readonly detect: (root: string) => Promise<DetectedScripts>
   readonly platform: NodeJS.Platform
 }
@@ -40,7 +46,7 @@ export class RunIpc {
     this.deps = deps
     for (const channel of RUN_CHANNELS) this.register(channel)
     this.unsubscribe = deps.runner.subscribe((change) => {
-      this.announce(change.projectId)
+      this.announce(change.projectId, change.repo)
     })
   }
 
@@ -73,41 +79,49 @@ export class RunIpc {
     })
   }
 
-  private handle(
+  private async handle(
     channel: RunChannel,
     event: ShellRequest,
     request: RunRequest<RunChannel>
-  ): unknown {
+  ): Promise<unknown> {
     const role = this.role(event)
     if (role === null) throw new Error('Run is not available to this document')
     const projectId = request.projectId
     if (!this.mayInspect(role, projectId)) {
       throw new Error('That project is not this shell’s to run')
     }
+    const repo = await this.repoOf(projectId, request.repo)
     const runner = this.deps.runner
 
     switch (channel) {
       case 'run:state':
-        return this.stateOf(projectId)
+        return this.stateOf(projectId, repo)
       case 'run:detect':
-        return this.detect(projectId)
+        return this.detect(projectId, repo)
       case 'run:configure':
-        this.deps.setCommands(projectId, (request as RunRequest<'run:configure'>).commands)
-        this.announce(projectId)
-        return this.stateOf(projectId)
+        this.deps.setCommands(projectId, repo, (request as RunRequest<'run:configure'>).commands)
+        this.announce(projectId, repo)
+        return this.stateOf(projectId, repo)
       case 'run:start':
-        return runner.run(projectId, (request as RunRequest<'run:start'>).commandId)
+        return runner.run(projectId, (request as RunRequest<'run:start'>).commandId, repo)
       case 'run:restart':
-        return runner.restart(projectId)
+        return runner.restart(projectId, repo)
       case 'run:stop':
-        return runner.stop(projectId)
+        return runner.stop(projectId, repo)
       case 'run:stopRecording':
-        return runner.stopRecording(projectId)
+        return runner.stopRecording(projectId, repo)
     }
   }
 
-  private detect(projectId: string): Promise<DetectedScripts> {
-    const project = this.deps.project(projectId)
+  private async repoOf(projectId: string, asked: string | undefined): Promise<string | undefined> {
+    if (asked === undefined) return undefined
+    const resolved = await this.deps.repos.resolveOpen(projectId, asked)
+    if (resolved.kind !== 'repo') throw new Error('That repository is not part of this project')
+    return resolved.atRoot ? undefined : resolved.repo.id
+  }
+
+  private detect(projectId: string, repo: string | undefined): Promise<DetectedScripts> {
+    const project = this.deps.project(projectId, repo)
     if (project === null || !this.available(project)) {
       return Promise.reject(new Error('Run is for local projects on macOS and Linux'))
     }
@@ -118,17 +132,21 @@ export class RunIpc {
     return runAvailable(project, this.deps.platform)
   }
 
-  private stateOf(projectId: string): RunState {
-    const project = this.deps.project(projectId)
+  private stateOf(projectId: string, repo: string | undefined): RunState {
+    const project = this.deps.project(projectId, repo)
     return {
-      ...this.deps.runner.snapshot(projectId),
+      ...this.deps.runner.snapshot(projectId, repo),
       commands: project?.runCommands ?? null,
       available: project !== null && this.available(project),
     }
   }
 
-  private announce(projectId: string): void {
-    const push: RunPush = { projectId, ...this.stateOf(projectId) }
+  private announce(projectId: string, repo: string | undefined): void {
+    const push: RunPush = {
+      projectId,
+      ...(repo === undefined ? {} : { repo }),
+      ...this.stateOf(projectId, repo),
+    }
     for (const shell of this.shells.values()) {
       if (shell.webContents.isGone() || !this.mayInspect(shell.role, projectId)) continue
       shell.webContents.send(RUN_PUSH_CHANNEL, push)

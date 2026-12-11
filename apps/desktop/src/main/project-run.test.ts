@@ -31,6 +31,8 @@ const COMMANDS: RunCommands = { version: 1, defaultId: DEV_CLEAN.id, commands: [
 const scriptFor = (command: string): string =>
   `set +m; export ${VARIABLE}='${REDIRECT}'; ${command}`
 
+const portFor = (repo: string | undefined): number => (repo === undefined ? 30_100 : 30_101)
+
 const project = (over: Partial<RunProject> = {}): RunProject => ({
   host: LOCAL_HOST,
   canonicalRoot: '/repo/p1',
@@ -66,6 +68,7 @@ const STUBBORN: Behaviour = { interrupted: 'nothing', fatal: 'nothing', failure:
 
 interface Group {
   readonly projectId: string
+  readonly repo: string | undefined
   readonly generation: number
   alive: boolean
   leader: boolean
@@ -78,9 +81,10 @@ class FakeProcesses {
   behaviour: Behaviour = { interrupted: 'all', fatal: 'SIGTERM', failure: null }
   leaderExit: (group: Group, code: number) => void = () => undefined
 
-  spawn(pid: number, projectId: string, generation: number): void {
+  spawn(pid: number, projectId: string, generation: number, repo?: string): void {
     this.groups.set(pid, {
       projectId,
+      repo,
       generation,
       alive: true,
       leader: true,
@@ -152,14 +156,16 @@ class FakeTerminals {
     const pid = this.pid
     this.pid += 1
     this.launches.push({ ref, spec, pid })
-    this.processes.spawn(pid, ref.projectId, spec.generation)
+    this.processes.spawn(pid, ref.projectId, spec.generation, ref.repo)
     if (this.early !== null) this.processes.end(this.processes.group(pid), this.early)
     return { kind: 'launched', pid }
   }
 
   interrupt(ref: ProjectTerminalRef, generation: number): boolean {
     this.interrupts.push([ref.projectId, generation])
-    const launched = this.launches.findLast((each) => each.ref.projectId === ref.projectId)
+    const launched = this.launches.findLast(
+      (each) => each.ref.projectId === ref.projectId && each.ref.repo === ref.repo
+    )
     if (launched?.spec.generation !== generation) return false
     return this.processes.interrupt(launched.pid)
   }
@@ -175,8 +181,13 @@ class FakeTerminals {
     this.disposed.push(ref)
   }
 
-  exit(projectId: string, generation: number, code: number): void {
-    const ref: TerminalRef = { scope: 'project', projectId, id: 'run' }
+  exit(projectId: string, generation: number, code: number, repo?: string): void {
+    const ref: TerminalRef = {
+      scope: 'project',
+      projectId,
+      id: 'run',
+      ...(repo === undefined ? {} : { repo }),
+    }
     for (const listener of this.taps) listener(ref, { kind: 'exit', code }, generation)
   }
 }
@@ -194,14 +205,15 @@ class FakeTraffic {
 
   constructor(private readonly events: string[]) {}
 
-  state(projectId: string): ProjectTrafficState | null {
-    const capturing = this.recording.has(projectId)
-    return trafficState({ capturing, port: capturing ? 30_100 : null, envVar: this.envVar })
+  state(projectId: string, repo?: string): ProjectTrafficState | null {
+    const capturing = this.recording.has(unitOf(projectId, repo))
+    return trafficState({ capturing, port: capturing ? portFor(repo) : null, envVar: this.envVar })
   }
 
-  async start(projectId: string): Promise<ProjectTrafficState> {
+  async start(projectId: string, repo?: string): Promise<ProjectTrafficState> {
+    const unit = unitOf(projectId, repo)
     this.starts += 1
-    this.events.push(`start ${projectId}`)
+    this.events.push(`start ${unit}`)
     if (this.hold) {
       await new Promise<void>((resolve) => {
         this.held.push(resolve)
@@ -209,20 +221,21 @@ class FakeTraffic {
     }
     if (this.outcome === 'throws') throw new Error('listen EADDRINUSE')
     if (this.outcome === 'refused') return trafficState({ failure: 'in-use', envVar: this.envVar })
-    this.recording.add(projectId)
-    const port = this.outcome === 'no-port' ? null : 30_100
+    this.recording.add(unit)
+    const port = this.outcome === 'no-port' ? null : portFor(repo)
     return trafficState({ capturing: true, port, envVar: this.envVar })
   }
 
-  async stop(projectId: string): Promise<ProjectTrafficState> {
+  async stop(projectId: string, repo?: string): Promise<ProjectTrafficState> {
+    const unit = unitOf(projectId, repo)
     this.stops += 1
     if (this.holdStops) {
       await new Promise<void>((resolve) => {
         this.heldStops.push(resolve)
       })
     }
-    this.events.push(`stop ${projectId}`)
-    this.recording.delete(projectId)
+    this.events.push(`stop ${unit}`)
+    this.recording.delete(unit)
     return trafficState({ envVar: this.envVar })
   }
 
@@ -245,7 +258,12 @@ interface Harness {
   readonly changes: RunChange[]
   readonly events: string[]
   readonly warnings: (Record<string, unknown> | undefined)[]
+  readonly refused: Set<string>
+  readonly released: string[]
 }
+
+const unitOf = (projectId: string, repo: string | undefined): string =>
+  repo === undefined ? projectId : `${projectId} ${repo}`
 
 interface Options {
   readonly platform?: NodeJS.Platform
@@ -262,12 +280,20 @@ function build(options: Options = {}): Harness {
   const terminals = new FakeTerminals(processes, events)
   const traffic = new FakeTraffic(events)
   processes.leaderExit = (group, code) => {
-    terminals.exit(group.projectId, group.generation, code)
+    terminals.exit(group.projectId, group.generation, code, group.repo)
   }
   const changes: RunChange[] = []
   const warnings: (Record<string, unknown> | undefined)[] = []
+  const refused = new Set<string>()
+  const released: string[] = []
   const runner = new ProjectRunner({
-    project: (projectId) => projects.get(projectId) ?? null,
+    project: (projectId, repo) => projects.get(unitOf(projectId, repo)) ?? null,
+    lease: {
+      acquire: (projectId, repo) => !refused.has(unitOf(projectId, repo)),
+      release: (projectId, repo) => {
+        released.push(unitOf(projectId, repo))
+      },
+    },
     traffic,
     terminals,
     shell: () => ({ file: options.shell ?? '/bin/zsh', args: ['-l'] }),
@@ -283,7 +309,18 @@ function build(options: Options = {}): Harness {
     },
   })
   runner.subscribe((change) => changes.push(change))
-  return { runner, projects, processes, terminals, traffic, changes, events, warnings }
+  return {
+    runner,
+    projects,
+    processes,
+    terminals,
+    traffic,
+    changes,
+    events,
+    warnings,
+    refused,
+    released,
+  }
 }
 
 const flush = async (): Promise<void> => {
@@ -1212,5 +1249,85 @@ describe('quitting', () => {
     expect((await runner.run('p1')).process).toEqual({ kind: 'idle' })
     await closing
     expect(traffic.starts).toBe(0)
+  })
+})
+
+describe('a child repository', () => {
+  const MOBILE = project({
+    canonicalRoot: '/repo/p1/mobile',
+    trafficOrigin: null,
+    trafficEnvVar: null,
+  })
+
+  it('runs in its own folder under its own run terminal, beside the project’s own', async () => {
+    const { runner, projects, terminals, changes } = build()
+    projects.set(unitOf('p1', 'mobile'), MOBILE)
+    await runner.run('p1', undefined, 'mobile')
+    expect(terminals.launches[0]?.ref).toEqual({
+      scope: 'project',
+      projectId: 'p1',
+      id: 'run',
+      repo: 'mobile',
+    })
+    expect(terminals.launches[0]?.spec.cwd).toBe('/repo/p1/mobile')
+    expect(runner.state('p1', 'mobile').kind).toBe('running')
+    expect(runner.state('p1').kind).toBe('idle')
+    expect(changes.at(-1)).toMatchObject({ projectId: 'p1', repo: 'mobile' })
+    expect(runner.busy('p1')).toBe(true)
+    expect(runner.busy('p2')).toBe(false)
+    expect((await runner.stop('p1', 'mobile')).process.kind).toBe('exited')
+  })
+
+  it('captures through its own Traffic beside the project’s, and stops only its own', async () => {
+    const { runner, projects, terminals, traffic, events } = build()
+    projects.set(unitOf('p1', 'mobile'), project({ canonicalRoot: '/repo/p1/mobile' }))
+    await runner.run('p1')
+    await runner.run('p1', undefined, 'mobile')
+    expect(events).toEqual([
+      'start p1',
+      'launch p1',
+      `start ${unitOf('p1', 'mobile')}`,
+      'launch p1',
+    ])
+    expect(terminals.launches[0]?.spec.env[VARIABLE]).toBe(REDIRECT)
+    expect(terminals.launches[1]?.spec.env[VARIABLE]).toBe('http://127.0.0.1:30101')
+    expect(runner.state('p1', 'mobile').kind).toBe('running')
+    expect((await runner.stop('p1', 'mobile')).process.kind).toBe('exited')
+    expect([...traffic.recording]).toEqual(['p1'])
+    expect(runner.state('p1').kind).toBe('running')
+  })
+
+  it('refuses a run whose folder another project holds, and starts nothing', async () => {
+    const { runner, refused, terminals, traffic } = build()
+    refused.add('p1')
+    expect((await runner.run('p1')).process).toMatchObject({
+      kind: 'failed',
+      reason: 'owned-elsewhere',
+    })
+    expect(terminals.launches).toEqual([])
+    expect(traffic.starts).toBe(0)
+  })
+
+  it('gives the folder back once the run has stopped', async () => {
+    const { runner, released } = build()
+    await runner.run('p1')
+    expect(released).toEqual([])
+    await runner.stop('p1')
+    expect(released).toContain('p1')
+  })
+
+  it('tears down every repository’s run when the project goes', async () => {
+    const { runner, projects, terminals } = build()
+    projects.set(unitOf('p1', 'mobile'), MOBILE)
+    await runner.run('p1')
+    await runner.run('p1', undefined, 'mobile')
+    await runner.dispose('p1')
+    expect(terminals.disposed).toEqual(
+      expect.arrayContaining([
+        { scope: 'project', projectId: 'p1', id: 'run' },
+        { scope: 'project', projectId: 'p1', id: 'run', repo: 'mobile' },
+      ])
+    )
+    expect(runner.busy('p1')).toBe(false)
   })
 })

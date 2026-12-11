@@ -416,7 +416,12 @@ export type IdeSnapshotResult = z.infer<typeof IdeSnapshotResult>
 export const TerminalRefShape = z.discriminatedUnion('scope', [
   z.object({ scope: z.literal('global'), id: z.string() }),
   z.object({ scope: z.literal('session'), conversationId: z.string(), id: z.string() }),
-  z.object({ scope: z.literal('project'), projectId: z.string(), id: z.literal('run') }),
+  z.object({
+    scope: z.literal('project'),
+    projectId: z.string(),
+    id: z.literal('run'),
+    repo: z.string().min(1).optional(),
+  }),
   z.object({ scope: z.literal('shell'), projectId: z.string(), id: z.string() }),
 ])
 export type TerminalRefShape = z.infer<typeof TerminalRefShape>
@@ -442,7 +447,7 @@ export const terminalRefKey = (ref: TerminalRefShape): string => {
     case 'session':
       return `session:${ref.conversationId}:${ref.id}`
     case 'project':
-      return `project:${ref.projectId}:${ref.id}`
+      return `project:${ref.projectId}:${ref.id}${ref.repo === undefined ? '' : `:${ref.repo}`}`
     case 'shell':
       return `shell:${ref.projectId}:${ref.id}`
   }

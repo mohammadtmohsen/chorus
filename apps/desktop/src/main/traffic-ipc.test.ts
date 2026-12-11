@@ -87,6 +87,7 @@ function build(registry: unknown): {
   const ipc = new TrafficIpc(
     {
       registry: registry as never,
+      repos: { resolveOpen: () => Promise.resolve({ kind: 'unknown-repo' as const }) },
       isAdopted: () => true,
       legacy: () => legacy,
       decideLegacy: () => undefined,
@@ -418,6 +419,7 @@ describe('manual capture beside a managed run', () => {
     const ipc = new TrafficIpc(
       {
         registry: registry as never,
+        repos: { resolveOpen: () => Promise.resolve({ kind: 'unknown-repo' as const }) },
         isAdopted: () => true,
         legacy: () => legacy,
         decideLegacy: () => undefined,
@@ -445,5 +447,57 @@ describe('manual capture beside a managed run', () => {
     await expect(call('traffic:stop', event, { projectId: PROJECT })).rejects.toThrow(
       'running command'
     )
+  })
+})
+
+describe('a snapshot asked for', () => {
+  it('answers only the caller’s own live subscription to that project', async () => {
+    const { event } = stubRegistry()
+    const subscriptionId = await attach(event, PROJECT)
+    await expect(
+      call('traffic:snapshot', event, { projectId: PROJECT, subscriptionId, seq: 0 })
+    ).resolves.toMatchObject({ captureId: CAPTURE, complete: true })
+    await expect(
+      call('traffic:snapshot', event, { projectId: PROJECT, subscriptionId: 'stale', seq: 0 })
+    ).rejects.toThrow()
+  })
+})
+
+describe('a body read that outlives its subscription', () => {
+  it('answers not-found when the panel attaches again while the body is decoding', async () => {
+    let started = false
+    let decoded: () => void = () => undefined
+    const bodyPage = vi.fn()
+    const { event } = build({
+      subscribe: () => () => undefined,
+      open: () => ({ captureId: CAPTURE, seq: 0, rows: [] }),
+      journal: () => ({ captureId: CAPTURE, seq: 0, rows: [] }),
+      state: () => state,
+      decodedReady: () => {
+        started = true
+        return new Promise<void>((resolve) => {
+          decoded = resolve
+        })
+      },
+      bodyPage,
+    })
+    const subscriptionId = await attach(event, PROJECT)
+    const reading = call('traffic:readBody', event, {
+      projectId: PROJECT,
+      captureId: CAPTURE,
+      requestId: 'r1',
+      subscriptionId,
+      side: 'response',
+      representation: 'decoded',
+      offset: 0,
+      length: 16,
+    })
+    await vi.waitFor(() => {
+      expect(started).toBe(true)
+    })
+    await attach(event, PROJECT)
+    decoded()
+    await expect(reading).resolves.toMatchObject({ kind: 'not-found' })
+    expect(bodyPage).not.toHaveBeenCalled()
   })
 })

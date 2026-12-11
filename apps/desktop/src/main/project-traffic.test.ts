@@ -389,7 +389,7 @@ const remembering = (origin: number): ProjectTrafficRegistry => {
   return new ProjectTrafficRegistry({
     config: () => saved,
     nextPort: () => 0,
-    remember: (_projectId, config) => {
+    remember: (_projectId, _repo, config) => {
       saved = config
     },
     address: () => '127.0.0.1',
@@ -480,7 +480,7 @@ const rememberingOnLan = (origin: number, address: string | null): ProjectTraffi
   return new ProjectTrafficRegistry({
     config: () => saved,
     nextPort: () => 0,
-    remember: (_projectId, config) => {
+    remember: (_projectId, _repo, config) => {
       saved = config
     },
     address: () => address,
@@ -512,7 +512,7 @@ const forwarding = (
   const registry = new ProjectTrafficRegistry({
     config: () => saved,
     nextPort: options.nextPort ?? (() => 0),
-    remember: (_projectId, config) => {
+    remember: (_projectId, _repo, config) => {
       saved = config
     },
     address: () => '127.0.0.1',
@@ -851,5 +851,66 @@ describe('a project that is not on this machine', () => {
     expect(stopped.port).toBeNull()
     expect(terminalEnvOf(stopped)).toBeNull()
     expect(await bindable(started.port ?? 0)).toBe(true)
+  })
+})
+
+describe('a repository inside a project', () => {
+  const MOBILE = '/tpa/mobile'
+
+  const leased = (
+    origin: number,
+    refused: ReadonlySet<string>
+  ): {
+    readonly registry: ProjectTrafficRegistry
+    readonly released: string[]
+    readonly pushes: ProjectTrafficPush[]
+  } => {
+    const released: string[] = []
+    const pushes: ProjectTrafficPush[] = []
+    const registry = new ProjectTrafficRegistry({
+      config: () => ({
+        origin: `http://127.0.0.1:${String(origin)}`,
+        port: null,
+        access: 'loopback',
+        envVar: null,
+      }),
+      nextPort: () => 0,
+      remember: () => undefined,
+      address: () => '127.0.0.1',
+      lease: {
+        acquire: (projectId, repo) => !refused.has(repo ?? projectId),
+        release: (projectId, repo) => {
+          released.push(repo ?? projectId)
+        },
+      },
+    })
+    registry.subscribe((push) => pushes.push(push))
+    return { registry, released, pushes }
+  }
+
+  it('captures a child repository apart from the project’s own, and names it in each push', async () => {
+    const { registry, pushes } = leased(await serving(Buffer.from('ok')), new Set())
+    await registry.start(PROJECT, MOBILE)
+    expect(registry.state(PROJECT, MOBILE)?.capturing).toBe(true)
+    expect(registry.state(PROJECT)).toBeNull()
+    expect(pushes.at(-1)).toMatchObject({ kind: 'state', projectId: PROJECT, repo: MOBILE })
+    await registry.dispose(PROJECT)
+    expect(registry.state(PROJECT, MOBILE)).toBeNull()
+  })
+
+  it('refuses to listen in a folder another project holds', async () => {
+    const { registry } = leased(await serving(Buffer.from('ok')), new Set([PROJECT]))
+    const state = await registry.start(PROJECT)
+    expect(state.failure).toBe('owned-elsewhere')
+    expect(state.port).toBeNull()
+    expect(registry.capturingPorts().size).toBe(0)
+  })
+
+  it('gives the folder back when its listener closes', async () => {
+    const { registry, released } = leased(await serving(Buffer.from('ok')), new Set())
+    await registry.start(PROJECT)
+    expect(released).toEqual([])
+    await registry.stop(PROJECT)
+    expect(released).toEqual([PROJECT])
   })
 })

@@ -8,6 +8,7 @@ import {
   type ProjectTrafficRegistry,
   type ProjectTrafficState,
 } from './project-traffic.js'
+import { unitKey } from './project-repos.js'
 import type { ShellChoice } from './shell.js'
 import type { ProjectTerminalRef, TerminalService } from './terminal.js'
 
@@ -29,6 +30,7 @@ export type RunFailure =
   | 'spawn-failed'
   | 'cancelled'
   | 'stop-incomplete'
+  | 'owned-elsewhere'
 
 export type RunProcess =
   | { readonly kind: 'idle' }
@@ -55,6 +57,7 @@ export interface RunSnapshot {
 
 export interface RunChange extends RunSnapshot {
   readonly projectId: string
+  readonly repo?: string | undefined
 }
 
 export type RunProject = Pick<
@@ -63,7 +66,11 @@ export type RunProject = Pick<
 >
 
 export interface ProjectRunnerDeps {
-  readonly project: (projectId: string) => RunProject | null
+  readonly project: (projectId: string, repo: string | undefined) => RunProject | null
+  readonly lease: {
+    readonly acquire: (projectId: string, repo: string | undefined) => boolean
+    readonly release: (projectId: string, repo: string | undefined) => void
+  }
   readonly traffic: Pick<ProjectTrafficRegistry, 'start' | 'stop' | 'state'>
   readonly terminals: Pick<TerminalService, 'launch' | 'interrupt' | 'tap' | 'dispose'>
   readonly shell: () => ShellChoice
@@ -95,6 +102,7 @@ interface Cleanup {
 
 interface Run {
   readonly projectId: string
+  readonly repo: string | undefined
   readonly token: number
   readonly active: ActiveCommand
   readonly captureTraffic: boolean
@@ -116,6 +124,8 @@ interface Stopping {
 
 interface Entry {
   readonly projectId: string
+  readonly repo: string | undefined
+  readonly key: string
   process: RunProcess
   run: Run | null
   launching: Promise<void> | null
@@ -138,10 +148,11 @@ const EXIT_REPORT_MS = 250
 const NO_DEADLINE = Number.POSITIVE_INFINITY
 const IDLE: RunProcess = { kind: 'idle' }
 
-export const runRef = (projectId: string): ProjectTerminalRef => ({
+export const runRef = (projectId: string, repo?: string): ProjectTerminalRef => ({
   scope: 'project',
   projectId,
   id: 'run',
+  ...(repo === undefined ? {} : { repo }),
 })
 
 export const runAvailable = (
@@ -206,18 +217,14 @@ function chosen(commands: RunCommands | null, commandId: string | undefined): Ac
   return found === undefined ? null : { id: found.id, label: found.label, command: found.command }
 }
 
-function newRun(
-  projectId: string,
-  token: number,
-  active: ActiveCommand,
-  captureTraffic: boolean
-): Run {
+function newRun(entry: Entry, token: number, active: ActiveCommand, captureTraffic: boolean): Run {
   let reportExit: () => void = () => undefined
   const exit = new Promise<void>((resolve) => {
     reportExit = resolve
   })
   return {
-    projectId,
+    projectId: entry.projectId,
+    repo: entry.repo,
     token,
     active,
     captureTraffic,
@@ -247,7 +254,7 @@ export class ProjectRunner {
     this.deps = deps
     this.untap = deps.terminals.tap((ref, event, generation) => {
       if (ref.scope !== 'project' || event.kind !== 'exit') return
-      this.leaderExited(ref.projectId, generation, event.code)
+      this.leaderExited(unitKey(ref.projectId, ref.repo), generation, event.code)
     })
   }
 
@@ -258,28 +265,41 @@ export class ProjectRunner {
     }
   }
 
-  state(projectId: string): RunProcess {
-    return this.entries.get(projectId)?.process ?? IDLE
+  state(projectId: string, repo?: string): RunProcess {
+    return this.entries.get(unitKey(projectId, repo))?.process ?? IDLE
   }
 
-  snapshot(projectId: string): RunSnapshot {
-    const entry = this.entries.get(projectId)
+  snapshot(projectId: string, repo?: string): RunSnapshot {
+    const entry = this.entries.get(unitKey(projectId, repo))
     return entry === undefined ? { process: IDLE, cleanupPending: false } : this.snapshotOf(entry)
+  }
+
+  busy(projectId: string): boolean {
+    return this.entriesOf(projectId).some((entry) => {
+      const { process, cleanupPending } = this.snapshotOf(entry)
+      return (
+        process.kind === 'running' ||
+        process.kind === 'starting' ||
+        process.kind === 'stopping' ||
+        cleanupPending
+      )
+    })
   }
 
   private readonly suspended = new Set<string>()
 
   async suspend(projectId: string): Promise<void> {
     this.suspended.add(projectId)
-    const entry = this.entries.get(projectId)
-    if (entry === undefined) return
-    if (entry.run !== null) entry.run.cancelled = true
-    if (entry.stopping !== null) entry.stopping.relaunch = null
-    const results = await Promise.allSettled([
-      entry.launching,
-      entry.stopping?.done,
-      entry.captures,
-    ])
+    const pending = this.entriesOf(projectId).flatMap((entry) => {
+      if (entry.run !== null) entry.run.cancelled = true
+      if (entry.stopping !== null) entry.stopping.relaunch = null
+      return [
+        entry.launching ?? Promise.resolve(),
+        entry.stopping?.done ?? Promise.resolve(),
+        entry.captures,
+      ]
+    })
+    const results = await Promise.allSettled(pending)
     const errors = results.filter(
       (result): result is PromiseRejectedResult => result.status === 'rejected'
     )
@@ -291,33 +311,35 @@ export class ProjectRunner {
   }
 
   releaseStopped(projectId: string): void {
-    const entry = this.entries.get(projectId)
-    if (entry === undefined) return
-    this.cancelSettle(entry)
-    if (entry.run !== null) {
-      entry.run.gone = true
-      this.supersede(entry.run)
+    for (const entry of this.entriesOf(projectId)) {
+      this.cancelSettle(entry)
+      if (entry.run !== null) {
+        entry.run.gone = true
+        this.supersede(entry.run)
+      }
+      this.clearRun(entry)
+      this.publish(entry, IDLE)
+      entry.disposed = true
+      this.entries.delete(entry.key)
     }
-    entry.run = null
-    this.publish(entry, IDLE)
-    entry.disposed = true
-    this.entries.delete(projectId)
   }
 
   allowProject(projectId: string): void {
     this.suspended.delete(projectId)
   }
 
-  run(projectId: string, commandId?: string): Promise<RunSnapshot> {
-    const entry = this.open(projectId)
-    if (entry === null || this.blocked(entry)) return Promise.resolve(this.snapshot(projectId))
-    const project = this.deps.project(projectId)
+  run(projectId: string, commandId?: string, repo?: string): Promise<RunSnapshot> {
+    const entry = this.open(projectId, repo)
+    if (entry === null || this.blocked(entry)) {
+      return Promise.resolve(this.snapshot(projectId, repo))
+    }
+    const project = this.deps.project(projectId, repo)
     return this.launchWith(entry, project, chosen(project?.runCommands ?? null, commandId))
   }
 
-  restart(projectId: string): Promise<RunSnapshot> {
-    const entry = this.live(projectId)
-    if (entry === null) return Promise.resolve(this.snapshot(projectId))
+  restart(projectId: string, repo?: string): Promise<RunSnapshot> {
+    const entry = this.live(projectId, repo)
+    if (entry === null) return Promise.resolve(this.snapshot(projectId, repo))
     const current = entry.process
     if (current.kind === 'idle' || current.kind === 'starting' || current.kind === 'stopping') {
       return Promise.resolve(this.snapshotOf(entry))
@@ -326,12 +348,12 @@ export class ProjectRunner {
     if (active === null) return Promise.resolve(this.snapshotOf(entry))
     const run = ownedRun(entry)
     if (run !== null) return this.after(entry, this.beginStop(entry, run, active, false))
-    return this.launchWith(entry, this.deps.project(projectId), active)
+    return this.launchWith(entry, this.deps.project(projectId, repo), active)
   }
 
-  stop(projectId: string): Promise<RunSnapshot> {
-    const entry = this.live(projectId)
-    if (entry === null) return Promise.resolve(this.snapshot(projectId))
+  stop(projectId: string, repo?: string): Promise<RunSnapshot> {
+    const entry = this.live(projectId, repo)
+    if (entry === null) return Promise.resolve(this.snapshot(projectId, repo))
     if (entry.process.kind === 'starting') {
       if (entry.run !== null) entry.run.cancelled = true
       return this.after(entry, entry.launching)
@@ -346,32 +368,38 @@ export class ProjectRunner {
     return this.after(entry, this.beginStop(entry, run, null, true))
   }
 
-  async stopRecording(projectId: string): Promise<RunSnapshot> {
-    const entry = this.open(projectId)
-    if (entry === null) return this.snapshot(projectId)
+  async stopRecording(projectId: string, repo?: string): Promise<RunSnapshot> {
+    const entry = this.open(projectId, repo)
+    if (entry === null) return this.snapshot(projectId, repo)
     const kind = entry.process.kind
     if (kind === 'starting' || kind === 'running' || kind === 'stopping') {
       return this.snapshotOf(entry)
     }
     await this.capture(entry, async () => {
-      if (this.recording(projectId)) await this.stopTraffic(projectId)
+      if (this.recording(entry)) await this.stopTraffic(entry)
     })
     return this.snapshotOf(entry)
   }
 
-  captureOnly(projectId: string, change: 'start' | 'stop'): Promise<ProjectTrafficState> {
-    const entry = this.open(projectId)
+  captureOnly(
+    projectId: string,
+    change: 'start' | 'stop',
+    repo?: string
+  ): Promise<ProjectTrafficState> {
+    const entry = this.open(projectId, repo)
     if (entry === null) return Promise.reject(new Error('That project is going away'))
     const kind = entry.process.kind
     if (kind === 'starting' || kind === 'running' || kind === 'stopping') {
       return Promise.reject(new Error('Capture belongs to the running command'))
     }
     return this.capture(entry, () => {
-      if (entry.disposed || this.closed || this.entries.get(projectId) !== entry) {
+      if (entry.disposed || this.closed || this.entries.get(entry.key) !== entry) {
         return Promise.reject(new Error('That project is going away'))
       }
       const traffic = this.deps.traffic
-      return change === 'start' ? traffic.start(projectId) : traffic.stop(projectId)
+      return change === 'start'
+        ? traffic.start(projectId, entry.repo)
+        : traffic.stop(projectId, entry.repo)
     })
   }
 
@@ -390,15 +418,21 @@ export class ProjectRunner {
     return this.closing
   }
 
+  private entriesOf(projectId: string): Entry[] {
+    return [...this.entries.values()].filter((entry) => entry.projectId === projectId)
+  }
+
   private async remove(projectId: string): Promise<void> {
-    const entry = this.entries.get(projectId)
-    if (entry === undefined) {
+    const entries = this.entriesOf(projectId)
+    if (!entries.some((entry) => entry.repo === undefined)) {
       this.deps.terminals.dispose(runRef(projectId))
-      return
     }
+    if (entries.length === 0) return
     const deadline = Date.now() + REMOVAL_DEADLINE_MS
-    const won = await this.teardown(entry, STOP, deadline, 'removal')
-    if (!won && this.closing !== null) await this.closing
+    const won = await Promise.all(
+      entries.map((entry) => this.teardown(entry, STOP, deadline, 'removal'))
+    )
+    if (won.includes(false) && this.closing !== null) await this.closing
   }
 
   private async shutdown(): Promise<void> {
@@ -409,12 +443,15 @@ export class ProjectRunner {
     this.untap()
   }
 
-  private open(projectId: string): Entry | null {
+  private open(projectId: string, repo: string | undefined): Entry | null {
     if (this.closed || this.removed.has(projectId) || this.suspended.has(projectId)) return null
-    const existing = this.entries.get(projectId)
+    const key = unitKey(projectId, repo)
+    const existing = this.entries.get(key)
     if (existing !== undefined) return existing.disposed ? null : existing
     const entry: Entry = {
       projectId,
+      repo,
+      key,
       process: IDLE,
       run: null,
       launching: null,
@@ -424,13 +461,13 @@ export class ProjectRunner {
       ender: null,
       disposed: false,
     }
-    this.entries.set(projectId, entry)
+    this.entries.set(key, entry)
     return entry
   }
 
-  private live(projectId: string): Entry | null {
+  private live(projectId: string, repo: string | undefined): Entry | null {
     if (this.closed || this.removed.has(projectId) || this.suspended.has(projectId)) return null
-    const entry = this.entries.get(projectId)
+    const entry = this.entries.get(unitKey(projectId, repo))
     return entry === undefined || entry.disposed ? null : entry
   }
 
@@ -440,8 +477,8 @@ export class ProjectRunner {
     return ownedRun(entry) !== null
   }
 
-  private recording(projectId: string): boolean {
-    return this.deps.traffic.state(projectId)?.capturing === true
+  private recording(entry: Entry): boolean {
+    return this.deps.traffic.state(entry.projectId, entry.repo)?.capturing === true
   }
 
   private validate(
@@ -465,13 +502,17 @@ export class ProjectRunner {
     project: RunProject | null,
     active: ActiveCommand | null
   ): Promise<RunSnapshot> {
-    const prepared = this.validate(project, active)
+    const validated = this.validate(project, active)
+    const prepared =
+      typeof validated === 'string' || this.deps.lease.acquire(entry.projectId, entry.repo)
+        ? validated
+        : 'owned-elsewhere'
     if (typeof prepared === 'string') {
       this.publish(entry, { kind: 'failed', reason: prepared, active })
       return Promise.resolve(this.snapshotOf(entry))
     }
     this.tokens += 1
-    const run = newRun(entry.projectId, this.tokens, prepared.active, prepared.captureTraffic)
+    const run = newRun(entry, this.tokens, prepared.active, prepared.captureTraffic)
     entry.run = run
     this.publish(entry, { kind: 'starting', token: run.token, active: run.active })
     const launching: Promise<void> = this.launch(entry, run, prepared).finally(() => {
@@ -484,9 +525,9 @@ export class ProjectRunner {
   private async launch(entry: Entry, run: Run, prepared: Prepared): Promise<void> {
     const { recordingBefore, started } = prepared.captureTraffic
       ? await this.capture(entry, async () => {
-          const before = this.recording(entry.projectId)
+          const before = this.recording(entry)
           if (entry.disposed || run.cancelled) return { recordingBefore: before, started: null }
-          const state = await this.deps.traffic.start(entry.projectId).catch(() => null)
+          const state = await this.deps.traffic.start(entry.projectId, entry.repo).catch(() => null)
           return { recordingBefore: before, started: state }
         })
       : { recordingBefore: false, started: null }
@@ -525,7 +566,7 @@ export class ProjectRunner {
     redirect: WorkbenchTerminalEnv | null
   ): number | null {
     try {
-      const result = this.deps.terminals.launch(runRef(run.projectId), {
+      const result = this.deps.terminals.launch(runRef(run.projectId, run.repo), {
         cwd: prepared.cwd,
         env:
           redirect === null
@@ -549,15 +590,15 @@ export class ProjectRunner {
     reason: RunFailure
   ): Promise<void> {
     if (!recordingBefore && started?.capturing === true) {
-      await this.capture(entry, () => this.stopTraffic(entry.projectId))
+      await this.capture(entry, () => this.stopTraffic(entry))
     }
-    if (entry.run === run) entry.run = null
+    if (entry.run === run) this.clearRun(entry)
     const failure = run.cancelled ? 'cancelled' : reason
     this.publish(entry, { kind: 'failed', reason: failure, active: run.active })
   }
 
-  private leaderExited(projectId: string, token: number, code: number): void {
-    const entry = this.entries.get(projectId)
+  private leaderExited(key: string, token: number, code: number): void {
+    const entry = this.entries.get(key)
     if (entry === undefined) return
     const run = entry.run
     if (run?.token !== token || run.exited) return
@@ -576,7 +617,7 @@ export class ProjectRunner {
       entry.settling = null
       if (entry.disposed || entry.stopping !== null || entry.run !== run) return
       if (!this.confirmGone(run)) return
-      entry.run = null
+      this.clearRun(entry)
       this.publish(entry, entry.process)
     }, EXIT_SETTLE_MS)
   }
@@ -608,12 +649,16 @@ export class ProjectRunner {
     if (isDisposed(entry)) return
     if (outcome === 'gone' && stopping.relaunch !== null) {
       entry.stopping = null
-      if (entry.run === run) entry.run = null
-      await this.launchWith(entry, this.deps.project(entry.projectId), stopping.relaunch)
+      if (entry.run === run) this.clearRun(entry)
+      await this.launchWith(
+        entry,
+        this.deps.project(entry.projectId, entry.repo),
+        stopping.relaunch
+      )
       return
     }
     if (stopping.stopRecording && run.captureTraffic) {
-      await this.capture(entry, () => this.stopTraffic(entry.projectId))
+      await this.capture(entry, () => this.stopTraffic(entry))
       if (isDisposed(entry)) return
     }
     entry.stopping = null
@@ -621,7 +666,7 @@ export class ProjectRunner {
       this.publish(entry, { kind: 'failed', reason: 'stop-incomplete', active: run.active })
       return
     }
-    if (entry.run === run) entry.run = null
+    if (entry.run === run) this.clearRun(entry)
     this.publish(entry, { kind: 'exited', token: run.token, active: run.active, code: run.code })
   }
 
@@ -642,7 +687,7 @@ export class ProjectRunner {
   ): Promise<Outcome> {
     const left = (ms: number): number => Math.max(0, Math.min(ms, deadline - Date.now()))
     if (!run.exited && !run.gone) {
-      this.deps.terminals.interrupt(runRef(run.projectId), run.token)
+      this.deps.terminals.interrupt(runRef(run.projectId, run.repo), run.token)
       await pause(cleanup, left(budget.interrupt), run.exit)
       if (cleanup.cancelled) return 'superseded'
     }
@@ -720,20 +765,26 @@ export class ProjectRunner {
       if (outcome === 'present') {
         this.deps.log.warn('a run outlived its cleanup', {
           projectId: entry.projectId,
+          ...(entry.repo === undefined ? {} : { repo: entry.repo }),
           cause,
           label: run.active.label,
           pgid: run.pgid,
         })
       }
     }
-    entry.run = null
-    if (this.entries.get(entry.projectId) === entry) this.entries.delete(entry.projectId)
-    this.deps.terminals.dispose(runRef(entry.projectId))
+    this.clearRun(entry)
+    if (this.entries.get(entry.key) === entry) this.entries.delete(entry.key)
+    this.deps.terminals.dispose(runRef(entry.projectId, entry.repo))
     return true
   }
 
-  private async stopTraffic(projectId: string): Promise<void> {
-    await this.deps.traffic.stop(projectId).catch(() => null)
+  private clearRun(entry: Entry): void {
+    entry.run = null
+    this.deps.lease.release(entry.projectId, entry.repo)
+  }
+
+  private async stopTraffic(entry: Entry): Promise<void> {
+    await this.deps.traffic.stop(entry.projectId, entry.repo).catch(() => null)
   }
 
   private capture<T>(entry: Entry, change: () => Promise<T>): Promise<T> {
@@ -755,7 +806,11 @@ export class ProjectRunner {
   private publish(entry: Entry, next: RunProcess): void {
     if (entry.disposed) return
     entry.process = next
-    const change: RunChange = { projectId: entry.projectId, ...this.snapshotOf(entry) }
+    const change: RunChange = {
+      projectId: entry.projectId,
+      ...(entry.repo === undefined ? {} : { repo: entry.repo }),
+      ...this.snapshotOf(entry),
+    }
     for (const listener of this.listeners) listener(change)
   }
 }

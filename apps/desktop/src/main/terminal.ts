@@ -44,10 +44,18 @@ import { resolveShell, type ShellChoice } from './shell.js'
 export type TerminalRef =
   | { readonly scope: 'global'; readonly id: string }
   | { readonly scope: 'session'; readonly conversationId: string; readonly id: string }
-  | { readonly scope: 'project'; readonly projectId: string; readonly id: 'run' }
+  | {
+      readonly scope: 'project'
+      readonly projectId: string
+      readonly id: 'run'
+      readonly repo?: string | undefined
+    }
   | { readonly scope: 'shell'; readonly projectId: string; readonly id: string }
 
 export type ProjectTerminalRef = Extract<TerminalRef, { readonly scope: 'project' }>
+
+const runKey = (ref: ProjectTerminalRef): string =>
+  ref.repo === undefined ? ref.projectId : `${ref.projectId}\u0000${ref.repo}`
 
 export interface LaunchSpec {
   readonly cwd: string
@@ -704,8 +712,8 @@ export class TerminalService {
     for (const id of [...this.globals.keys()]) {
       this.dispose({ scope: 'global', id })
     }
-    for (const projectId of [...this.byProject.keys()]) {
-      this.dispose({ scope: 'project', projectId, id: 'run' })
+    for (const session of [...this.byProject.values()]) {
+      this.dispose(session.ref)
     }
     this.killShells([...this.byShell.keys()])
   }
@@ -739,7 +747,7 @@ export class TerminalService {
       case 'session':
         return this.bySession.get(ref.conversationId)?.get(ref.id) ?? null
       case 'project':
-        return this.byProject.get(ref.projectId) ?? null
+        return this.byProject.get(runKey(ref)) ?? null
       case 'shell':
         return this.byShell.get(ref.projectId)?.get(ref.id) ?? null
     }
@@ -769,7 +777,7 @@ export class TerminalService {
       return
     }
     if (ref.scope === 'project') {
-      this.byProject.delete(ref.projectId)
+      this.byProject.delete(runKey(ref))
       return
     }
     if (ref.scope === 'shell') {
@@ -918,7 +926,7 @@ export class TerminalService {
         break
       }
       case 'project':
-        this.byProject.set(ref.projectId, session)
+        this.byProject.set(runKey(ref), session)
         break
       case 'shell': {
         const shells = this.byShell.get(ref.projectId) ?? new Map<string, Session>()

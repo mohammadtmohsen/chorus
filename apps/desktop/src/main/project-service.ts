@@ -6,10 +6,13 @@ import {
   UnknownProjectError,
   purgeProject,
   type Database,
+  type FolderSettings,
   type Project,
   type ProjectStore,
+  type RepoFolder,
   type RunCommands,
   type TrafficAccess,
+  type TrafficConfigInput,
   type TrafficLegacyImport,
   UnresolvedLegacyTrafficError,
 } from '@chorus/event-store'
@@ -388,6 +391,22 @@ export class ProjectService {
 
   nextTrafficPort(projectId: string): number {
     return this.projects.nextTrafficPort(projectId, DEFAULT_TRAFFIC_PORT)
+  }
+
+  folderSettings(folder: Pick<RepoFolder, 'host' | 'key'>): FolderSettings {
+    return this.projects.folderSettings(folder)
+  }
+
+  setFolderRunCommands(folder: RepoFolder, commands: RunCommands | null): FolderSettings {
+    return this.projects.setFolderRunCommands(folder, commands)
+  }
+
+  setFolderTrafficConfig(folder: RepoFolder, input: TrafficConfigInput): FolderSettings {
+    return this.projects.setFolderTrafficConfig(folder, input)
+  }
+
+  nextFolderTrafficPort(): number {
+    return this.projects.nextFolderTrafficPort(DEFAULT_TRAFFIC_PORT)
   }
 
   trafficImport(): TrafficLegacyImport {

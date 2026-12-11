@@ -17,6 +17,7 @@ import {
   type TrafficRow,
 } from './traffic.js'
 import type { TerminalRef } from './terminal.js'
+import { unitKey } from './project-repos.js'
 
 const ROWS_PER_PROJECT = 1_000
 const ROWS_OVERALL = 4_000
@@ -54,35 +55,48 @@ export interface ProjectTrafficState {
   readonly forwardedDevices: number
 }
 
+interface PushUnit {
+  readonly projectId: string
+  readonly repo?: string | undefined
+}
+
 export type ProjectTrafficPush =
-  | {
+  | (PushUnit & {
       readonly kind: 'rows'
-      readonly projectId: string
       readonly captureId: string
       readonly seq: number
       readonly rows: readonly TrafficRow[]
-    }
-  | { readonly kind: 'state'; readonly projectId: string; readonly state: ProjectTrafficState }
-  | {
+    })
+  | (PushUnit & { readonly kind: 'state'; readonly state: ProjectTrafficState })
+  | (PushUnit & {
       readonly kind: 'reset'
-      readonly projectId: string
       readonly captureId: string
       readonly seq: number
       readonly reason: 'cleared' | 'restarted'
-    }
+    })
 
 export interface ProjectTrafficDeps {
-  readonly config: (projectId: string) => ProjectTrafficConfig | null
-  readonly nextPort: (projectId: string) => number
-  readonly remember: (projectId: string, config: ProjectTrafficConfig) => void
+  readonly config: (projectId: string, repo: string | undefined) => ProjectTrafficConfig | null
+  readonly nextPort: (projectId: string, repo: string | undefined) => number
+  readonly remember: (
+    projectId: string,
+    repo: string | undefined,
+    config: ProjectTrafficConfig
+  ) => void
   readonly address: () => string | null
   readonly capture?: number
   readonly wantsReady?: (projectId: string) => boolean
   readonly localProject?: (projectId: string) => boolean
+  readonly lease?: {
+    readonly acquire: (projectId: string, repo: string | undefined) => boolean
+    readonly release: (projectId: string, repo: string | undefined) => void
+  }
 }
 
 interface Entry {
   readonly projectId: string
+  readonly repo: string | undefined
+  readonly key: string
   config: ProjectTrafficConfig | null
   hostOverride: string | null
   service: TrafficService | null
@@ -93,6 +107,11 @@ interface Entry {
   state: ProjectTrafficState
   queue: Promise<unknown>
 }
+
+const unitOf = (entry: Pick<Entry, 'projectId' | 'repo'>): PushUnit =>
+  entry.repo === undefined
+    ? { projectId: entry.projectId }
+    : { projectId: entry.projectId, repo: entry.repo }
 
 const isAddressInUse = (error: unknown): boolean =>
   typeof error === 'object' && error !== null && (error as { code?: string }).code === 'EADDRINUSE'
@@ -137,7 +156,7 @@ export class ProjectTrafficRegistry {
    * from the body's own counter would drift from the ledger the moment a
    * retention was refused part-way.
    */
-  private readonly charges = new Map<string, { readonly projectId: string; bytes: number }>()
+  private readonly charges = new Map<string, { readonly key: string; bytes: number }>()
   private readonly projectBytes = new Map<string, number>()
   private totalBytes = 0
   private addressRefresh: ReturnType<typeof setInterval> | null = null
@@ -162,16 +181,19 @@ export class ProjectTrafficRegistry {
     this.suspended.delete(projectId)
   }
 
-  state(projectId: string): ProjectTrafficState | null {
-    return this.entries.get(projectId)?.state ?? null
+  state(projectId: string, repo?: string): ProjectTrafficState | null {
+    return this.entries.get(unitKey(projectId, repo))?.state ?? null
   }
 
-  journal(projectId: string): {
+  journal(
+    projectId: string,
+    repo?: string
+  ): {
     readonly captureId: string
     readonly seq: number
     readonly rows: readonly TrafficRow[]
   } | null {
-    const entry = this.entries.get(projectId)
+    const entry = this.entries.get(unitKey(projectId, repo))
     if (entry === undefined) return null
     return { captureId: entry.captureId, seq: entry.seq, rows: [...entry.journal] }
   }
@@ -185,12 +207,15 @@ export class ProjectTrafficRegistry {
    * attach response, and then heard nothing for the rest of the session: main
    * was capturing rows and had no subscriber to deliver them to.
    */
-  open(projectId: string): {
+  open(
+    projectId: string,
+    repo?: string
+  ): {
     readonly captureId: string
     readonly seq: number
     readonly rows: readonly TrafficRow[]
   } {
-    const entry = this.entry(projectId)
+    const entry = this.entry(projectId, repo)
     return { captureId: entry.captureId, seq: entry.seq, rows: [...entry.journal] }
   }
 
@@ -202,9 +227,10 @@ export class ProjectTrafficRegistry {
       readonly access?: TrafficAccess | undefined
       readonly host?: string | null | undefined
       readonly envVar?: string | null | undefined
-    }
+    },
+    repo?: string
   ): Promise<ProjectTrafficState> {
-    const entry = this.entry(projectId)
+    const entry = this.entry(projectId, repo)
     return this.serialize(entry, async () => {
       if (this.gone(entry)) return entry.state
       if (config.host !== undefined && config.host !== null && !isTrafficHost(config.host)) {
@@ -233,7 +259,7 @@ export class ProjectTrafficRegistry {
         access: config.access ?? entry.config?.access ?? DEFAULT_ACCESS,
         envVar: config.envVar === undefined ? (entry.config?.envVar ?? null) : config.envVar,
       }
-      this.deps.remember(projectId, next)
+      this.deps.remember(projectId, entry.repo, next)
       entry.config = next
       if (config.host !== undefined) entry.hostOverride = config.host
       if (service === null) {
@@ -254,21 +280,21 @@ export class ProjectTrafficRegistry {
     })
   }
 
-  prepare(projectId: string): Promise<ProjectTrafficState> {
+  prepare(projectId: string, repo?: string): Promise<ProjectTrafficState> {
     if (this.suspended.has(projectId)) return Promise.reject(new Error('This project is closed'))
-    const entry = this.entry(projectId)
+    const entry = this.entry(projectId, repo)
     return this.serialize(entry, async () => {
       if (this.gone(entry) || entry.service !== null) return entry.state
-      const config = this.deps.config(projectId) ?? entry.config
+      const config = this.deps.config(projectId, entry.repo) ?? entry.config
       entry.config = config
       if (!this.forwards(projectId, config)) return entry.state
       return this.listen(entry, config, config.origin, false)
     })
   }
 
-  start(projectId: string): Promise<ProjectTrafficState> {
+  start(projectId: string, repo?: string): Promise<ProjectTrafficState> {
     if (this.suspended.has(projectId)) return Promise.reject(new Error('This project is closed'))
-    const entry = this.entry(projectId)
+    const entry = this.entry(projectId, repo)
     return this.serialize(entry, async () => {
       if (this.gone(entry)) return entry.state
       const ready = entry.service
@@ -279,7 +305,7 @@ export class ProjectTrafficRegistry {
         return this.publish(entry, { capturing: true, failure: null })
       }
 
-      const config = this.deps.config(projectId) ?? entry.config
+      const config = this.deps.config(projectId, entry.repo) ?? entry.config
       entry.config = config
       if (config === null) return this.publish(entry, { failure: 'unknown-project' })
       if (config.origin === null) return this.publish(entry, { failure: 'no-origin' })
@@ -287,21 +313,24 @@ export class ProjectTrafficRegistry {
     })
   }
 
-  stop(projectId: string): Promise<ProjectTrafficState> {
-    const entry = this.entry(projectId)
+  stop(projectId: string, repo?: string): Promise<ProjectTrafficState> {
+    const entry = this.entry(projectId, repo)
     return this.serialize(entry, async () => {
       if (this.gone(entry)) return entry.state
       const forwarding = entry.service
       if (forwarding !== null && this.forwards(projectId, entry.config)) {
         forwarding.reset(false)
-        this.dischargeProject(projectId)
+        this.dischargeProject(entry.key)
         return this.publish(entry, { capturing: false, failure: null })
       }
       const service = entry.service
       entry.service = null
       entry.unsubscribe?.()
       entry.unsubscribe = null
-      if (service !== null) await service.close()
+      if (service !== null) {
+        await service.close()
+        this.releaseLease(entry)
+      }
       if (this.gone(entry)) return entry.state
       /*
        * The retained bytes go back, and they have to be given back here rather
@@ -322,7 +351,7 @@ export class ProjectTrafficRegistry {
        * `bodyPage` both answer null once `service === null`, so these bytes are
        * already unreachable when they are given back.
        */
-      this.dischargeProject(projectId)
+      this.dischargeProject(entry.key)
       return this.publish(entry, {
         capturing: false,
         port: null,
@@ -333,8 +362,8 @@ export class ProjectTrafficRegistry {
     })
   }
 
-  clear(projectId: string): { captureId: string; seq: number } {
-    const entry = this.entry(projectId)
+  clear(projectId: string, repo?: string): { captureId: string; seq: number } {
+    const entry = this.entry(projectId, repo)
     // Forwarding keeps going; only what was retained is released. The service
     // survives the clear, so its socket and its tunnels are untouched.
     const service = entry.service
@@ -344,7 +373,7 @@ export class ProjectTrafficRegistry {
     entry.captureId = randomUUID()
     this.emit({
       kind: 'reset',
-      projectId,
+      ...unitOf(entry),
       captureId: entry.captureId,
       seq: 0,
       reason: 'cleared',
@@ -352,24 +381,25 @@ export class ProjectTrafficRegistry {
     return { captureId: entry.captureId, seq: 0 }
   }
 
-  selectSource(projectId: string, source: TrafficSourceShape): ProjectTrafficState {
-    const entry = this.entry(projectId)
+  selectSource(projectId: string, source: TrafficSourceShape, repo?: string): ProjectTrafficState {
+    const entry = this.entry(projectId, repo)
     if (source.kind === 'logcat') {
-      if (this.logcatOwner !== null && this.logcatOwner !== projectId) {
+      if (this.logcatOwner !== null && this.logcatOwner !== entry.key) {
         return this.publish(entry, { failure: 'source-busy' })
       }
-      this.logcatOwner = projectId
-    } else if (this.logcatOwner === projectId) {
+      this.logcatOwner = entry.key
+    } else if (this.logcatOwner === entry.key) {
       this.logcatOwner = null
     }
     entry.state = { ...entry.state, source }
-    this.emitState(projectId, entry.state)
+    this.emitState(entry)
     return entry.state
   }
 
   /** The project holding the device logcat, whoever that is. */
   logcatHolder(): string | null {
-    return this.logcatOwner
+    const owner = this.logcatOwner
+    return owner === null ? null : (this.entries.get(owner)?.projectId ?? null)
   }
 
   capturingPorts(): ReadonlySet<number> {
@@ -390,8 +420,13 @@ export class ProjectTrafficRegistry {
   }
 
   /** One captured exchange's headers, bodies and timing. */
-  detail(projectId: string, captureId: string, requestId: string): TrafficDetail | null {
-    const entry = this.entries.get(projectId)
+  detail(
+    projectId: string,
+    captureId: string,
+    requestId: string,
+    repo?: string
+  ): TrafficDetail | null {
+    const entry = this.entries.get(unitKey(projectId, repo))
     if (entry === undefined) return null
     const service = entry.service
     if (service === null) return null
@@ -399,7 +434,7 @@ export class ProjectTrafficRegistry {
     const captured = service.captured(requestId)
     if (captured === null) return null
     return {
-      key: { projectId, captureId, requestId },
+      key: { ...unitOf(entry), captureId, requestId },
       method: captured.input.method,
       url: captured.input.url,
       forwardedUrl: captured.input.forwardedUrl,
@@ -424,9 +459,10 @@ export class ProjectTrafficRegistry {
     projectId: string,
     captureId: string,
     requestId: string,
-    side: 'request' | 'response'
+    side: 'request' | 'response',
+    repo?: string
   ): Promise<void> {
-    const entry = this.entries.get(projectId)
+    const entry = this.entries.get(unitKey(projectId, repo))
     if (entry === undefined) return
     const service = entry.service
     if (service === null) return
@@ -454,10 +490,11 @@ export class ProjectTrafficRegistry {
     side: 'request' | 'response',
     representation: 'encoded' | 'decoded',
     offset: number,
-    length: number
+    length: number,
+    repo?: string
   ): TrafficReadResult {
-    const key = { projectId, captureId, requestId }
-    const entry = this.entries.get(projectId)
+    const key = { projectId, ...(repo === undefined ? {} : { repo }), captureId, requestId }
+    const entry = this.entries.get(unitKey(projectId, repo))
     if (entry === undefined) return { kind: 'not-found', key }
     const service = entry.service
     if (service === null) return { kind: 'not-found', key }
@@ -483,8 +520,14 @@ export class ProjectTrafficRegistry {
     }
   }
 
-  logLine(projectId: string, ref: TerminalRef, line: string, exit: number | null): void {
-    const entry = this.entries.get(projectId)
+  logLine(
+    projectId: string,
+    ref: TerminalRef,
+    line: string,
+    exit: number | null,
+    repo?: string
+  ): void {
+    const entry = this.entries.get(unitKey(projectId, repo))
     const service = entry?.service ?? null
     if (service === null) return
     const chosen = entry?.state.source
@@ -498,17 +541,18 @@ export class ProjectTrafficRegistry {
       const chosen = entry.state.source
       if (chosen.kind !== 'terminal') continue
       if (terminalRefKey(chosen.ref) !== terminalRefKey(ref)) continue
-      this.logLine(entry.projectId, ref, line, exit)
+      this.logLine(entry.projectId, ref, line, exit, entry.repo)
       return
     }
   }
 
   routeLogcatLine(line: string): void {
-    if (this.logcatOwner !== null) this.logcatLine(this.logcatOwner, line)
+    const owner = this.logcatOwner === null ? undefined : this.entries.get(this.logcatOwner)
+    if (owner !== undefined) this.logcatLine(owner.projectId, line, owner.repo)
   }
 
-  logcatLine(projectId: string, line: string): void {
-    const entry = this.entries.get(projectId)
+  logcatLine(projectId: string, line: string, repo?: string): void {
+    const entry = this.entries.get(unitKey(projectId, repo))
     const service = entry?.service ?? null
     if (service === null) return
     if (entry?.state.source.kind !== 'logcat') return
@@ -516,23 +560,28 @@ export class ProjectTrafficRegistry {
   }
 
   async dispose(projectId: string): Promise<void> {
-    const entry = this.entries.get(projectId)
-    if (entry === undefined) return
-    await this.serialize(entry, async () => {
-      await entry.service?.close()
-      if (this.entries.get(projectId) !== entry) return
-      entry.service = null
-      entry.unsubscribe?.()
-      entry.unsubscribe = null
-      this.entries.delete(projectId)
-      this.watchAddresses()
-      this.dischargeProject(projectId)
-      if (this.logcatOwner === projectId) this.logcatOwner = null
-    })
+    const owned = [...this.entries.values()].filter((entry) => entry.projectId === projectId)
+    await Promise.all(owned.map((entry) => this.disposeEntry(entry)))
   }
 
   async shutdown(): Promise<void> {
-    for (const projectId of [...this.entries.keys()]) await this.dispose(projectId)
+    for (const entry of [...this.entries.values()]) await this.disposeEntry(entry)
+  }
+
+  private async disposeEntry(entry: Entry): Promise<void> {
+    await this.serialize(entry, async () => {
+      const service = entry.service
+      await service?.close()
+      if (this.entries.get(entry.key) !== entry) return
+      if (service !== null) this.releaseLease(entry)
+      entry.service = null
+      entry.unsubscribe?.()
+      entry.unsubscribe = null
+      this.entries.delete(entry.key)
+      this.watchAddresses()
+      this.dischargeProject(entry.key)
+      if (this.logcatOwner === entry.key) this.logcatOwner = null
+    })
   }
 
   /**
@@ -584,9 +633,9 @@ export class ProjectTrafficRegistry {
     }
   }
 
-  private budgetFor(projectId: string): CaptureBudget {
+  private budgetFor(key: string): CaptureBudget {
     return {
-      retain: (captureId, bytes) => this.charge(projectId, captureId, bytes),
+      retain: (captureId, bytes) => this.charge(key, captureId, bytes),
       release: (captureId, bytes) => {
         this.discharge(captureId, bytes)
       },
@@ -602,24 +651,24 @@ export class ProjectTrafficRegistry {
    * anything anybody was using. The project that is asking is drained first,
    * so the loss lands where the pressure is.
    */
-  private charge(projectId: string, captureId: string, bytes: number): RetentionRefusal | null {
-    if (this.admits(projectId, captureId, bytes)) {
-      this.commit(projectId, captureId, bytes)
+  private charge(key: string, captureId: string, bytes: number): RetentionRefusal | null {
+    if (this.admits(key, captureId, bytes)) {
+      this.commit(key, captureId, bytes)
       return null
     }
-    this.reclaim(projectId, bytes, captureId)
-    if (this.admits(projectId, captureId, bytes)) {
-      this.commit(projectId, captureId, bytes)
+    this.reclaim(key, bytes, captureId)
+    if (this.admits(key, captureId, bytes)) {
+      this.commit(key, captureId, bytes)
       return null
     }
-    return (this.projectBytes.get(projectId) ?? 0) + bytes > BYTES_PER_PROJECT
+    return (this.projectBytes.get(key) ?? 0) + bytes > BYTES_PER_PROJECT
       ? 'project-budget'
       : 'global-budget'
   }
 
-  private admits(projectId: string, captureId: string, bytes: number): boolean {
+  private admits(key: string, captureId: string, bytes: number): boolean {
     const held = this.charges.get(captureId)?.bytes ?? 0
-    const mine = this.projectBytes.get(projectId) ?? 0
+    const mine = this.projectBytes.get(key) ?? 0
     return (
       held + bytes <= BYTES_PER_PROJECT &&
       mine + bytes <= BYTES_PER_PROJECT &&
@@ -627,10 +676,10 @@ export class ProjectTrafficRegistry {
     )
   }
 
-  private commit(projectId: string, captureId: string, bytes: number): void {
+  private commit(key: string, captureId: string, bytes: number): void {
     const held = this.charges.get(captureId)?.bytes ?? 0
-    this.charges.set(captureId, { projectId, bytes: held + bytes })
-    this.projectBytes.set(projectId, (this.projectBytes.get(projectId) ?? 0) + bytes)
+    this.charges.set(captureId, { key, bytes: held + bytes })
+    this.projectBytes.set(key, (this.projectBytes.get(key) ?? 0) + bytes)
     this.totalBytes += bytes
   }
 
@@ -640,17 +689,14 @@ export class ProjectTrafficRegistry {
     const taken = Math.min(bytes, charge.bytes)
     charge.bytes -= taken
     this.totalBytes -= taken
-    this.projectBytes.set(
-      charge.projectId,
-      Math.max(0, (this.projectBytes.get(charge.projectId) ?? 0) - taken)
-    )
+    this.projectBytes.set(charge.key, Math.max(0, (this.projectBytes.get(charge.key) ?? 0) - taken))
     if (charge.bytes === 0) this.charges.delete(captureId)
   }
 
-  private reclaim(projectId: string, needed: number, keepId: string): void {
+  private reclaim(key: string, needed: number, keepId: string): void {
     const order = [
-      ...(this.entries.has(projectId) ? [this.entries.get(projectId)] : []),
-      ...[...this.entries.values()].filter((entry) => entry.projectId !== projectId),
+      ...(this.entries.has(key) ? [this.entries.get(key)] : []),
+      ...[...this.entries.values()].filter((entry) => entry.key !== key),
     ]
     let freed = 0
     for (const entry of order) {
@@ -659,21 +705,25 @@ export class ProjectTrafficRegistry {
     }
   }
 
-  private dischargeProject(projectId: string): void {
+  private dischargeProject(key: string): void {
     for (const [captureId, charge] of [...this.charges]) {
-      if (charge.projectId !== projectId) continue
+      if (charge.key !== key) continue
       this.charges.delete(captureId)
       this.totalBytes -= charge.bytes
     }
-    this.projectBytes.delete(projectId)
+    this.projectBytes.delete(key)
   }
 
-  private entry(projectId: string): Entry {
-    const existing = this.entries.get(projectId)
+  private entry(projectId: string, repo: string | undefined): Entry {
+    const key = unitKey(projectId, repo)
+    const existing = this.entries.get(key)
     if (existing !== undefined) return existing
+    const config = this.deps.config(projectId, repo)
     const entry: Entry = {
       projectId,
-      config: this.deps.config(projectId),
+      repo,
+      key,
+      config,
       hostOverride: null,
       service: null,
       unsubscribe: null,
@@ -685,18 +735,18 @@ export class ProjectTrafficRegistry {
         port: null,
         wantedPort: null,
         address: null,
-        host: this.deps.config(projectId)?.access === 'loopback' ? LOOPBACK : this.deps.address(),
+        host: config?.access === 'loopback' ? LOOPBACK : this.deps.address(),
         hostOverridden: false,
-        origin: this.deps.config(projectId)?.origin ?? null,
-        access: this.deps.config(projectId)?.access ?? DEFAULT_ACCESS,
-        envVar: this.deps.config(projectId)?.envVar ?? null,
+        origin: config?.origin ?? null,
+        access: config?.access ?? DEFAULT_ACCESS,
+        envVar: config?.envVar ?? null,
         source: { kind: 'off' },
         failure: null,
         forwardedDevices: 0,
       },
       queue: Promise.resolve(),
     }
-    this.entries.set(projectId, entry)
+    this.entries.set(key, entry)
     return entry
   }
 
@@ -712,24 +762,27 @@ export class ProjectTrafficRegistry {
     origin: string,
     recording: boolean
   ): Promise<ProjectTrafficState> {
-    const projectId = entry.projectId
     // The host is the access choice, not a probe: binding the real listener
     // where it will actually serve is the only availability test the plan
     // allows, and `0.0.0.0` is never offered to a person as an address.
     const host = config.access === 'lan' ? EVERY_INTERFACE : LOOPBACK
+    if (this.deps.lease !== undefined && !this.deps.lease.acquire(entry.projectId, entry.repo)) {
+      return this.publish(entry, { ...RELINQUISHED, failure: 'owned-elsewhere' })
+    }
 
     const service = new TrafficService({
       origin,
       capture: this.capture,
-      budget: this.budgetFor(projectId),
+      budget: this.budgetFor(entry.key),
       recording,
     })
     let bound: number
     try {
-      const wanted = config.port ?? this.deps.nextPort(projectId)
+      const wanted = config.port ?? this.deps.nextPort(entry.projectId, entry.repo)
       bound = await service.listen(wanted, host)
     } catch (error) {
       await service.close()
+      this.releaseLease(entry)
       if (this.gone(entry)) return entry.state
       return this.publish(entry, {
         ...RELINQUISHED,
@@ -738,15 +791,17 @@ export class ProjectTrafficRegistry {
     }
     if (this.gone(entry)) {
       await service.close()
+      this.releaseLease(entry)
       return entry.state
     }
 
     if (config.port === null) {
       try {
-        this.deps.remember(projectId, { ...config, port: bound })
+        this.deps.remember(entry.projectId, entry.repo, { ...config, port: bound })
         entry.config = { ...config, port: bound }
       } catch {
         await service.close()
+        this.releaseLease(entry)
         if (this.gone(entry)) return entry.state
         return this.publish(entry, { ...RELINQUISHED, failure: 'failed' })
       }
@@ -773,7 +828,7 @@ export class ProjectTrafficRegistry {
     entry.captureId = randomUUID()
     this.emit({
       kind: 'reset',
-      projectId: entry.projectId,
+      ...unitOf(entry),
       captureId: entry.captureId,
       seq: 0,
       reason: 'restarted',
@@ -786,8 +841,13 @@ export class ProjectTrafficRegistry {
     entry.unsubscribe = null
     entry.state = { ...entry.state, ...RELINQUISHED }
     const closing = service.close()
-    this.dischargeProject(entry.projectId)
+    this.dischargeProject(entry.key)
     await closing
+    this.releaseLease(entry)
+  }
+
+  private releaseLease(entry: Entry): void {
+    this.deps.lease?.release(entry.projectId, entry.repo)
   }
 
   private wants(projectId: string): boolean {
@@ -799,7 +859,7 @@ export class ProjectTrafficRegistry {
   }
 
   private gone(entry: Entry): boolean {
-    return this.entries.get(entry.projectId) !== entry
+    return this.entries.get(entry.key) !== entry
   }
 
   /**
@@ -839,7 +899,7 @@ export class ProjectTrafficRegistry {
     this.trimOverall()
     this.emit({
       kind: 'rows',
-      projectId: entry.projectId,
+      ...unitOf(entry),
       captureId: entry.captureId,
       seq: entry.seq,
       rows: stored,
@@ -884,12 +944,12 @@ export class ProjectTrafficRegistry {
       address: port === null ? null : `${host ?? EVERY_INTERFACE}:${String(port)}`,
     }
     this.watchAddresses()
-    this.emitState(entry.projectId, entry.state)
+    this.emitState(entry)
     return entry.state
   }
 
-  private emitState(projectId: string, state: ProjectTrafficState): void {
-    this.emit({ kind: 'state', projectId, state })
+  private emitState(entry: Entry): void {
+    this.emit({ kind: 'state', ...unitOf(entry), state: entry.state })
   }
 
   private emit(push: ProjectTrafficPush): void {

@@ -33,6 +33,32 @@ export type RepoResolution =
 
 export type ReposListener = (projectId: string, state: ReposState) => void
 
+export function unitKey(projectId: string, repo: string | undefined): string {
+  return repo === undefined ? projectId : `${projectId}\u0000${repo}`
+}
+
+export class FolderLeases {
+  private readonly held = new Map<string, { readonly projectId: string; holders: Set<string> }>()
+
+  acquire(folder: string, projectId: string, holder: string): boolean {
+    const lease = this.held.get(folder)
+    if (lease === undefined) {
+      this.held.set(folder, { projectId, holders: new Set([holder]) })
+      return true
+    }
+    if (lease.projectId !== projectId) return false
+    lease.holders.add(holder)
+    return true
+  }
+
+  release(projectId: string, holder: string): void {
+    for (const [folder, lease] of [...this.held]) {
+      if (lease.projectId !== projectId || !lease.holders.delete(holder)) continue
+      if (lease.holders.size === 0) this.held.delete(folder)
+    }
+  }
+}
+
 interface Entry {
   readonly projectId: string
   readonly root: string

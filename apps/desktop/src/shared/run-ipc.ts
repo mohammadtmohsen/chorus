@@ -34,6 +34,7 @@ export const RunFailureShape = z.enum([
   'spawn-failed',
   'cancelled',
   'stop-incomplete',
+  'owned-elsewhere',
 ])
 export type RunFailureShape = z.infer<typeof RunFailureShape>
 
@@ -83,7 +84,9 @@ export const DetectedScriptsShape = z.object({
 })
 export type DetectedScriptsShape = z.infer<typeof DetectedScriptsShape>
 
-const RunProject = z.object({ projectId: z.string().min(1) }).strict()
+const RunProject = z
+  .object({ projectId: z.string().min(1), repo: z.string().min(1).optional() })
+  .strict()
 
 export const RUN_CONTRACT = {
   'run:state': { request: RunProject, response: RunStateShape },
@@ -110,7 +113,10 @@ export const RUN_CHANNELS = Object.keys(RUN_CONTRACT) as RunChannel[]
 
 export const RUN_PUSH_CHANNEL = 'run:changed'
 
-export const RunPush = RunStateShape.extend({ projectId: z.string().min(1) })
+export const RunPush = RunStateShape.extend({
+  projectId: z.string().min(1),
+  repo: z.string().min(1).optional(),
+})
 export type RunPush = z.infer<typeof RunPush>
 
 export interface RunApi {

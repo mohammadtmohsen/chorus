@@ -1,7 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { DiscoveredRepos, Repo } from '@chorus/workspace'
 import type { ReposState } from '../shared/repos-ipc.js'
-import { ProjectRepos, type ProjectReposDeps, type RepoStatus } from './project-repos.js'
+import {
+  FolderLeases,
+  ProjectRepos,
+  unitKey,
+  type ProjectReposDeps,
+  type RepoStatus,
+} from './project-repos.js'
 
 const repo = (name: string): Repo => ({
   id: `/tpa/${name}`,
@@ -316,5 +322,30 @@ describe('ProjectRepos', () => {
     expect(remote.discover).not.toHaveBeenCalled()
     expect(remote.repos.resolve('tpa', undefined).kind).toBe('repo')
     expect(remote.repos.projectsContaining('/tpa')).toEqual([])
+  })
+})
+
+describe('FolderLeases', () => {
+  it('gives a folder to one project at a time, shared by that project’s own holders', () => {
+    const leases = new FolderLeases()
+    expect(leases.acquire('/tpa/mobile', 'tpa', 'run')).toBe(true)
+    expect(leases.acquire('/tpa/mobile', 'tpa', 'traffic')).toBe(true)
+    expect(leases.acquire('/tpa/mobile', 'mobile', 'run')).toBe(false)
+    leases.release('tpa', 'run')
+    expect(leases.acquire('/tpa/mobile', 'mobile', 'run')).toBe(false)
+    leases.release('tpa', 'traffic')
+    expect(leases.acquire('/tpa/mobile', 'mobile', 'run')).toBe(true)
+  })
+
+  it('ignores a release from a project that does not hold the folder', () => {
+    const leases = new FolderLeases()
+    expect(leases.acquire('/tpa/web', 'tpa', 'run')).toBe(true)
+    leases.release('other', 'run')
+    expect(leases.acquire('/tpa/web', 'other', 'run')).toBe(false)
+  })
+
+  it('keys a project’s own folder by its id alone', () => {
+    expect(unitKey('tpa', undefined)).toBe('tpa')
+    expect(unitKey('tpa', '/tpa/mobile')).not.toBe(unitKey('tpa', undefined))
   })
 })

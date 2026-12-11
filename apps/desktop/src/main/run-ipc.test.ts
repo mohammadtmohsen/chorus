@@ -2,7 +2,9 @@ import { electronIpcRegistrar, electronShellClient } from './electron-shell-clie
 import { describe, expect, it, vi } from 'vitest'
 import type { WebContents } from 'electron'
 import { LOCAL_HOST, type RunCommands } from '@chorus/event-store'
+import type { Repo } from '@chorus/workspace'
 import type { RunChange, RunProject, RunSnapshot } from './project-run.js'
+import type { RepoResolution } from './project-repos.js'
 import type { DetectedScripts } from './project-scripts.js'
 import type { ShellRole } from './traffic-ipc.js'
 
@@ -29,6 +31,27 @@ const COMMANDS: RunCommands = {
 }
 
 const IDLE: RunSnapshot = { process: { kind: 'idle' }, cleanupPending: false }
+
+const MOBILE: Repo = {
+  id: '/repo/p1/mobile',
+  root: '/repo/p1/mobile',
+  name: 'mobile',
+  worktreeOf: null,
+}
+const P2_ROOT: Repo = { id: '/repo/p2', root: '/repo/p2', name: 'p2', worktreeOf: null }
+
+const unitOf = (projectId: string, repo: string | undefined): string =>
+  repo === undefined ? projectId : `${projectId} ${repo}`
+
+function resolveRepo(projectId: string, repo: string | undefined): RepoResolution {
+  if (projectId === 'p1' && repo === MOBILE.id) {
+    return { kind: 'repo', repo: MOBILE, atRoot: false, projectRoot: '/repo/p1' }
+  }
+  if (projectId === 'p2' && repo === P2_ROOT.id) {
+    return { kind: 'repo', repo: P2_ROOT, atRoot: true, projectRoot: '/repo/p2' }
+  }
+  return { kind: 'unknown-repo' }
+}
 
 const SCRIPTS: DetectedScripts = {
   manager: 'npm',
@@ -108,6 +131,16 @@ function build(platform: NodeJS.Platform = 'darwin'): Harness {
         trafficEnvVar: null,
       },
     ],
+    [
+      unitOf('p1', MOBILE.id),
+      {
+        host: LOCAL_HOST,
+        canonicalRoot: MOBILE.root,
+        runCommands: null,
+        trafficOrigin: null,
+        trafficEnvVar: null,
+      },
+    ],
   ])
   const saved: [string, RunCommands | null][] = []
   const detected: string[] = []
@@ -120,10 +153,11 @@ function build(platform: NodeJS.Platform = 'darwin'): Harness {
   const ipc = new RunIpc(
     {
       runner: {
-        run: (projectId, commandId) => answer(`run:${commandId ?? 'default'}`, projectId),
-        restart: (projectId) => answer('restart', projectId),
-        stop: (projectId) => answer('stop', projectId),
-        stopRecording: (projectId) => answer('stopRecording', projectId),
+        run: (projectId, commandId, repo) =>
+          answer(`run:${commandId ?? 'default'}`, unitOf(projectId, repo)),
+        restart: (projectId, repo) => answer('restart', unitOf(projectId, repo)),
+        stop: (projectId, repo) => answer('stop', unitOf(projectId, repo)),
+        stopRecording: (projectId, repo) => answer('stopRecording', unitOf(projectId, repo)),
         snapshot: () => IDLE,
         subscribe: (next) => {
           listener = next
@@ -132,12 +166,16 @@ function build(platform: NodeJS.Platform = 'darwin'): Harness {
           }
         },
       },
-      project: (projectId) => projects.get(projectId) ?? null,
+      project: (projectId, repo) => projects.get(unitOf(projectId, repo)) ?? null,
+      repos: {
+        resolveOpen: (projectId, repo) => Promise.resolve(resolveRepo(projectId, repo)),
+      },
       isAdopted: (projectId) => projects.has(projectId),
-      setCommands: (projectId, commands) => {
-        saved.push([projectId, commands])
-        const current = projects.get(projectId)
-        if (current !== undefined) projects.set(projectId, { ...current, runCommands: commands })
+      setCommands: (projectId, repo, commands) => {
+        const unit = unitOf(projectId, repo)
+        saved.push([unit, commands])
+        const current = projects.get(unit)
+        if (current !== undefined) projects.set(unit, { ...current, runCommands: commands })
       },
       detect: (root) => {
         detected.push(root)
@@ -308,5 +346,38 @@ describe('telling every window', () => {
     ipc.close()
     emit({ projectId: 'p1', ...IDLE })
     expect(pushes(main)).toEqual([])
+  })
+})
+
+describe('a repository named in the request', () => {
+  it('runs a child repository in its own folder, and a single-repo project’s own folder when it names that', async () => {
+    const { shell, calls, detected } = build()
+    const main = shell(1, { kind: 'main' })
+    await call('run:start', eventFrom(main), { projectId: 'p1', repo: MOBILE.id })
+    await call('run:stop', eventFrom(main), { projectId: 'p2', repo: P2_ROOT.id })
+    await call('run:detect', eventFrom(main), { projectId: 'p1', repo: MOBILE.id })
+    expect(calls).toEqual([`run:default ${unitOf('p1', MOBILE.id)}`, 'stop p2'])
+    expect(detected).toEqual([MOBILE.root])
+  })
+
+  it('refuses a repository that is not part of the project before anything runs', async () => {
+    const { shell, calls } = build()
+    const main = shell(1, { kind: 'main' })
+    await expect(
+      call('run:start', eventFrom(main), { projectId: 'p1', repo: '/elsewhere' })
+    ).rejects.toThrow()
+    await expect(
+      call('run:start', eventFrom(main), { projectId: 'p1', repo: '/repo/p1' })
+    ).rejects.toThrow()
+    expect(calls).toEqual([])
+  })
+
+  it('pushes a child repository’s change with its repository', () => {
+    const { shell, emit } = build()
+    const main = shell(1, { kind: 'main' })
+    emit({ projectId: 'p1', repo: MOBILE.id, ...IDLE })
+    expect(pushes(main)).toEqual([
+      { projectId: 'p1', repo: MOBILE.id, ...IDLE, commands: null, available: true },
+    ])
   })
 })

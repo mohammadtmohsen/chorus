@@ -7,6 +7,9 @@ export type TrafficAccess = z.infer<typeof TrafficAccesses>
 export const TrafficProject = z.object({ projectId: z.string().min(1) }).strict()
 export type TrafficProject = z.infer<typeof TrafficProject>
 
+export const TrafficPlaced = TrafficProject.extend({ repo: z.string().min(1).optional() }).strict()
+export type TrafficPlaced = z.infer<typeof TrafficPlaced>
+
 export const TrafficSubscription = TrafficProject.extend({
   subscriptionId: z.string().min(1),
 }).strict()
@@ -26,6 +29,7 @@ export const TrafficFailure = z.enum([
   'ownership-unknown',
   'unresolved',
   'invalid-host',
+  'owned-elsewhere',
 ])
 export type TrafficFailure = z.infer<typeof TrafficFailure>
 
@@ -81,6 +85,7 @@ export const BODY_PAGE = 65_536
 export const TrafficRequestKey = z
   .object({
     projectId: z.string().min(1),
+    repo: z.string().min(1).optional(),
     captureId: z.string().min(1),
     requestId: z.string().min(1),
   })
@@ -175,7 +180,7 @@ export type TrafficReadResult = z.infer<typeof TrafficReadResult>
 
 export const TRAFFIC_CONTRACT = {
   'traffic:attach': {
-    request: TrafficProject,
+    request: TrafficPlaced,
     response: z.object({
       subscriptionId: z.string().min(1),
       captureId: z.string().min(1),
@@ -202,25 +207,25 @@ export const TRAFFIC_CONTRACT = {
     }),
   },
   'traffic:start': {
-    request: TrafficProject,
+    request: TrafficPlaced,
     response: z.object({
       state: TrafficState,
     }),
   },
   'traffic:stop': {
-    request: TrafficProject,
+    request: TrafficPlaced,
     response: z.object({ state: TrafficState }),
   },
   'traffic:clear': {
-    request: TrafficProject,
+    request: TrafficPlaced,
     response: z.object({ captureId: z.string().min(1), seq: z.number().int().nonnegative() }),
   },
   'traffic:configure': {
-    request: TrafficProject.extend({ config: TrafficConfig }).strict(),
+    request: TrafficPlaced.extend({ config: TrafficConfig }).strict(),
     response: z.object({ state: TrafficState, failure: TrafficFailure.nullable() }),
   },
   'traffic:selectSource': {
-    request: TrafficProject.extend({ source: TrafficSourceShape }).strict(),
+    request: TrafficPlaced.extend({ source: TrafficSourceShape }).strict(),
     response: z.object({ state: TrafficState }),
   },
   'traffic:detail': {

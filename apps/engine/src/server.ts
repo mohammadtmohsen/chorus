@@ -132,31 +132,6 @@ export async function serveEngine(
   for (const channel of Object.keys(IPC_CONTRACT) as IpcChannel[])
     registrar.handle(channel, (_event, raw) => dispatch(handlers, channel, raw))
   const generation = new GenerationIpc(runtime.generations, registrar)
-  const traffic = new TrafficIpc(
-    {
-      registry: runtime.trafficRegistry(),
-      isAdopted: (id) => runtime.projects.get(id) !== null,
-      legacy: () => runtime.legacyTraffic(),
-      decideLegacy: (keep) => {
-        runtime.decideLegacyTraffic(keep)
-      },
-      capture: (id, change) => runtime.projectRunner().captureOnly(id, change),
-    },
-    registrar
-  )
-  const run = new RunIpc(
-    {
-      runner: runtime.projectRunner(),
-      project: (id) => runtime.projects.get(id),
-      isAdopted: (id) => runtime.projects.get(id) !== null,
-      setCommands: (id, commands) => {
-        runtime.setRunCommands(id, commands)
-      },
-      detect: detectScripts,
-      platform: process.platform,
-    },
-    registrar
-  )
   const keyOfFolder = (path: string): string => canonicalKey(path, platformCaseSensitivity())
   const repos = new ProjectRepos({
     project: (id) => runtime.projects.get(id),
@@ -166,6 +141,34 @@ export async function serveEngine(
     status: readRepoStatus,
     watch: watchTopLevel,
   })
+  runtime.useRepos(repos)
+  const traffic = new TrafficIpc(
+    {
+      registry: runtime.trafficRegistry(),
+      repos,
+      isAdopted: (id) => runtime.projects.get(id) !== null,
+      legacy: () => runtime.legacyTraffic(),
+      decideLegacy: (keep) => {
+        runtime.decideLegacyTraffic(keep)
+      },
+      capture: (id, change, repo) => runtime.projectRunner().captureOnly(id, change, repo),
+    },
+    registrar
+  )
+  const run = new RunIpc(
+    {
+      runner: runtime.projectRunner(),
+      project: (id, repo) => runtime.runProject(id, repo),
+      repos,
+      isAdopted: (id) => runtime.projects.get(id) !== null,
+      setCommands: (id, repo, commands) => {
+        runtime.setRunCommands(id, commands, repo)
+      },
+      detect: detectScripts,
+      platform: process.platform,
+    },
+    registrar
+  )
   const git = new GitIpc(
     {
       service: new GitBoxService({

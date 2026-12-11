@@ -432,6 +432,57 @@ const PROJECT_SELECT = `
     LEFT JOIN repo_ports t
            ON t.host = p.host AND t.canonical_key = p.canonical_key AND t.role = 'traffic'`
 
+const FOLDER_SETTINGS_SELECT = `
+  SELECT r.traffic_origin, t.port AS traffic_port,
+         COALESCE(r.traffic_access, '${DEFAULT_TRAFFIC_ACCESS}') AS traffic_access,
+         r.traffic_env_var, r.run_commands
+    FROM (SELECT @host AS host, @key AS canonical_key) f
+    LEFT JOIN repos r ON r.host = f.host AND r.canonical_key = f.canonical_key
+    LEFT JOIN repo_ports t
+           ON t.host = f.host AND t.canonical_key = f.canonical_key AND t.role = 'traffic'`
+
+export type FolderSettings = Pick<
+  Project,
+  'trafficOrigin' | 'trafficEnvVar' | 'trafficPort' | 'trafficAccess' | 'runCommands'
+>
+
+export interface TrafficConfigInput {
+  readonly trafficOrigin?: string | null
+  readonly trafficPort?: number | null
+  readonly trafficAccess?: TrafficAccess
+  readonly trafficEnvVar?: string | null
+}
+
+interface FolderTraffic {
+  readonly origin: string | null
+  readonly port: number | null
+  readonly access: TrafficAccess
+  readonly envVar: string | null
+}
+
+type FolderSettingsRow = Pick<
+  ProjectRow,
+  'traffic_origin' | 'traffic_env_var' | 'traffic_port' | 'traffic_access' | 'run_commands'
+>
+
+function mergedTraffic(current: FolderSettings, input: TrafficConfigInput): FolderTraffic {
+  return {
+    origin:
+      input.trafficOrigin === undefined
+        ? current.trafficOrigin
+        : TrafficOrigin.nullable().parse(input.trafficOrigin),
+    port:
+      input.trafficPort === undefined
+        ? current.trafficPort
+        : TrafficPort.nullable().parse(input.trafficPort),
+    access: TrafficAccesses.parse(input.trafficAccess ?? current.trafficAccess),
+    envVar:
+      input.trafficEnvVar === undefined
+        ? current.trafficEnvVar
+        : TrafficEnvVar.nullable().parse(input.trafficEnvVar),
+  }
+}
+
 /**
  * The project registry — create, find, rename, relocate, forget.
  *
@@ -800,35 +851,40 @@ export class ProjectStore {
     return run()
   }
 
-  setTrafficConfig(
-    projectId: string,
-    input: {
-      readonly trafficOrigin?: string | null
-      readonly trafficPort?: number | null
-      readonly trafficAccess?: TrafficAccess
-      readonly trafficEnvVar?: string | null
-    }
-  ): Project {
+  setTrafficConfig(projectId: string, input: TrafficConfigInput): Project {
     const run = this.db.transaction((): void => {
-      const current = this.require(projectId)
-      this.writeTrafficConfig(projectId, {
-        origin:
-          input.trafficOrigin === undefined
-            ? current.trafficOrigin
-            : TrafficOrigin.nullable().parse(input.trafficOrigin),
-        port:
-          input.trafficPort === undefined
-            ? current.trafficPort
-            : TrafficPort.nullable().parse(input.trafficPort),
-        access: TrafficAccesses.parse(input.trafficAccess ?? current.trafficAccess),
-        envVar:
-          input.trafficEnvVar === undefined
-            ? current.trafficEnvVar
-            : TrafficEnvVar.nullable().parse(input.trafficEnvVar),
-      })
+      this.writeTrafficConfig(projectId, mergedTraffic(this.require(projectId), input))
     })
     run()
     return this.require(projectId)
+  }
+
+  folderSettings(folder: Pick<RepoFolder, 'host' | 'key'>): FolderSettings {
+    const row = this.db
+      .prepare(FOLDER_SETTINGS_SELECT)
+      .get({ host: folder.host, key: folder.key }) as FolderSettingsRow
+    return {
+      trafficOrigin: row.traffic_origin,
+      trafficEnvVar: row.traffic_env_var,
+      trafficPort: measure(row.traffic_port),
+      trafficAccess: trafficAccessOf(row.traffic_access),
+      runCommands: parseRunCommands(row.run_commands),
+    }
+  }
+
+  setFolderRunCommands(folder: RepoFolder, commands: RunCommands | null): FolderSettings {
+    const value = commands === null ? null : JSON.stringify(RunCommands.parse(commands))
+    this.repos.setRunCommands(folder, value)
+    return this.folderSettings(folder)
+  }
+
+  setFolderTrafficConfig(folder: RepoFolder, input: TrafficConfigInput): FolderSettings {
+    const run = this.db.transaction((): void => {
+      const current = this.folderSettings(folder)
+      this.writeFolderTraffic(folder, current.trafficPort, mergedTraffic(current, input))
+    })
+    run()
+    return this.folderSettings(folder)
   }
 
   legacyTrafficImport(): TrafficLegacyImport {
@@ -944,6 +1000,10 @@ export class ProjectStore {
 
   nextTrafficPort(projectId: string, from: number): number {
     this.require(projectId)
+    return this.nextFolderTrafficPort(from)
+  }
+
+  nextFolderTrafficPort(from: number): number {
     if (this.trafficOwnershipUnknown()) throw new UnknownTrafficOwnershipError()
     const base = TrafficPort.parse(from)
     const last = Math.min(base + TRAFFIC_PORT_SPAN - 1, 65_535)
@@ -1006,18 +1066,17 @@ export class ProjectStore {
     return row === undefined ? null : (row.id as ProjectId)
   }
 
-  private writeTrafficConfig(
-    projectId: string,
-    next: {
-      readonly origin: string | null
-      readonly port: number | null
-      readonly access: TrafficAccess
-      readonly envVar: string | null
-    }
+  private writeTrafficConfig(projectId: string, next: FolderTraffic): void {
+    this.writeFolderTraffic(this.folderOf(projectId), this.require(projectId).trafficPort, next)
+  }
+
+  private writeFolderTraffic(
+    folder: RepoFolder,
+    currentPort: number | null,
+    next: FolderTraffic
   ): void {
-    const folder = this.folderOf(projectId)
     if (next.port !== null) {
-      if (next.port !== this.require(projectId).trafficPort && this.trafficOwnershipUnknown()) {
+      if (next.port !== currentPort && this.trafficOwnershipUnknown()) {
         throw new UnknownTrafficOwnershipError()
       }
       const refusal = this.trafficPortRefusal(next.port, folder)

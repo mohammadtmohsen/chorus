@@ -20,6 +20,7 @@ import type {
   ProjectTrafficRegistry,
   ProjectTrafficState,
 } from './project-traffic.js'
+import { unitKey, type ProjectRepos } from './project-repos.js'
 
 const PENDING_LIMIT = 64
 const PENDING_BYTES = 256 * 1_024
@@ -56,6 +57,7 @@ interface Subscription {
   readonly id: string
   readonly webContents: ShellClient
   readonly projectId: string
+  readonly repo: string | undefined
   pending: TrafficPush[]
   pendingBytes: number
   outstanding: boolean
@@ -63,10 +65,15 @@ interface Subscription {
 
 interface Deps {
   readonly registry: ProjectTrafficRegistry
+  readonly repos: Pick<ProjectRepos, 'resolveOpen'>
   readonly isAdopted: (projectId: string) => boolean
   readonly legacy: () => TrafficLegacy
   readonly decideLegacy: (keep: boolean) => void
-  readonly capture?: (projectId: string, change: 'start' | 'stop') => Promise<ProjectTrafficState>
+  readonly capture?: (
+    projectId: string,
+    change: 'start' | 'stop',
+    repo: string | undefined
+  ) => Promise<ProjectTrafficState>
 }
 
 export class TrafficIpc {
@@ -76,7 +83,7 @@ export class TrafficIpc {
   >()
   private readonly subscriptions = new Map<string, Subscription>()
   private readonly byDocument = new Map<string, Map<string, string>>()
-  private readonly live = new Set<string>()
+  private readonly live = new Map<string, string>()
   private readonly deps: Deps
   private readonly detach: () => void
 
@@ -88,7 +95,7 @@ export class TrafficIpc {
     for (const channel of TRAFFIC_CHANNELS) this.register(channel)
     this.detach = deps.registry.subscribe((push) => {
       this.deliver(push)
-      if (push.kind === 'state') this.track(push.projectId, push.state.capturing)
+      if (push.kind === 'state') this.track(push.projectId, push.repo, push.state.capturing)
     })
   }
 
@@ -128,11 +135,11 @@ export class TrafficIpc {
     })
   }
 
-  private run(
+  private async run(
     channel: TrafficChannel,
     event: ShellRequest,
     request: TrafficRequest<TrafficChannel>
-  ): unknown {
+  ): Promise<unknown> {
     const role = this.role(event)
     if (role === null) throw new Error('Traffic is not available to this document')
 
@@ -145,13 +152,13 @@ export class TrafficIpc {
       case 'traffic:live':
         return { projectIds: this.liveFor(role) }
       case 'traffic:attach':
-        return this.attach(event, role, request as { projectId: string })
+        return this.attach(event, role, request as { projectId: string; repo?: string })
       case 'traffic:detach':
         return this.detachSubscription(event, request as { subscriptionId: string })
       case 'traffic:ack':
         return this.ack(event, request as { subscriptionId: string; seq: number })
       case 'traffic:snapshot':
-        return this.snapshot(role, request as { projectId: string; subscriptionId: string })
+        return this.snapshot(event, role, request as { projectId: string; subscriptionId: string })
       case 'traffic:detail':
         return this.detail(role, request as TrafficDetailRequest)
       case 'traffic:readBody':
@@ -165,65 +172,88 @@ export class TrafficIpc {
     }
   }
 
-  private act(
+  private async act(
     channel: TrafficAction,
     role: ShellRole,
     request: TrafficRequest<TrafficChannel>
-  ): unknown {
+  ): Promise<unknown> {
     const projectId = (request as { projectId?: string }).projectId ?? null
     if (projectId === null || !this.mayInspect(role, projectId)) {
       throw new Error('That project is not this shell’s to inspect')
     }
+    const repo = await this.repoOf(projectId, (request as { repo?: string }).repo)
     const registry = this.deps.registry
 
     switch (channel) {
       case 'traffic:start':
-        return this.capture(projectId, 'start').then((next) => ({ state: next }))
+        return this.capture(projectId, 'start', repo).then((next) => ({ state: next }))
       case 'traffic:stop':
-        return this.capture(projectId, 'stop').then((next) => ({ state: next }))
+        return this.capture(projectId, 'stop', repo).then((next) => ({ state: next }))
       case 'traffic:clear':
-        return registry.clear(projectId)
+        return registry.clear(projectId, repo)
       case 'traffic:configure': {
         const config = (request as { config: Record<string, unknown> }).config
         return registry
-          .configure(projectId, {
-            origin: config['origin'] as string | null | undefined,
-            port: config['port'] as number | null | undefined,
-            access: config['access'] as 'loopback' | 'lan' | undefined,
-            host: config['host'] as string | null | undefined,
-            envVar: config['envVar'] as string | null | undefined,
-          })
+          .configure(
+            projectId,
+            {
+              origin: config['origin'] as string | null | undefined,
+              port: config['port'] as number | null | undefined,
+              access: config['access'] as 'loopback' | 'lan' | undefined,
+              host: config['host'] as string | null | undefined,
+              envVar: config['envVar'] as string | null | undefined,
+            },
+            repo
+          )
           .then((next) => ({ state: next, failure: next.failure }))
       }
       case 'traffic:selectSource':
         return {
           state: registry.selectSource(
             projectId,
-            (request as { source: TrafficSourceShape }).source
+            (request as { source: TrafficSourceShape }).source,
+            repo
           ),
         }
     }
   }
 
-  private capture(projectId: string, change: 'start' | 'stop'): Promise<ProjectTrafficState> {
-    const routed = this.deps.capture
-    if (routed !== undefined) return routed(projectId, change)
-    const registry = this.deps.registry
-    return change === 'start' ? registry.start(projectId) : registry.stop(projectId)
+  private async repoOf(projectId: string, asked: string | undefined): Promise<string | undefined> {
+    if (asked === undefined) return undefined
+    const resolved = await this.deps.repos.resolveOpen(projectId, asked)
+    if (resolved.kind !== 'repo') throw new Error('That repository is not part of this project')
+    return resolved.atRoot ? undefined : resolved.repo.id
   }
 
-  private attach(event: ShellRequest, role: ShellRole, request: { projectId: string }): unknown {
+  private capture(
+    projectId: string,
+    change: 'start' | 'stop',
+    repo: string | undefined
+  ): Promise<ProjectTrafficState> {
+    const routed = this.deps.capture
+    if (routed !== undefined) return routed(projectId, change, repo)
+    const registry = this.deps.registry
+    return change === 'start' ? registry.start(projectId, repo) : registry.stop(projectId, repo)
+  }
+
+  private async attach(
+    event: ShellRequest,
+    role: ShellRole,
+    request: { projectId: string; repo?: string }
+  ): Promise<unknown> {
     if (!this.mayInspect(role, request.projectId)) {
       throw new Error('That project is not this shell’s to inspect')
     }
-    const journal = this.deps.registry.open(request.projectId)
-    const current = this.deps.registry.state(request.projectId)
+    const repo = await this.repoOf(request.projectId, request.repo)
+    const journal = this.deps.registry.open(request.projectId, repo)
+    const current = this.deps.registry.state(request.projectId, repo)
     if (current === null) {
       throw new Error('That project is not in the registry')
     }
 
+    const key = unitKey(request.projectId, repo)
     const projects = this.byDocument.get(event.sender.id) ?? new Map<string, string>()
-    const previous = projects.get(request.projectId)
+    const previous = projects.get(key)
     if (previous !== undefined) this.subscriptions.delete(previous)
 
     const id = randomUUID()
@@ -231,11 +261,12 @@ export class TrafficIpc {
       id,
       webContents: event.sender,
       projectId: request.projectId,
+      repo,
       pending: [],
       pendingBytes: 0,
       outstanding: false,
     })
-    projects.set(request.projectId, id)
+    projects.set(key, id)
     this.byDocument.set(event.sender.id, projects)
 
     return {
@@ -252,8 +283,9 @@ export class TrafficIpc {
     if (subscription === null) return { ok: true }
     this.subscriptions.delete(subscription.id)
     const projects = this.byDocument.get(event.sender.id)
-    if (projects?.get(subscription.projectId) === subscription.id) {
-      projects.delete(subscription.projectId)
+    const key = unitKey(subscription.projectId, subscription.repo)
+    if (projects?.get(key) === subscription.id) {
+      projects.delete(key)
     }
     if (projects?.size === 0) this.byDocument.delete(event.sender.id)
     return { ok: true }
@@ -268,13 +300,18 @@ export class TrafficIpc {
   }
 
   private snapshot(
+    event: ShellRequest,
     role: ShellRole,
     request: { projectId: string; subscriptionId: string }
   ): unknown {
     if (!this.mayInspect(role, request.projectId)) {
       throw new Error('That project is not this shell’s to inspect')
     }
-    const journal = this.deps.registry.journal(request.projectId)
+    const subscription = this.own(event, request.subscriptionId)
+    if (subscription?.projectId !== request.projectId) {
+      throw new Error('That subscription is not this document’s')
+    }
+    const journal = this.deps.registry.journal(request.projectId, subscription.repo)
     if (journal === null) throw new Error('That project has no traffic history yet')
     return { ...journal, complete: true }
   }
@@ -288,19 +325,25 @@ export class TrafficIpc {
    * difference between "not yours" and "not there" to learn that a request
    * exists.
    */
-  private detail(role: ShellRole, request: TrafficDetailRequest): TrafficDetailResult {
+  private async detail(
+    role: ShellRole,
+    request: TrafficDetailRequest
+  ): Promise<TrafficDetailResult> {
     const key = {
       projectId: request.projectId,
+      ...(request.repo === undefined ? {} : { repo: request.repo }),
       captureId: request.captureId,
       requestId: request.requestId,
     }
     if (!this.mayInspect(role, request.projectId)) {
       throw new Error('That project is not this shell’s to inspect')
     }
+    const repo = await this.repoOf(request.projectId, request.repo)
     const detail = this.deps.registry.detail(
       request.projectId,
       request.captureId,
-      request.requestId
+      request.requestId,
+      repo
     )
     return detail === null ? { kind: 'not-found', key } : { kind: 'detail', detail }
   }
@@ -312,21 +355,27 @@ export class TrafficIpc {
   ): Promise<TrafficReadResult> {
     const key = {
       projectId: request.projectId,
+      ...(request.repo === undefined ? {} : { repo: request.repo }),
       captureId: request.captureId,
       requestId: request.requestId,
     }
     if (!this.mayInspect(role, request.projectId)) {
       throw new Error('That project is not this shell’s to inspect')
     }
-    if (this.own(event, request.subscriptionId) === null) return { kind: 'not-found', key }
+    const subscription = this.own(event, request.subscriptionId)
+    if (subscription?.projectId !== request.projectId) return { kind: 'not-found', key }
+    const repo = await this.repoOf(request.projectId, request.repo)
+    if (subscription.repo !== repo) return { kind: 'not-found', key }
     if (request.representation === 'decoded') {
       await this.deps.registry.decodedReady(
         request.projectId,
         request.captureId,
         request.requestId,
-        request.side
+        request.side,
+        repo
       )
     }
+    if (this.own(event, request.subscriptionId) !== subscription) return { kind: 'not-found', key }
     return this.deps.registry.bodyPage(
       request.projectId,
       request.captureId,
@@ -334,13 +383,15 @@ export class TrafficIpc {
       request.side,
       request.representation,
       request.offset,
-      request.length
+      request.length,
+      repo
     )
   }
 
   private deliver(push: ProjectTrafficPush): void {
+    const pushed = unitKey(push.projectId, push.repo)
     for (const subscription of this.subscriptions.values()) {
-      if (subscription.projectId !== push.projectId) continue
+      if (unitKey(subscription.projectId, subscription.repo) !== pushed) continue
       const next = this.toIpcPush(push, subscription.id)
       const size = bytesOf(next)
       if (
@@ -364,10 +415,11 @@ export class TrafficIpc {
     }
   }
 
-  private track(projectId: string, capturing: boolean): void {
-    if (this.live.has(projectId) === capturing) return
-    if (capturing) this.live.add(projectId)
-    else this.live.delete(projectId)
+  private track(projectId: string, repo: string | undefined, capturing: boolean): void {
+    const key = unitKey(projectId, repo)
+    if (this.live.has(key) === capturing) return
+    if (capturing) this.live.set(key, projectId)
+    else this.live.delete(key)
     for (const shell of this.shells.values()) {
       if (shell.webContents.isGone()) continue
       shell.webContents.send(TRAFFIC_LIVE_PUSH_CHANNEL, { projectIds: this.liveFor(shell.role) })
@@ -375,7 +427,7 @@ export class TrafficIpc {
   }
 
   private liveFor(role: ShellRole): string[] {
-    const all = [...this.live]
+    const all = [...new Set(this.live.values())]
     return role.kind === 'detached' ? all.filter((id) => id === role.projectId) : all
   }
 
