@@ -23,6 +23,7 @@ import {
   type ReviewDiffOpened,
   type ReviewDiffOpenedFile,
 } from './review-diff.js'
+import { inProject, repoPrefix } from './review-address.js'
 
 const SOURCE_CONTROL_ID = 'chorus.gitReview'
 const ROW_SCHEME = 'chorus-merge-request'
@@ -104,6 +105,9 @@ export async function startGitReviewExtension(
   >()
   const openedFiles = new Map<string, ReviewDiffOpenedFile>()
   let activeReview: GitReviewReady | null = null
+  let activePlace = ''
+  const placed = (): { readonly repoPath?: string } =>
+    activePlace === '' ? {} : { repoPath: activePlace }
   const decorationChanges = new api.EventEmitter<undefined>()
   let decorations = new Map<string, FileDecoration>()
   const decorationProvider = api.window.registerFileDecorationProvider({
@@ -113,7 +117,7 @@ export async function startGitReviewExtension(
   const resourceOf = (iid: number, versionId: number, path: string): Uri =>
     api.Uri.from({
       scheme: ROW_SCHEME,
-      authority: reviewAuthority('modified', iid, versionId),
+      authority: reviewAuthority('modified', iid, versionId, activePlace),
       path: `/${path}`,
     })
   let sourceControl: SourceControl | null = null
@@ -131,7 +135,11 @@ export async function startGitReviewExtension(
     threadIds.clear()
   }
   const rememberOpened = (event: ReviewDiffOpened): boolean => {
-    if (activeReview?.mr.iid !== event.iid || activeReview.version.id !== event.versionId) {
+    if (
+      activeReview?.mr.iid !== event.iid ||
+      activeReview.version.id !== event.versionId ||
+      event.repoPath !== activePlace
+    ) {
       return false
     }
     for (const file of event.files) {
@@ -276,23 +284,43 @@ export async function startGitReviewExtension(
       const review = activeReview
       if (review === null) return
       const root = api.workspace.workspaceFolders?.[0]?.uri
-      const authority = reviewAuthority('original', review.mr.iid, review.version.id)
-      const paths = new Set(review.files.map((file) => file.path))
+      const authority = reviewAuthority('original', review.mr.iid, review.version.id, activePlace)
+      const modifiedAuthority = reviewAuthority(
+        'modified',
+        review.mr.iid,
+        review.version.id,
+        activePlace
+      )
+      const entries = new Map(review.files.map((file) => [file.path, file]))
       const newFiles: ReviewDiffOpenedFile[] = []
       const found = new Set<string>()
       const include = (original: Uri, modified: Uri): void => {
         if (original.scheme !== REVIEW_SCHEME || original.authority !== authority) return
         const workspace = modified.scheme !== REVIEW_SCHEME
+        if (!workspace && modified.authority !== modifiedAuthority) return
+        const child = activePlace !== ''
         let path = modified.path.replace(/^\/+/, '')
-        if (workspace) {
-          if (root?.scheme !== modified.scheme || root.authority !== modified.authority) {
+        if (workspace || child) {
+          if (root === undefined) return
+          if (
+            workspace &&
+            (root.scheme !== modified.scheme || root.authority !== modified.authority)
+          ) {
             return
           }
-          const prefix = `${root.path.replace(/\/+$/, '')}/`
+          const prefix = child
+            ? repoPrefix(root.path, activePlace)
+            : `${root.path.replace(/\/+$/, '')}/`
           if (!modified.path.startsWith(prefix)) return
           path = modified.path.slice(prefix.length)
         }
-        if (!paths.has(path)) return
+        const entry = entries.get(path)
+        if (entry === undefined) return
+        const originalPath =
+          root !== undefined && (workspace || child)
+            ? api.Uri.joinPath(root, inProject(entry.oldPath, activePlace)).path
+            : `/${entry.oldPath}`
+        if (original.path !== originalPath) return
         const file: ReviewDiffOpenedFile = {
           path,
           original: original.toString(),
@@ -316,7 +344,14 @@ export async function startGitReviewExtension(
         }
       }
       if (newFiles.length === 0) return
-      if (!rememberOpened({ iid: review.mr.iid, versionId: review.version.id, files: newFiles })) {
+      if (
+        !rememberOpened({
+          iid: review.mr.iid,
+          versionId: review.version.id,
+          repoPath: activePlace,
+          files: newFiles,
+        })
+      ) {
         return
       }
       renderComments(newFiles, false)
@@ -334,8 +369,9 @@ export async function startGitReviewExtension(
     const identity =
       review === null
         ? ''
-        : `${String(review.mr.iid)}:${String(review.version.id)}:${review.version.display.headSha}`
+        : `${state.repoPath}:${String(review.mr.iid)}:${String(review.version.id)}:${review.version.display.headSha}`
     activeReview = review
+    activePlace = state.repoPath
     if (identity !== shown) {
       clearComments()
       openedFiles.clear()
@@ -349,7 +385,8 @@ export async function startGitReviewExtension(
         review.mr.iid,
         review.version.id,
         review.version.display.headSha,
-        review.version.display.baseSha
+        review.version.display.baseSha,
+        state.repoPath
       )
       for (const event of pendingOpened.splice(0)) rememberOpened(event)
       renderComments([...openedFiles.values()], true)
@@ -392,7 +429,7 @@ export async function startGitReviewExtension(
       command: {
         command: 'chorus.gitReview.openDiff',
         title: labels.title,
-        arguments: [{ kind: 'openDiff', iid, versionId, path: file.path }],
+        arguments: [{ kind: 'openDiff', iid, versionId, path: file.path, ...placed() }],
       },
     }))
     sourceControl = next
@@ -493,7 +530,13 @@ export async function startGitReviewExtension(
         ) {
           return failWrite(labels.actionFailed)
         }
-        await sendWrite({ kind: 'reply', iid: id.iid, discussionId: id.discussionId, body })
+        await sendWrite({
+          kind: 'reply',
+          iid: id.iid,
+          discussionId: id.discussionId,
+          body,
+          ...placed(),
+        })
         return
       }
       const context = contextFor(thread.uri)
@@ -510,6 +553,7 @@ export async function startGitReviewExtension(
         side: context.side,
         line: thread.range.start.line + 1,
         body,
+        ...placed(),
       })
       thread.dispose()
     }).finally(() => {
@@ -527,7 +571,13 @@ export async function startGitReviewExtension(
       ) {
         return failWrite(labels.actionFailed)
       }
-      await sendWrite({ kind: 'resolve', iid: id.iid, discussionId: id.discussionId, resolved })
+      await sendWrite({
+        kind: 'resolve',
+        iid: id.iid,
+        discussionId: id.discussionId,
+        resolved,
+        ...placed(),
+      })
     })
   const writeCommands = [
     api.commands.registerCommand('chorus.gitReview.comment', (raw: unknown) => submit(raw, false)),

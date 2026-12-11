@@ -1,14 +1,27 @@
 import { z } from 'zod'
 
+export function isRepoPath(value: string): boolean {
+  return (
+    value === '' ||
+    (value.length <= 1024 &&
+      !/^[A-Za-z]:(\/|$)/.test(value) &&
+      !value.includes('\\') &&
+      !value.split('/').some((segment) => segment === '' || segment === '.' || segment === '..'))
+  )
+}
+
+export const RepoPath = z.string().refine(isRepoPath)
+
 export const GitProject = z
   .object({ projectId: z.string().min(1), repo: z.string().min(1).optional() })
   .strict()
+
+export const GitPlaced = GitProject.extend({ repoPath: RepoPath.optional() }).strict()
 
 export const GitFailure = z.enum([
   'not-local',
   'repo-required',
   'unknown-repo',
-  'editor-root-only',
   'not-a-repository',
   'dirty',
   'agent-busy',
@@ -182,6 +195,7 @@ export const GitReviewEnvelope = z.object({
   projectId: z.string().min(1),
   repo: z.string().min(1).nullable().default(null),
   atRoot: z.boolean().default(true),
+  repoPath: RepoPath.nullable().default(null),
   revision: z.number().int().nonnegative(),
   review: GitReviewReady.nullable(),
 })
@@ -204,7 +218,8 @@ export type GitReviewReply = z.infer<typeof GitReviewReply>
 export const GIT_REVIEW_PUSH_CHANNEL = 'git:reviewChanged'
 
 export const GitReviewRequest = GitProject.extend({ iid: z.number().int().positive() }).strict()
-export const GitReviewVersionRequest = GitReviewRequest.extend({
+const GitPlacedReviewRequest = GitPlaced.extend({ iid: z.number().int().positive() }).strict()
+export const GitReviewVersionRequest = GitPlacedReviewRequest.extend({
   versionId: z.number().int().positive(),
 }).strict()
 export const GitReviewFileRequest = GitReviewVersionRequest.extend({
@@ -223,11 +238,11 @@ export const GitCommentRequest = GitReviewFileRequest.extend({
   line: z.number().int().positive(),
   body: GitCommentBody,
 }).strict()
-export const GitReplyRequest = GitReviewRequest.extend({
+export const GitReplyRequest = GitPlacedReviewRequest.extend({
   discussionId: z.string().min(1),
   body: GitCommentBody,
 }).strict()
-export const GitResolveRequest = GitReviewRequest.extend({
+export const GitResolveRequest = GitPlacedReviewRequest.extend({
   discussionId: z.string().min(1),
   resolved: z.boolean(),
 }).strict()
@@ -328,7 +343,7 @@ export const GIT_CONTRACT = {
   'git:state': { request: GitProject, response: GitBoxState },
   'git:requests': { request: GitProject, response: GitRequests },
   'git:review': { request: GitReviewRequest, response: GitReviewReply },
-  'git:activeReview': { request: GitProject, response: GitReviewEnvelope },
+  'git:activeReview': { request: GitPlaced, response: GitReviewEnvelope },
   'git:closeReview': { request: GitProject, response: GitReviewEnvelope },
   'git:reviewFile': {
     request: GitReviewFileReadRequest,

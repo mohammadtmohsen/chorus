@@ -719,7 +719,11 @@ void app.whenReady().then(async () => {
     comment: (owner, request) => invokeReview(owner, 'git:comment', request),
     reply: (owner, request) => invokeReview(owner, 'git:reply', request),
     resolve: (owner, request) => invokeReview(owner, 'git:resolve', request),
-    state: (owner, projectId) => invokeReview(owner, 'git:activeReview', { projectId }),
+    state: (owner, projectId, repoPath) =>
+      invokeReview(owner, 'git:activeReview', {
+        projectId,
+        ...(repoPath === '' ? {} : { repoPath }),
+      }),
     openDiff: (owner, request) => invokeReview(owner, 'git:openDiff', request),
   })
   setWorkbenchLanguageModelSource({

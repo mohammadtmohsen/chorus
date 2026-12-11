@@ -155,12 +155,14 @@ export async function answerEngineHostCall(
         ...(revealPath === undefined ? {} : { revealPath }),
       })
     }
-    case 'editor.openReviewDiff': {
+    case 'editor.openReviewDiff':
+    case 'editor.openRepoReviewDiff': {
       const place = EditorPlace.parse(params['place'])
-      return await requestWorkbenchReviewDiff(
-        place.root,
-        EditorReviewDiffRequest.parse(params['request'])
-      )
+      const request = EditorReviewDiffRequest.parse(params['request'])
+      if ((request.repoPath !== undefined) !== (method === 'editor.openRepoReviewDiff')) {
+        throw new Error(messages.extension.channelRefused)
+      }
+      return await requestWorkbenchReviewDiff(place.root, request)
     }
     case 'editor.edit':
       return await requestWorkbenchEdit(

@@ -1,5 +1,5 @@
 import { readFile, stat } from 'node:fs/promises'
-import { isAbsolute, relative } from 'node:path'
+import { isAbsolute, relative, sep } from 'node:path'
 import {
   fastForward,
   fetchBranches,
@@ -39,6 +39,7 @@ import type {
   GitSyncNote,
   MrRow,
 } from '../shared/git-ipc.js'
+import { isRepoPath } from '../shared/git-ipc.js'
 import type { WorkbenchReviewDiffFile } from '../shared/workbench-ipc.js'
 import type {
   GitLabDirectory,
@@ -65,7 +66,13 @@ export interface GitBoxDeps {
   readonly projectBusy: (projectId: string) => boolean
   readonly repos: Pick<
     ProjectRepos,
-    'resolve' | 'resolveOpen' | 'knownReposOf' | 'rootRepoOf' | 'projectsContaining'
+    | 'resolve'
+    | 'resolveOpen'
+    | 'resolvePath'
+    | 'resolvePathOpen'
+    | 'knownReposOf'
+    | 'rootRepoOf'
+    | 'projectsContaining'
   >
   readonly gitlab: GitLabDirectory
   readonly marks: ReviewMarksStore
@@ -90,6 +97,8 @@ interface Place {
   readonly key: string
   readonly root: string
   readonly atRoot: boolean
+  readonly projectRoot: string
+  readonly repoPath: string
 }
 
 interface CloneCandidate {
@@ -286,8 +295,8 @@ export class GitBoxService {
     }
   }
 
-  activeReview(projectId: string, repo?: string): GitReviewEnvelope {
-    const place = this.knownPlace(projectId, repo)
+  activeReview(projectId: string, repo?: string, repoPath?: string): GitReviewEnvelope {
+    const place = this.knownPlace(projectId, repo, repoPath)
     return typeof place === 'string' ? emptyEnvelope(projectId) : this.envelopeOf(place)
   }
 
@@ -358,6 +367,7 @@ export class GitBoxService {
       projectId: place.projectId,
       repo: place.repoId,
       atRoot: place.atRoot,
+      repoPath: place.repoPath,
       revision: this.reviewRevisions.get(place.key) ?? 0,
       review: session === undefined ? null : this.reviewState(session),
     }
@@ -371,7 +381,7 @@ export class GitBoxService {
   }
 
   async comment(request: GitRequest<'git:comment'>): Promise<GitResponse<'git:comment'>> {
-    const place = await this.placeOf(request.projectId, request.repo)
+    const place = await this.placeOf(request.projectId, request.repo, request.repoPath)
     if (typeof place === 'string') return { failure: place, retryAt: null, error: null }
     return this.exclusive(`review:${place.key}`, async (): Promise<GitResponse<'git:comment'>> => {
       const guarded = await this.guardReview(request, place)
@@ -393,7 +403,7 @@ export class GitBoxService {
   }
 
   async reply(request: GitRequest<'git:reply'>): Promise<GitResponse<'git:reply'>> {
-    const place = await this.placeOf(request.projectId, request.repo)
+    const place = await this.placeOf(request.projectId, request.repo, request.repoPath)
     if (typeof place === 'string') return { failure: place, retryAt: null, error: null }
     return this.exclusive(`review:${place.key}`, async (): Promise<GitResponse<'git:reply'>> => {
       const guarded = await this.guardDiscussion(request, place)
@@ -409,7 +419,7 @@ export class GitBoxService {
   }
 
   async resolve(request: GitRequest<'git:resolve'>): Promise<GitResponse<'git:resolve'>> {
-    const place = await this.placeOf(request.projectId, request.repo)
+    const place = await this.placeOf(request.projectId, request.repo, request.repoPath)
     if (typeof place === 'string') return { failure: place, retryAt: null, error: null }
     return this.exclusive(`review:${place.key}`, async (): Promise<GitResponse<'git:resolve'>> => {
       const guarded = await this.guardDiscussion(request, place)
@@ -425,7 +435,7 @@ export class GitBoxService {
   }
 
   async approve(request: GitRequest<'git:approve'>): Promise<GitResponse<'git:approve'>> {
-    const place = await this.placeOf(request.projectId, request.repo)
+    const place = await this.placeOf(request.projectId, request.repo, request.repoPath)
     if (typeof place === 'string') return { failure: place, retryAt: null, error: null }
     return this.exclusive(`review:${place.key}`, async (): Promise<GitResponse<'git:approve'>> => {
       const guarded = await this.guardReviewVersion(request, place)
@@ -524,15 +534,14 @@ export class GitBoxService {
   }
 
   async openDiff(request: GitRequest<'git:openDiff'>): Promise<GitResponse<'git:openDiff'>> {
-    const place = await this.placeOf(request.projectId, request.repo)
+    const place = await this.placeOf(request.projectId, request.repo, request.repoPath)
     if (typeof place === 'string') return { failure: place, retryAt: null, error: null }
-    if (!place.atRoot) return { failure: 'editor-root-only', retryAt: null, error: null }
     const guarded = this.localReviewFile(request, place)
     if ('failure' in guarded) {
       return { failure: guarded.failure, retryAt: guarded.retryAt, error: null }
     }
     const { session, file } = guarded
-    if (!this.deps.editor.hasSurface({ host: LOCAL_HOST, root: session.root })) {
+    if (!this.deps.editor.hasSurface({ host: LOCAL_HOST, root: place.projectRoot })) {
       return { failure: 'no-editor', retryAt: null, error: null }
     }
     if (file.summary.binary || file.summary.tooLarge) {
@@ -571,9 +580,10 @@ export class GitBoxService {
       return { failure: 'head-moved', retryAt: null, error: null }
     }
     try {
-      const result = await this.deps.editor.openReviewDiff(session.root, {
+      const result = await this.deps.editor.openReviewDiff(place.projectRoot, {
         iid: request.iid,
         versionId: version.id,
+        ...placeOfReview(place),
         path: file.summary.path,
         oldPath: file.summary.oldPath,
         before: before.value.text,
@@ -596,17 +606,14 @@ export class GitBoxService {
   async openAllDiffs(
     request: GitRequest<'git:openAllDiffs'>
   ): Promise<GitResponse<'git:openAllDiffs'>> {
-    const place = await this.placeOf(request.projectId, request.repo)
+    const place = await this.placeOf(request.projectId, request.repo, request.repoPath)
     if (typeof place === 'string') return { failure: place, retryAt: null, error: null, skipped: 0 }
-    if (!place.atRoot) {
-      return { failure: 'editor-root-only', retryAt: null, error: null, skipped: 0 }
-    }
     const guarded = this.localReviewVersion(request, place)
     if ('failure' in guarded) {
       return { failure: guarded.failure, retryAt: guarded.retryAt, error: null, skipped: 0 }
     }
     const { session } = guarded
-    if (!this.deps.editor.hasSurface({ host: LOCAL_HOST, root: session.root })) {
+    if (!this.deps.editor.hasSurface({ host: LOCAL_HOST, root: place.projectRoot })) {
       return { failure: 'no-editor', retryAt: null, error: null, skipped: 0 }
     }
     const fetched = await this.exclusive(session.root, () => this.ensureReviewRefs(session))
@@ -672,9 +679,10 @@ export class GitBoxService {
     }
     if (files.length === 0) return { failure: null, retryAt: null, error: null, skipped }
     try {
-      const result = await this.deps.editor.openReviewDiff(session.root, {
+      const result = await this.deps.editor.openReviewDiff(place.projectRoot, {
         iid: request.iid,
         versionId: version.id,
+        ...placeOfReview(place),
         title: mainT('git.review.allChangesTitle', { iid: request.iid }),
         files,
       })
@@ -734,14 +742,14 @@ export class GitBoxService {
   }
 
   private async reopenReview(place: Place): Promise<void> {
-    if (!place.atRoot) return
     const session = this.reviews.get(place.key)
     if (session === undefined || !(await this.onReviewBranch(session))) return
     if (this.reviews.get(place.key) !== session) return
-    const result = await this.deps.editor.openReviewDiff(session.root, {
+    const result = await this.deps.editor.openReviewDiff(place.projectRoot, {
       kind: 'reopenActive',
       iid: session.snapshot.mr.iid,
       versionId: session.snapshot.version.id,
+      ...placeOfReview(place),
     })
     if (!result.ok) {
       this.deps.log?.error('review diff could not be reopened after checkout', undefined, {
@@ -830,7 +838,7 @@ export class GitBoxService {
   }
 
   async reviewFile(request: GitRequest<'git:reviewFile'>): Promise<GitResponse<'git:reviewFile'>> {
-    const place = await this.placeOf(request.projectId, request.repo)
+    const place = await this.placeOf(request.projectId, request.repo, request.repoPath)
     if (typeof place === 'string') {
       return { failure: place, retryAt: null, error: null, text: null }
     }
@@ -1141,38 +1149,61 @@ export class GitBoxService {
     }
   }
 
-  private async placeOf(projectId: string, repo: string | undefined): Promise<Place | GitFailure> {
+  private async placeOf(
+    projectId: string,
+    repo: string | undefined,
+    repoPath?: string
+  ): Promise<Place | GitFailure> {
     const before = this.deps.project(projectId)
     if (before === null) throw new Error(`No project ${projectId}`)
     if (before.host !== LOCAL_HOST) return 'not-local'
-    const resolved = await this.deps.repos.resolveOpen(projectId, repo)
+    const named = repoPath !== undefined && repoPath !== ''
+    const resolved = named
+      ? await this.deps.repos.resolvePathOpen(projectId, repoPath)
+      : await this.deps.repos.resolveOpen(projectId, repo)
     const project = this.deps.project(projectId)
     if (project === null) throw new Error(`No project ${projectId}`)
-    return this.placeFrom(project, resolved, repo)
+    return this.placeFrom(project, resolved, named ? repoPath : repo)
   }
 
-  private knownPlace(projectId: string, repo: string | undefined): Place | GitFailure {
+  private knownPlace(
+    projectId: string,
+    repo: string | undefined,
+    repoPath?: string
+  ): Place | GitFailure {
     const project = this.deps.project(projectId)
     if (project === null) return 'unknown-repo'
     if (project.host !== LOCAL_HOST) return 'not-local'
-    return this.placeFrom(project, this.deps.repos.resolve(projectId, repo), repo)
+    const named = repoPath !== undefined && repoPath !== ''
+    const resolved = named
+      ? this.deps.repos.resolvePath(projectId, repoPath)
+      : this.deps.repos.resolve(projectId, repo)
+    return this.placeFrom(project, resolved, named ? repoPath : repo)
   }
 
   private placeFrom(
     project: Project,
     resolved: RepoResolution,
-    repo: string | undefined
+    asked: string | undefined
   ): Place | GitFailure {
     if (resolved.kind === 'repo') {
+      const root = resolved.atRoot ? resolved.projectRoot : resolved.repo.root
+      const native = resolved.atRoot ? '' : relative(resolved.projectRoot, root)
+      const repoPath = native.split(sep).join('/')
+      if (!resolved.atRoot && (native === '' || isAbsolute(native) || !isRepoPath(repoPath))) {
+        return 'unknown-repo'
+      }
       return {
         projectId: project.id,
         repoId: resolved.repo.id,
         key: `${project.id}\u0000${resolved.repo.id}`,
-        root: resolved.atRoot ? resolved.projectRoot : resolved.repo.root,
+        root,
         atRoot: resolved.atRoot,
+        projectRoot: resolved.projectRoot,
+        repoPath,
       }
     }
-    if (resolved.kind === 'unknown-repo' && repo === undefined) {
+    if (resolved.kind === 'unknown-repo' && asked === undefined) {
       const root = this.deps.repos.rootRepoOf(project)
       return {
         projectId: project.id,
@@ -1180,6 +1211,8 @@ export class GitBoxService {
         key: `${project.id}\u0000${root.id}`,
         root: project.canonicalRoot,
         atRoot: true,
+        projectRoot: project.canonicalRoot,
+        repoPath: '',
       }
     }
     return resolved.kind
@@ -1190,13 +1223,17 @@ function readKeyOf(projectId: string, repo: string | undefined): string {
   return `${projectId}\u0000${repo ?? ''}`
 }
 
+function placeOfReview(place: Place): { readonly repoPath?: string } {
+  return place.repoPath === '' ? {} : { repoPath: place.repoPath }
+}
+
 function contains(parent: string, child: string): boolean {
   const path = relative(parent, child)
   return path === '' || (!path.startsWith('..') && !isAbsolute(path))
 }
 
 function emptyEnvelope(projectId: string): GitReviewEnvelope {
-  return { projectId, repo: null, atRoot: true, revision: 0, review: null }
+  return { projectId, repo: null, atRoot: true, repoPath: null, revision: 0, review: null }
 }
 
 function gitFailure(failure: GitLabFailure): GitFailure {

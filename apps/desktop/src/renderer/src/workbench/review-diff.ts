@@ -26,23 +26,37 @@ import type {
   WorkbenchReviewDiffFile,
   WorkbenchReviewDiffResult,
 } from '../../../shared/workbench-ipc.js'
+import {
+  inProject,
+  isReviewRepoPath,
+  parseReviewAuthority,
+  repoPrefix,
+  reviewAuthority,
+} from './review-address.js'
+
+export { reviewAuthority }
 
 export const REVIEW_SCHEME = 'chorus-review'
 const resources = new Map<string, Uint8Array>()
 const restoring = new Map<string, Promise<Uint8Array>>()
 const reviewCommits = new Map<string, { head: string; base: string }>()
 
+function commitsKey(repoPath: string, iid: number, versionId: number): string {
+  return `${repoPath}\u0000${String(iid)}:${String(versionId)}`
+}
+
 export function recordReviewCommits(
   iid: number,
   versionId: number,
   head: string,
-  base: string
+  base: string,
+  repoPath = ''
 ): void {
-  const key = `${String(iid)}:${String(versionId)}`
+  const key = commitsKey(repoPath, iid, versionId)
   const previous = reviewCommits.get(key)
   if (previous !== undefined && (previous.head !== head || previous.base !== base)) {
-    const original = reviewAuthority('original', iid, versionId)
-    const modified = reviewAuthority('modified', iid, versionId)
+    const original = reviewAuthority('original', iid, versionId, repoPath)
+    const modified = reviewAuthority('modified', iid, versionId, repoPath)
     for (const cached of new Set([...resources.keys(), ...restoring.keys()])) {
       const resource = URI.parse(cached)
       if (
@@ -62,34 +76,56 @@ export function recordReviewCommits(
   }
 }
 
+function reviewPathOf(
+  path: string,
+  root: string,
+  repoPath: string,
+  selection: boolean
+): { readonly project: string; readonly repo: string } | null {
+  const prefix = root.replace(/\/+$/, '')
+  const clean = (text: string): string | null => {
+    const relative = (selection ? text.replace(/\\/g, '/') : text).replace(/^\/+/, '')
+    return relative === '' || (selection && relative.split('/').includes('..')) ? null : relative
+  }
+  if (repoPath !== '') {
+    const inside = repoPrefix(root, repoPath)
+    const repo = path.startsWith(inside) ? path.slice(inside.length) : ''
+    return repo === '' || repo.split('/').includes('..')
+      ? null
+      : { project: inProject(repo, repoPath), repo }
+  }
+  const project = clean(path.startsWith(`${prefix}/`) ? path.slice(prefix.length) : path)
+  return project === null ? null : { project, repo: project }
+}
+
+function reviewResourcePath(
+  root: URI | undefined,
+  path: string,
+  repoPath: string,
+  workspace: boolean
+): string {
+  return root !== undefined && (workspace || repoPath !== '')
+    ? URI.joinPath(root, inProject(path, repoPath)).path
+    : `/${path}`
+}
+
 export function resolveReviewResource(
   resource: Pick<URI, 'scheme' | 'authority' | 'path'>,
   root: string
-): { relativePath: string; commit: string } | null {
+): { relativePath: string; commit: string; repoPath: string; repoRelativePath: string } | null {
   if (resource.scheme !== REVIEW_SCHEME) return null
-  const authority = /^(original|modified)-(\d+)-(\d+)$/.exec(resource.authority)
-  const side = authority?.[1]
-  const iid = Number(authority?.[2])
-  const versionId = Number(authority?.[3])
-  if (
-    (side !== 'original' && side !== 'modified') ||
-    !Number.isSafeInteger(iid) ||
-    iid <= 0 ||
-    !Number.isSafeInteger(versionId) ||
-    versionId <= 0
-  ) {
-    return null
-  }
-  const commits = reviewCommits.get(`${String(iid)}:${String(versionId)}`)
+  const address = parseReviewAuthority(resource.authority)
+  if (address === null || address.side === 'all') return null
+  const commits = reviewCommits.get(commitsKey(address.repoPath, address.iid, address.versionId))
   if (commits === undefined) return null
-  const prefix = root.replace(/\/+$/, '')
-  const relativePath = (
-    resource.path.startsWith(`${prefix}/`) ? resource.path.slice(prefix.length) : resource.path
-  )
-    .replace(/\\/g, '/')
-    .replace(/^\/+/, '')
-  if (relativePath === '' || relativePath.split('/').includes('..')) return null
-  return { relativePath, commit: side === 'original' ? commits.base : commits.head }
+  const path = reviewPathOf(resource.path, root, address.repoPath, true)
+  if (path === null) return null
+  return {
+    relativePath: path.project,
+    commit: address.side === 'original' ? commits.base : commits.head,
+    repoPath: address.repoPath,
+    repoRelativePath: path.repo,
+  }
 }
 
 async function restoreReviewResource(
@@ -98,25 +134,18 @@ async function restoreReviewResource(
   failureMessage: string
 ): Promise<Uint8Array> {
   try {
-    const authority = /^(original|modified)-(\d+)-(\d+)$/.exec(resource.authority)
-    const side = authority?.[1]
-    const iid = Number(authority?.[2])
-    const versionId = Number(authority?.[3])
-    if (
-      (side !== 'original' && side !== 'modified') ||
-      !Number.isSafeInteger(iid) ||
-      iid <= 0 ||
-      !Number.isSafeInteger(versionId) ||
-      versionId <= 0
-    ) {
-      throw new Error(failureMessage)
-    }
-    const prefix = root.replace(/\/+$/, '')
-    const path = (
-      resource.path.startsWith(`${prefix}/`) ? resource.path.slice(prefix.length) : resource.path
-    ).replace(/^\/+/, '')
-    if (path === '') throw new Error(failureMessage)
-    const result = await window.chorusWorkbench.reviewFile({ iid, versionId, side, path })
+    const address = parseReviewAuthority(resource.authority)
+    if (address === null || address.side === 'all') throw new Error(failureMessage)
+    const { side, iid, versionId, repoPath } = address
+    const path = reviewPathOf(resource.path, root, repoPath, false)?.repo
+    if (path === undefined) throw new Error(failureMessage)
+    const result = await window.chorusWorkbench.reviewFile({
+      iid,
+      versionId,
+      side,
+      path,
+      ...(repoPath === '' ? {} : { repoPath }),
+    })
     if (!result.ok) throw new Error(result.message)
     return new TextEncoder().encode(result.text)
   } catch (error) {
@@ -216,6 +245,7 @@ export interface ReviewDiffOpenedFile {
 export interface ReviewDiffOpened {
   readonly iid: number
   readonly versionId: number
+  readonly repoPath: string
   readonly files: readonly ReviewDiffOpenedFile[]
 }
 
@@ -226,14 +256,6 @@ export function onReviewDiffOpened(listener: (event: ReviewDiffOpened) => void):
   return () => {
     openedListeners.delete(listener)
   }
-}
-
-export function reviewAuthority(
-  side: 'original' | 'modified' | 'all',
-  iid: number,
-  versionId: number
-): string {
-  return `${side}-${String(iid)}-${String(versionId)}`
 }
 
 function isReviewFile(value: unknown): value is WorkbenchReviewDiffFile {
@@ -262,6 +284,7 @@ function reviewFilesOf(
 interface ReviewDiffReplacement {
   readonly iid: number
   readonly versionId: number
+  readonly repoPath: string
   readonly path: string
   readonly group: IEditorGroup
   readonly editor: DiffEditorInput
@@ -283,6 +306,8 @@ export function serveReviewDiff(log: (message: string) => void): void {
     const requested = reviewFilesOf(request)
     const multiple = request['files'] !== undefined
     const title = request['title']
+    const askedPlace = request['repoPath']
+    const repoPath = typeof askedPlace === 'string' ? askedPlace : ''
     let describeInput = (): string => 'unresolved'
     const failed = (reason: string, error?: unknown): WorkbenchReviewDiffResult => {
       const detail = error instanceof Error ? (error.stack ?? error.message) : String(error)
@@ -309,7 +334,9 @@ export function serveReviewDiff(log: (message: string) => void): void {
       typeof versionId !== 'number' ||
       !Number.isSafeInteger(versionId) ||
       versionId <= 0 ||
-      (replace !== undefined && (typeof replace !== 'string' || replace === ''))
+      (replace !== undefined && (typeof replace !== 'string' || replace === '')) ||
+      (askedPlace !== undefined &&
+        (typeof askedPlace !== 'string' || !isReviewRepoPath(askedPlace)))
     ) {
       return failed('invalid review diff request')
     }
@@ -317,6 +344,8 @@ export function serveReviewDiff(log: (message: string) => void): void {
     try {
       const editors = await getService(IEditorService)
       const groups = await getService(IEditorGroupsService)
+      const context = await getService(IWorkspaceContextService)
+      const root = context.getWorkspace().folders[0]?.uri
       if (reopen) {
         const group = groups.activeGroup
         const editor = group.activeEditor
@@ -324,9 +353,11 @@ export function serveReviewDiff(log: (message: string) => void): void {
           !(editor instanceof DiffEditorInput) ||
           !isDiffEditor(group.activeEditorPane?.getControl()) ||
           editor.original.resource?.scheme !== REVIEW_SCHEME ||
-          editor.original.resource.authority !== reviewAuthority('original', iid, versionId) ||
+          editor.original.resource.authority !==
+            reviewAuthority('original', iid, versionId, repoPath) ||
           editor.modified.resource?.scheme !== REVIEW_SCHEME ||
-          editor.modified.resource.authority !== reviewAuthority('modified', iid, versionId) ||
+          editor.modified.resource.authority !==
+            reviewAuthority('modified', iid, versionId, repoPath) ||
           editor.isDirty()
         ) {
           return { requestId, ok: true }
@@ -334,10 +365,17 @@ export function serveReviewDiff(log: (message: string) => void): void {
         const restore = editor.toUntyped({ preserveViewState: group.id, preserveResource: true })
         if (restore === undefined) return failed('active review diff cannot be restored')
         const token = crypto.randomUUID()
-        const path = editor.modified.resource.path.replace(/^\/+/, '')
+        const path =
+          repoPath === ''
+            ? editor.modified.resource.path.replace(/^\/+/, '')
+            : root === undefined
+              ? undefined
+              : reviewPathOf(editor.modified.resource.path, root.path, repoPath, false)?.repo
+        if (path === undefined) return failed('active review diff path cannot be read')
         const target: ReviewDiffReplacement = {
           iid,
           versionId,
+          repoPath,
           path,
           group,
           editor,
@@ -357,6 +395,7 @@ export function serveReviewDiff(log: (message: string) => void): void {
             versionId,
             path,
             replace: token,
+            ...(repoPath === '' ? {} : { repoPath }),
           })
           return result.ok ? { requestId, ok: true } : failed('active review diff reopen failed')
         } finally {
@@ -382,6 +421,7 @@ export function serveReviewDiff(log: (message: string) => void): void {
         replace !== undefined &&
         (target?.iid !== iid ||
           target.versionId !== versionId ||
+          target.repoPath !== repoPath ||
           multiple ||
           requested[0]?.path !== target.path ||
           !requested[0].workspace ||
@@ -390,25 +430,26 @@ export function serveReviewDiff(log: (message: string) => void): void {
         return failed('unknown or stale review diff replacement')
       }
       const languages = await getService(ILanguageService)
-      const context = await getService(IWorkspaceContextService)
-      const root = context.getWorkspace().folders[0]?.uri
       if (root === undefined && requested.some((file) => file.workspace)) {
         return failed('workspace file requested without a workspace folder')
+      }
+      if (root === undefined && repoPath !== '') {
+        return failed('repository review requested without a workspace folder')
       }
       const openedFiles: ReviewDiffOpenedFile[] = []
       const inputs = requested.map(({ path, oldPath, before, after, workspace, matches }) => {
         const original = URI.from({
           scheme: REVIEW_SCHEME,
-          authority: reviewAuthority('original', iid, versionId),
-          path: workspace && root !== undefined ? URI.joinPath(root, oldPath).path : `/${oldPath}`,
+          authority: reviewAuthority('original', iid, versionId, repoPath),
+          path: reviewResourcePath(root, oldPath, repoPath, workspace),
         })
         const modified =
           workspace && root !== undefined
-            ? URI.joinPath(root, path)
+            ? URI.joinPath(root, inProject(path, repoPath))
             : URI.from({
                 scheme: REVIEW_SCHEME,
-                authority: reviewAuthority('modified', iid, versionId),
-                path: `/${path}`,
+                authority: reviewAuthority('modified', iid, versionId, repoPath),
+                path: reviewResourcePath(root, path, repoPath, false),
               })
         const contents: readonly (readonly [URI, string])[] = workspace
           ? [[original, before]]
@@ -458,7 +499,7 @@ export function serveReviewDiff(log: (message: string) => void): void {
         }
         const existing = target.group.editors.find((editor) => editor.matches(replacement))
         replacements.delete(replace)
-        const event: ReviewDiffOpened = { iid, versionId, files: openedFiles }
+        const event: ReviewDiffOpened = { iid, versionId, repoPath, files: openedFiles }
         for (const listener of openedListeners) listener(event)
         try {
           await target.group.replaceEditors([
@@ -508,14 +549,14 @@ export function serveReviewDiff(log: (message: string) => void): void {
           throw error
         }
       }
-      const event: ReviewDiffOpened = { iid, versionId, files: openedFiles }
+      const event: ReviewDiffOpened = { iid, versionId, repoPath, files: openedFiles }
       for (const listener of openedListeners) listener(event)
       const pane = await editors.openEditor(
         multiple
           ? {
               multiDiffSource: URI.from({
                 scheme: REVIEW_SCHEME,
-                authority: reviewAuthority('all', iid, versionId),
+                authority: reviewAuthority('all', iid, versionId, repoPath),
                 path: '/',
                 query: JSON.stringify(inputs.map(({ modified }) => modified.resource.toString())),
               }),

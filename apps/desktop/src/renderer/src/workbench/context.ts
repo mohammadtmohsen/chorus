@@ -29,11 +29,12 @@ import { resolveReviewResource, REVIEW_SCHEME } from './review-diff.js'
  * agent for days with not one line in any log. See `paths.ts` for the whole of
  * it; the renderer build now rejects Node built-ins so it cannot recur silently.
  */
-import { resolveDocument, type Provenance } from '@chorus/ide-protocol/document-identity'
+import { resolveDocument } from '@chorus/ide-protocol/document-identity'
 import { platformForRoot, relativeInside, type Platform } from '@chorus/ide-protocol/paths'
 import type {
   PreviewSelection,
   WorkbenchContext,
+  WorkbenchProvenance,
   WorkbenchSnapshot,
 } from '../../../shared/workbench-ipc.js'
 
@@ -121,12 +122,12 @@ function resolveActive(
   uri: Pick<URI, 'scheme' | 'authority' | 'path' | 'query' | 'fsPath'> | undefined
 ): {
   relativePath: string | null
-  provenance: Provenance
+  provenance: WorkbenchProvenance
   scheme: string
   editorTypeId: string
   reason: WorkbenchContext['reason']
 } {
-  const worktree: Provenance = { kind: 'worktree' }
+  const worktree: WorkbenchProvenance = { kind: 'worktree' }
   if (uri === undefined) {
     return {
       relativePath: null,
@@ -141,7 +142,10 @@ function resolveActive(
     if (review !== null) {
       return {
         relativePath: review.relativePath,
-        provenance: { kind: 'review', commit: review.commit },
+        provenance:
+          review.repoPath === ''
+            ? { kind: 'review', commit: review.commit }
+            : { kind: 'review', commit: review.commit, repo: review.repoPath },
         scheme: uri.scheme,
         editorTypeId,
         reason: 'ok',

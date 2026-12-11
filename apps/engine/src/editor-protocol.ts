@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { isRepoPath } from '../../desktop/src/shared/git-ipc.js'
 
 export const EditorPlace = z.object({ host: z.string(), root: z.string().min(1) })
 export const EditorEditRequest = z.object({
@@ -27,6 +28,7 @@ const EditorReviewDiffVersion = z.object({
   requestId: z.string(),
   iid: z.number().int().positive(),
   versionId: z.number().int().positive(),
+  repoPath: z.string().min(1).refine(isRepoPath).optional(),
 })
 export const EditorReviewDiffRequest = z.union([
   EditorReviewDiffVersion.extend({

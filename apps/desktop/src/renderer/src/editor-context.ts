@@ -238,12 +238,30 @@ export function versionFor(provenance: IdeProvenanceShape, relativePath: string)
         key: 'ide.version.ref',
         params: { ref: provenance.ref, path: relativePath },
       }
-    case 'review':
-      return {
-        key: 'ide.version.review',
-        params: { commit: provenance.commit, path: relativePath },
+    case 'review': {
+      const repo = provenance.repo
+      const prefix = `${repo ?? ''}/`
+      if (repo === undefined || !relativePath.startsWith(prefix)) {
+        return {
+          key: 'ide.version.review',
+          params: { commit: provenance.commit, path: relativePath },
+        }
       }
+      return {
+        key: 'ide.version.reviewInRepo',
+        params: {
+          repo,
+          commit: provenance.commit,
+          folder: shellWord(repo),
+          object: shellWord(`${provenance.commit}:${relativePath.slice(prefix.length)}`),
+        },
+      }
+    }
   }
+}
+
+function shellWord(text: string): string {
+  return /^[\w./@%+=:,-]+$/.test(text) ? text : `'${text.replace(/'/g, `'\\''`)}'`
 }
 
 /**

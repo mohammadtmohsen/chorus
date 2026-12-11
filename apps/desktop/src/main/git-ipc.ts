@@ -103,7 +103,11 @@ export class GitIpc {
       case 'git:reviewFile':
         return this.deps.service.reviewFile(request as GitRequest<'git:reviewFile'>)
       case 'git:activeReview':
-        return this.deps.service.activeReview(projectId, repo)
+        return this.deps.service.activeReview(
+          projectId,
+          repo,
+          (request as GitRequest<'git:activeReview'>).repoPath
+        )
       case 'git:closeReview':
         return this.deps.service.closeReview(projectId, repo)
       case 'git:comment':

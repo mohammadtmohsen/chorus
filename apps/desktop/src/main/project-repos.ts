@@ -1,5 +1,5 @@
 import { watch } from 'node:fs'
-import { basename } from 'node:path'
+import { basename, join } from 'node:path'
 import { LOCAL_HOST } from '@chorus/event-store'
 import { mapLimit, readStatus, type DiscoveredRepos, type Repo } from '@chorus/workspace'
 import type { RepoInfo, ReposState } from '../shared/repos-ipc.js'
@@ -104,6 +104,20 @@ export class ProjectRepos {
   async resolveOpen(projectId: string, repo: string | undefined): Promise<RepoResolution> {
     await this.open(projectId)
     return this.resolve(projectId, repo)
+  }
+
+  resolvePath(projectId: string, repoPath: string): RepoResolution {
+    if (repoPath === '') return this.resolve(projectId, undefined)
+    const entry = this.entries.get(projectId)
+    if (entry === undefined || !this.isCurrent(entry)) return { kind: 'unknown-repo' }
+    const wanted = this.deps.keyOf(join(entry.root, repoPath))
+    const found = entry.repos.find((each) => each.id === wanted)
+    return found === undefined ? { kind: 'unknown-repo' } : this.found(entry, found)
+  }
+
+  async resolvePathOpen(projectId: string, repoPath: string): Promise<RepoResolution> {
+    await this.open(projectId)
+    return this.resolvePath(projectId, repoPath)
   }
 
   rootRepoOf(project: { readonly canonicalRoot: string }): Repo {

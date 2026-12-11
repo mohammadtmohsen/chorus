@@ -14,6 +14,9 @@ import {
   WORKBENCH_FOCUS_CHANNEL,
   WORKBENCH_LAYOUT_CHANNEL,
   WORKBENCH_REVEAL_RESULT_CHANNEL,
+  WORKBENCH_REVIEW_CHANGED_CHANNEL,
+  WORKBENCH_REVIEW_DIFF_CHANNEL,
+  WORKBENCH_REVIEW_DIFF_RESULT_CHANNEL,
   WORKBENCH_ROW_REQUEST_CHANNEL,
   WORKBENCH_ROW_REVEAL_PUSH_CHANNEL,
   WORKBENCH_ROW_SCROLL_REQUEST_CHANNEL,
@@ -1830,6 +1833,102 @@ describe('bringing an editor back into view', () => {
     }
     await expect(opened).resolves.toMatchObject({ ok: true })
     await expect(closed).resolves.toMatchObject({ ok: true })
+  })
+})
+
+describe('which repository the editor’s merge request section follows', () => {
+  const file = {
+    path: 'src/a.ts',
+    oldPath: 'src/a.ts',
+    before: 'a',
+    after: 'b',
+    workspace: false,
+    matches: true,
+  }
+
+  async function openProject(): Promise<FakeWebContentsView> {
+    surface.registerWorkbenchHandlers(undefined, () =>
+      Promise.resolve({ host: LOCAL_HOST, root: ROOT_A })
+    )
+    await surface.openSurface(shell as never, { projectId: 'tpa' }, undefined)
+    return lastView()
+  }
+
+  function open(repoPath: string): Promise<unknown> {
+    return surface.requestWorkbenchReviewDiff(ROOT_A, {
+      iid: 7,
+      versionId: 3,
+      ...(repoPath === '' ? {} : { repoPath }),
+      ...file,
+    })
+  }
+
+  function answer(view: FakeWebContentsView, index: number, ok: boolean): void {
+    const requests = view.webContents.sentOn(WORKBENCH_REVIEW_DIFF_CHANNEL) as {
+      requestId: string
+    }[]
+    pushes.get(WORKBENCH_REVIEW_DIFF_RESULT_CHANNEL)?.(
+      { sender: view.webContents },
+      { requestId: requests[index]?.requestId, ok, ...(ok ? {} : { failure: 'open-failed' }) }
+    )
+  }
+
+  function shown(view: FakeWebContentsView): string[] {
+    const before = view.webContents.sentOn(WORKBENCH_REVIEW_CHANGED_CHANNEL).length
+    for (const repoPath of ['', 'web', 'mobile']) {
+      surface.publishWorkbenchReview(shell as never, {
+        projectId: 'tpa',
+        repo: null,
+        atRoot: repoPath === '',
+        repoPath,
+        revision: 1,
+        review: null,
+      })
+    }
+    return (
+      view.webContents.sentOn(WORKBENCH_REVIEW_CHANGED_CHANNEL).slice(before) as {
+        repoPath: string
+      }[]
+    ).map((each) => each.repoPath)
+  }
+
+  it.each([
+    ['the newer mobile open fails, then the older succeeds', [2, 1], [false, true], 'mobile'],
+    ['the older mobile open fails, then the newer succeeds', [1, 2], [false, true], 'mobile'],
+    ['both mobile opens fail', [2, 1], [false, false], 'web'],
+  ] as const)('shows the right repository when %s', async (_name, settle, results, expected) => {
+    try {
+      const view = await openProject()
+      const web = open('web')
+      answer(view, 0, true)
+      await web
+      expect(shown(view)).toEqual(['web'])
+
+      const opens = [web, open('mobile'), open('mobile')]
+      expect(shown(view)).toEqual(['mobile'])
+      answer(view, settle[0], results[0])
+      await opens[settle[0]]
+      answer(view, settle[1], results[1])
+      await opens[settle[1]]
+      expect(shown(view)).toEqual([expected])
+    } finally {
+      surface.registerWorkbenchHandlers(undefined)
+    }
+  })
+
+  it('never resets a single-repo project’s section', async () => {
+    try {
+      const view = await openProject()
+      const succeeded = open('')
+      const failed = open('')
+      answer(view, 0, true)
+      answer(view, 1, false)
+      await Promise.all([succeeded, failed])
+      expect(view.webContents.sentOn(WORKBENCH_REVIEW_CHANGED_CHANNEL)).toEqual([])
+      expect(shown(view)).toEqual([''])
+    } finally {
+      surface.registerWorkbenchHandlers(undefined)
+    }
   })
 })
 

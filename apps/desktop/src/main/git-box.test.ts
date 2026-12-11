@@ -173,6 +173,10 @@ function rootResolution(id: string, repo: string | undefined): RepoResolution {
     : { kind: 'unknown-repo' }
 }
 
+function rootPlace(id: string, repoPath: string): RepoResolution {
+  return repoPath === '' ? rootResolution(id, undefined) : { kind: 'unknown-repo' }
+}
+
 function createService(): GitBoxService {
   return new GitBoxService({
     project: (id) => adopted().find((each) => each.id === id) ?? null,
@@ -181,6 +185,8 @@ function createService(): GitBoxService {
     repos: {
       resolve: rootResolution,
       resolveOpen: (id, repo) => Promise.resolve(rootResolution(id, repo)),
+      resolvePath: rootPlace,
+      resolvePathOpen: (id, repoPath) => Promise.resolve(rootPlace(id, repoPath)),
       knownReposOf: (id) => {
         const owner = adopted().find((each) => each.id === id)
         return owner === undefined ? null : [rootRepo(owner)]
@@ -457,6 +463,7 @@ describe('the active review', () => {
       projectId: project.id,
       repo: ROOT,
       atRoot: true,
+      repoPath: '',
       revision: 0,
       review: null,
     })
@@ -1925,9 +1932,13 @@ describe('a project with several repositories', () => {
   })
 
   function multiService(
-    options: { readonly busy?: readonly string[]; readonly containing?: readonly string[] } = {}
+    options: {
+      readonly busy?: readonly string[]
+      readonly containing?: readonly string[]
+      readonly repos?: readonly Repo[]
+    } = {}
   ): GitBoxService {
-    const repos = [child(MOBILE), child(WEB)]
+    const repos = options.repos ?? [child(MOBILE), child(WEB)]
     const resolution = (id: string, repo: string | undefined): RepoResolution => {
       if (id !== project.id) return { kind: 'unknown-repo' }
       if (repo === undefined) return { kind: 'repo-required' }
@@ -1936,6 +1947,8 @@ describe('a project with several repositories', () => {
         ? { kind: 'unknown-repo' }
         : { kind: 'repo', repo: found, atRoot: false, projectRoot: ROOT }
     }
+    const atPlace = (id: string, repoPath: string): RepoResolution =>
+      resolution(id, repoPath === '' ? undefined : `${ROOT}/${repoPath}`)
     return new GitBoxService({
       project: (id) => adopted().find((each) => each.id === id) ?? null,
       projects: () => adopted(),
@@ -1943,6 +1956,8 @@ describe('a project with several repositories', () => {
       repos: {
         resolve: resolution,
         resolveOpen: (id, repo) => Promise.resolve(resolution(id, repo)),
+        resolvePath: atPlace,
+        resolvePathOpen: (id, repoPath) => Promise.resolve(atPlace(id, repoPath)),
         knownReposOf: (id) => (id === project.id ? repos : null),
         rootRepoOf: (of) => rootRepo(of),
         projectsContaining: () => options.containing ?? [],
@@ -1998,18 +2013,56 @@ describe('a project with several repositories', () => {
     expect(multi.activeReview(project.id).review).toBeNull()
   })
 
-  it('refuses to open a child repository’s changes in the editor', async () => {
+  it('opens a child repository’s changes in the project’s editor, named by its place', async () => {
+    checkedOut('main')
     const multi = multiService()
     await multi.review(project.id, KEY.iid, MOBILE)
-    await expect(multi.openDiff({ ...fileRequest(), repo: MOBILE })).resolves.toEqual({
-      failure: 'editor-root-only',
-      retryAt: null,
-      error: null,
+    await expect(multi.openDiff({ ...fileRequest(), repo: MOBILE })).resolves.toMatchObject({
+      failure: null,
     })
-    await expect(multi.openAllDiffs({ ...allRequest(), repo: MOBILE })).resolves.toMatchObject({
-      failure: 'editor-root-only',
+    expect(hasSurface).toHaveBeenCalledWith({ host: LOCAL_HOST, root: ROOT })
+    expect(workspace.readFileAt).toHaveBeenCalledWith({
+      cwd: MOBILE,
+      ref: VERSION.baseSha,
+      path: 'src/a.ts',
     })
-    expect(openReviewDiff).not.toHaveBeenCalled()
+    expect(openReviewDiff).toHaveBeenCalledWith(
+      ROOT,
+      expect.objectContaining({ path: 'src/a.ts', repoPath: 'mobile', workspace: false })
+    )
+  })
+
+  it('refuses a repository whose place in the project cannot be written', async () => {
+    const moved = { ...child(MOBILE), id: '/elsewhere/mobile', root: '/elsewhere/mobile' }
+    const multi = multiService({ repos: [moved, child(WEB)] })
+    expect(await multi.state(project.id, moved.id)).toMatchObject({
+      available: false,
+      failure: 'unknown-repo',
+    })
+    await multi.review(project.id, KEY.iid, moved.id)
+    expect(multi.activeReview(project.id, moved.id).review).toBeNull()
+    expect(workspace.readStatus).not.toHaveBeenCalled()
+  })
+
+  it('answers a request that names the repository by its place in the project', async () => {
+    checkedOut('main')
+    const multi = multiService()
+    await multi.review(project.id, KEY.iid, MOBILE)
+    expect(multi.activeReview(project.id, undefined, 'mobile')).toMatchObject({
+      repo: MOBILE,
+      atRoot: false,
+      repoPath: 'mobile',
+      review: { mr: { iid: KEY.iid } },
+    })
+    expect(multi.activeReview(project.id, undefined, 'web').review).toBeNull()
+    expect(multi.activeReview(project.id, undefined, 'elsewhere').review).toBeNull()
+    await expect(
+      multi.openAllDiffs({ ...allRequest(), repoPath: 'mobile' })
+    ).resolves.toMatchObject({ failure: null })
+    expect(openReviewDiff).toHaveBeenCalledWith(
+      ROOT,
+      expect.objectContaining({ repoPath: 'mobile' })
+    )
   })
 
   it('refuses a checkout while an agent works in another project holding the repository', async () => {
@@ -2073,6 +2126,8 @@ describe('resolving a repository for a single-repo project', () => {
       repos: {
         resolve: () => ({ kind: 'unknown-repo' }),
         resolveOpen: () => Promise.resolve({ kind: 'unknown-repo' }),
+        resolvePath: () => ({ kind: 'unknown-repo' }),
+        resolvePathOpen: () => Promise.resolve({ kind: 'unknown-repo' }),
         knownReposOf: () => null,
         rootRepoOf: (of) => rootRepo(of),
         projectsContaining: () => [],

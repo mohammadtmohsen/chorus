@@ -30,6 +30,64 @@ Nothing here can be finished by me alone.
 
 ## Open
 
+### C-073 · The review diff cache can pair an old file's bytes with a new commit
+
+**Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3a.2, and confirmed by
+claude in the source; older than that phase, which only added the repository to the
+key. `recordReviewCommits` keeps at most sixteen merge request versions and evicts
+the oldest commit pair alone
+(`apps/desktop/src/renderer/src/workbench/review-diff.ts:73`). The file bytes cached
+under that version's URIs stay (`:40`). When the evicted version returns with a
+different merge-result commit under the same version id, there is no previous pair to
+compare, so nothing is invalidated, and the next open skips the fresh bytes because
+the URI is already cached (`:444`).
+
+**Why it matters.** The diff then shows the old merge result while the selection
+chip names the new commit, so an agent asked about those lines reads a version that
+is not on screen.
+
+**Done when** evicting a commit pair also drops the bytes and pending restores under
+its two URIs, or cached bytes are keyed by the commit they came from, with a test that
+cycles seventeen versions and reopens the first under a changed merge head.
+
+### C-072 · An ordinary fetch can rewrite `FETCH_HEAD` between a ref fetch and the read that trusts it
+
+**Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3a.1, and confirmed by
+claude in the source; not seen happen. `fetch` and `sync` run `fetchBranches`
+outside any lock (`apps/desktop/src/main/git-box.ts:194`, `:211`). The review and
+checkout paths fetch one ref and then read `FETCH_HEAD` to learn its commit
+(`:1000`, `:1066`, `:1083`, `:1093`), under the tree lock that `fetch` never takes.
+A fetch landing between the two steps leaves the other fetch's commit there.
+
+**Why it matters.** Usually the cost is a false `head-moved`: a review diff or a
+merge request checkout is refused and works on retry. Two checkout paths are worse,
+because the commit read becomes `fastForwardSha` whenever it descends from an
+existing local branch (`resolveBranch`, `:1113-1116`): checking out a local branch
+(`:1066`) and checking out a merge request from the same project (`:1083-1085`). The
+branch could then be moved to a commit that is not the one its fetch brought.
+
+**Done when** each operation reads the commit of its own fetch — fetching into a ref
+that operation owns and reading that ref, or checking the sha read against what that
+fetch downloaded — or every fetch in a work tree runs under the same lock as the
+read, with a test that interleaves a `fetch` between a ref fetch and its read.
+
+### C-071 · The Git box's tree lock is keyed by the folder, not the work tree it belongs to
+
+**Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3a.1, and confirmed by
+claude in the source. `exclusive` (`apps/desktop/src/main/git-box.ts:1127`) keys
+its queue by the folder git runs in, the project's root or a repository's. Two
+projects whose folders sit in the same work tree, a repository and one of its
+subfolders, hold different keys, so a checkout in one and a sync or review fetch
+in the other run at the same time in one repository.
+
+**Why it matters.** The lock exists so that a checkout, a fast-forward and a review
+ref fetch never overlap in one work tree. Adopting a subfolder of a repository as
+its own project, next to the repository itself, is the case that silently opts out.
+
+**Done when** the lock is keyed by the work tree's top level (`readTopLevel`, already
+in `packages/workspace`), resolved once per place, with a test of two projects in
+one work tree whose operations queue behind each other.
+
 ### C-070 · Something deletes `/tmp/chorus-engine-<uid>` under a running engine, and nobody knows what
 
 **Noticed 2026-12-01**, when four relaunches between 17:37 and 17:47 all landed on

@@ -7,6 +7,8 @@ import {
   GitResolveRequest,
   GitReviewEnvelope,
   GitReviewFileReadRequest,
+  isRepoPath,
+  RepoPath,
 } from './git-ipc.js'
 /*
  * The `/protocol` subpath, never the package's barrel.
@@ -20,6 +22,16 @@ import {
  * refuses Node built-ins outright so this cannot regress quietly.
  */
 import { provenance } from '@chorus/ide-protocol/protocol'
+
+export const WorkbenchProvenance = z.union([
+  provenance,
+  z.strictObject({
+    kind: z.literal('review'),
+    commit: z.string().min(1),
+    repo: z.string().min(1).refine(isRepoPath),
+  }),
+])
+export type WorkbenchProvenance = z.infer<typeof WorkbenchProvenance>
 
 /**
  * The workbench IPC surface — two audiences, deliberately separated.
@@ -139,7 +151,8 @@ export const WorkbenchReviewState = GitReviewEnvelope.omit({
   projectId: true,
   repo: true,
   atRoot: true,
-})
+  repoPath: true,
+}).extend({ repoPath: RepoPath.default('') })
 export type WorkbenchReviewState = z.infer<typeof WorkbenchReviewState>
 
 export const WorkbenchReviewAction = z.discriminatedUnion('kind', [
@@ -656,6 +669,7 @@ export interface WorkbenchReviewDiffFile {
 export type WorkbenchReviewDiffInput = {
   readonly iid: number
   readonly versionId: number
+  readonly repoPath?: string | undefined
 } & (
   | (WorkbenchReviewDiffFile & { readonly replace?: string | undefined })
   | { readonly files: readonly WorkbenchReviewDiffFile[]; readonly title: string }
@@ -782,7 +796,7 @@ export const WorkbenchContext = z
      * the VS Code extension uses, so the two surfaces cannot disagree about what
      * a `gl-review:` or `git:` document means.
      */
-    provenance,
+    provenance: WorkbenchProvenance,
     /*
      * **Diagnostics, and they exist because a null path had no explanation.**
      *

@@ -193,10 +193,12 @@ export class EngineHost implements IpcHost {
         }
         try {
           const value = EditorReviewDiffResult.parse(
-            await peer.requestHost('editor.openReviewDiff', {
-              place,
-              request: { ...request, requestId },
-            })
+            await peer.requestHost(
+              request.repoPath === undefined
+                ? 'editor.openReviewDiff'
+                : 'editor.openRepoReviewDiff',
+              { place, request: { ...request, requestId } }
+            )
           )
           return {
             requestId: value.requestId,

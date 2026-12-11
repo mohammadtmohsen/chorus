@@ -1415,6 +1415,8 @@ function destroySurface(viewId: string, prepared = false): Promise<void> {
   const surface = byId.get(viewId)
   if (surface === undefined) return Promise.resolve()
   byId.delete(viewId)
+  reviewPlaces.delete(viewId)
+  reviewOpens.delete(viewId)
   for (const [requestId, pending] of pendingReviewDiffs) {
     if (pending.contents === surface.view.webContents) {
       pending.settle({ requestId, ok: false, failure: 'no-editor' })
@@ -1827,7 +1829,7 @@ interface WorkbenchReviewSource {
     owner: WebContents,
     request: GitRequest<'git:resolve'>
   ): Promise<GitResponse<'git:resolve'>>
-  state(owner: WebContents, projectId: string): Promise<GitReviewEnvelope>
+  state(owner: WebContents, projectId: string, repoPath: string): Promise<GitReviewEnvelope>
   openDiff(
     owner: WebContents,
     request: GitRequest<'git:openDiff'>
@@ -1835,6 +1837,9 @@ interface WorkbenchReviewSource {
 }
 
 let reviewSource: WorkbenchReviewSource | null = null
+const reviewPlaces = new Map<string, string>()
+const reviewOpens = new Map<string, Map<number, string>>()
+let reviewOpenCount = 0
 
 interface WorkbenchLanguageModelSource {
   generate(owner: WebContents, request: LanguageModelRequest): Promise<LanguageModelResponse>
@@ -1852,13 +1857,16 @@ export function setWorkbenchReviewSource(source: WorkbenchReviewSource): void {
 }
 
 export function publishWorkbenchReview(owner: WebContents, state: GitReviewEnvelope): void {
-  if (!state.atRoot) return
+  const place = state.repoPath ?? (state.atRoot ? '' : null)
+  if (place === null) return
   for (const surface of byId.values()) {
     if (surface.owner !== owner || surface.projectId !== state.projectId) continue
+    if ((reviewPlaces.get(surface.id) ?? '') !== place) continue
     const contents = liveContents(surface)
     contents?.send(WORKBENCH_REVIEW_CHANGED_CHANNEL, {
       revision: state.revision,
       review: state.review,
+      repoPath: place,
     })
   }
 }
@@ -1969,11 +1977,14 @@ export function registerWorkbenchHandlers(
   ipcMain.handle(WORKBENCH_REVIEW_STATE_CHANNEL, async (event): Promise<WorkbenchReviewState> => {
     const surface = byContents.get(event.sender)
     if (surface === undefined || !fromMainFrame(event)) throw new Error('unknown workbench surface')
-    if (surface.projectId === null || reviewSource === null) return { revision: 0, review: null }
+    if (surface.projectId === null || reviewSource === null) {
+      return { revision: 0, review: null, repoPath: '' }
+    }
     const projectId = surface.projectId
-    const state = await reviewSource.state(surface.owner, projectId)
+    const repoPath = reviewPlaces.get(surface.id) ?? ''
+    const state = await reviewSource.state(surface.owner, projectId, repoPath)
     if (state.projectId !== projectId) throw new Error('workbench-review-project-mismatch')
-    return { revision: state.revision, review: state.review }
+    return { revision: state.revision, review: state.review, repoPath }
   })
   ipcMain.handle(
     WORKBENCH_REVIEW_FILE_CHANNEL,
@@ -2700,9 +2711,19 @@ export async function requestWorkbenchReviewDiff(
   )
   const contents = surface === undefined ? null : liveContents(surface)
   const requestId = randomUUID()
-  if (contents === null) return { requestId, ok: false, failure: 'no-editor' }
+  if (surface === undefined || contents === null) {
+    return { requestId, ok: false, failure: 'no-editor' }
+  }
+  const ordinary = !('kind' in request)
+  const ticket = ++reviewOpenCount
+  if (ordinary) {
+    const opens = reviewOpens.get(surface.id) ?? new Map<number, string>()
+    reviewOpens.set(surface.id, opens)
+    opens.set(ticket, request.repoPath ?? '')
+    showNewestReviewPlace(surface.id, contents)
+  }
 
-  return new Promise<WorkbenchReviewDiffResult>((resolve) => {
+  const result = await new Promise<WorkbenchReviewDiffResult>((resolve) => {
     const gone = (): void => {
       settle({ requestId, ok: false, failure: 'no-editor' })
     }
@@ -2735,6 +2756,24 @@ export async function requestWorkbenchReviewDiff(
       })
     }
   })
+  const opens = reviewOpens.get(surface.id)
+  if (!ordinary || byId.get(surface.id) !== surface || opens?.has(ticket) !== true) return result
+  if (result.ok) {
+    for (const older of opens.keys()) if (older < ticket) opens.delete(older)
+  } else {
+    opens.delete(ticket)
+  }
+  const live = liveContents(surface)
+  if (live !== null) showNewestReviewPlace(surface.id, live)
+  return result
+}
+
+function showNewestReviewPlace(surfaceId: string, contents: WebContents): void {
+  const place = [...(reviewOpens.get(surfaceId)?.values() ?? [])].at(-1) ?? ''
+  if ((reviewPlaces.get(surfaceId) ?? '') === place) return
+  if (place === '') reviewPlaces.delete(surfaceId)
+  else reviewPlaces.set(surfaceId, place)
+  contents.send(WORKBENCH_REVIEW_CHANGED_CHANNEL, null)
 }
 
 /**

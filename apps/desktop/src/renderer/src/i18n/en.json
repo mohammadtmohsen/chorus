@@ -477,7 +477,8 @@
       "head": "from HEAD, not the working tree — `git show HEAD:{{path}}` is this version",
       "index": "from the staged copy, not the working tree",
       "ref": "from `{{ref}}`, not the working tree — `git show {{ref}}:{{path}}` is this version",
-      "review": "from merge request commit `{{commit}}`, not the working tree — `git show {{commit}}:{{path}}` is this version"
+      "review": "from merge request commit `{{commit}}`, not the working tree — `git show {{commit}}:{{path}}` is this version",
+      "reviewInRepo": "from merge request commit `{{commit}}` in `{{repo}}`, not the working tree — `git -C {{folder}} show {{object}}` is this version"
     },
     "include": "Include this selection with your message",
     "exclude": "Do not send this selection",
@@ -926,7 +927,6 @@
       "not-local": "Git is available for local projects only.",
       "repo-required": "This project holds several repositories. Git for one of them is not available here yet.",
       "unknown-repo": "That repository is no longer part of this project.",
-      "editor-root-only": "Opening this repository's changes in the editor is not available yet.",
       "not-a-repository": "This project is not an available Git repository.",
       "dirty_one": "Checkout refused: {{count}} file has uncommitted changes.",
       "dirty_other": "Checkout refused: {{count}} files have uncommitted changes.",

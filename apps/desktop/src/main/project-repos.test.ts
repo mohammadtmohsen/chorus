@@ -63,7 +63,7 @@ function harness(
   const deps: ProjectReposDeps = {
     project: (id) => (id === 'tpa' ? { host: options.host ?? '', canonicalRoot: '/tpa' } : null),
     isClosed: (id) => closed.has(id),
-    keyOf: (path) => path,
+    keyOf: (path) => path.replace(/\\/g, '/'),
     discover,
     status:
       options.status ?? ((root) => Promise.resolve({ branch: `branch-of-${root}`, changed: 2 })),
@@ -158,6 +158,27 @@ describe('ProjectRepos', () => {
     })
     expect(repos.knownReposOf('tpa')?.map((each) => each.name)).toEqual(['mobile', 'web'])
     expect(repos.knownReposOf('gone')).toBeNull()
+  })
+
+  it('resolves a repo by its place in the project, and the empty place as the project’s own', async () => {
+    const one = harness([singleWith()])
+    expect(await one.repos.resolvePathOpen('tpa', '')).toEqual({
+      kind: 'repo',
+      repo: rootRepo,
+      atRoot: true,
+      projectRoot: '/tpa',
+    })
+
+    const many = harness([multi('mobile', 'web')])
+    expect(await many.repos.resolvePathOpen('tpa', 'web')).toEqual({
+      kind: 'repo',
+      repo: repo('web'),
+      atRoot: false,
+      projectRoot: '/tpa',
+    })
+    expect(many.repos.resolvePath('tpa', '')).toEqual({ kind: 'repo-required' })
+    expect(many.repos.resolvePath('tpa', 'online')).toEqual({ kind: 'unknown-repo' })
+    expect(many.repos.resolvePath('gone', 'web')).toEqual({ kind: 'unknown-repo' })
   })
 
   it('never resolves a missing root as a usable repo', async () => {

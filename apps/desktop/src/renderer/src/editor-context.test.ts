@@ -240,6 +240,37 @@ describe('versionFor', () => {
     })
   })
 
+  it('runs the command inside the repository a review copy came from', () => {
+    expect(
+      versionFor({ kind: 'review', commit: 'a1b2c3d4e5f6', repo: 'mobile' }, 'mobile/src/a.ts')
+    ).toEqual({
+      key: 'ide.version.reviewInRepo',
+      params: {
+        repo: 'mobile',
+        commit: 'a1b2c3d4e5f6',
+        folder: 'mobile',
+        object: 'a1b2c3d4e5f6:src/a.ts',
+      },
+    })
+    expect(
+      versionFor({ kind: 'review', commit: 'a1b2c3d4e5f6', repo: 'mobile' }, 'mobile2/a.ts')?.key
+    ).toBe('ide.version.review')
+  })
+
+  it('quotes a repository or file name the shell would split', () => {
+    expect(
+      versionFor(
+        { kind: 'review', commit: 'a1b2c3d4e5f6', repo: "mobile app's" },
+        "mobile app's/src/my file.ts"
+      )?.params
+    ).toEqual({
+      repo: "mobile app's",
+      commit: 'a1b2c3d4e5f6',
+      folder: `'mobile app'\\''s'`,
+      object: `'a1b2c3d4e5f6:src/my file.ts'`,
+    })
+  })
+
   it('separates HEAD from an arbitrary ref', () => {
     expect(versionFor({ kind: 'ref', ref: 'HEAD' }, 'src/a.ts')?.key).toBe('ide.version.head')
     expect(versionFor({ kind: 'ref', ref: '9f1c2ab' }, 'src/a.ts')?.key).toBe('ide.version.ref')

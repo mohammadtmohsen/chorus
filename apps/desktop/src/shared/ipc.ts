@@ -300,7 +300,7 @@ export type IdeStatusShape = z.infer<typeof IdeStatusShape>
 export const IdeProvenanceShape = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('worktree') }),
   z.object({ kind: z.literal('ref'), ref: z.string() }),
-  z.object({ kind: z.literal('review'), commit: z.string() }),
+  z.object({ kind: z.literal('review'), commit: z.string(), repo: z.string().optional() }),
 ])
 export type IdeProvenanceShape = z.infer<typeof IdeProvenanceShape>
 
