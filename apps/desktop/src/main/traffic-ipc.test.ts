@@ -450,6 +450,40 @@ describe('manual capture beside a managed run', () => {
   })
 })
 
+describe('a terminal chosen as a Traffic source', () => {
+  it('may be a global terminal or the project’s own run or shell terminal, and nothing else', async () => {
+    const chosen: unknown[] = []
+    const registry = {
+      subscribe: () => () => undefined,
+      selectSource: (_projectId: string, source: unknown) => {
+        chosen.push(source)
+        return state
+      },
+    }
+    const { event } = build(registry)
+    const choose = (ref: unknown): unknown =>
+      call('traffic:selectSource', event, {
+        projectId: PROJECT,
+        source: { kind: 'terminal', ref },
+      })
+    const allowed = [
+      { scope: 'global', id: 't1' },
+      { scope: 'shell', projectId: PROJECT, id: 's1' },
+      { scope: 'project', projectId: PROJECT, id: 'run', repo: '/repo/p1/mobile' },
+    ]
+    for (const ref of allowed) expect(await choose(ref)).toEqual({ state })
+    const refused = [
+      { scope: 'shell', projectId: OTHER, id: 's1' },
+      { scope: 'project', projectId: OTHER, id: 'run' },
+      { scope: 'session', conversationId: 'c1', id: 't1' },
+    ]
+    for (const ref of refused) {
+      await expect(choose(ref)).rejects.toThrow('not this project')
+    }
+    expect(chosen).toEqual(allowed.map((ref) => ({ kind: 'terminal', ref })))
+  })
+})
+
 describe('a child repository discovery dropped', () => {
   const DROPPED = '/repo/p1/web'
 

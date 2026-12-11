@@ -6,11 +6,18 @@ import type { TerminalRef } from '../../desktop/src/main/terminal.js'
 import {
   EVENTS_PUSH_CHANNEL,
   EventsPush,
+  TERMINAL_PUSH_CHANNEL,
+  TerminalRefShape,
   type TranscriptEvent,
 } from '../../desktop/src/shared/ipc.js'
 import { PERSON_PACED_HOST_METHODS, type Hello, type ServerMessage } from './protocol.js'
 import { encodeFrame } from './wire.js'
 import type { ClientState } from './state.js'
+
+const RELEASES = new Set(['terminal:detach', 'terminal:ack'])
+
+const fieldOf = (value: unknown, key: string): unknown =>
+  typeof value === 'object' && value !== null ? (value as Record<string, unknown>)[key] : undefined
 
 export class EnginePeer implements ShellClient {
   readonly id: string
@@ -69,7 +76,32 @@ export class EnginePeer implements ShellClient {
       this.gone.delete(listener)
     }
   }
+  mayTouchTerminal(
+    channel: string,
+    raw: unknown,
+    adopted: (projectId: string) => boolean
+  ): boolean {
+    if (!channel.startsWith('terminal:')) return true
+    const parsed = TerminalRefShape.safeParse(fieldOf(raw, 'ref'))
+    if (!parsed.success) return true
+    const ref = parsed.data
+    if (ref.scope !== 'project' && ref.scope !== 'shell') return true
+    const role = this.role
+    if (role.kind === 'detached' ? role.projectId === ref.projectId : adopted(ref.projectId)) {
+      return true
+    }
+    const held = this.terminals.get(JSON.stringify(ref))
+    return RELEASES.has(channel) && held !== undefined && held.epoch === fieldOf(raw, 'epoch')
+  }
+  private watches(ref: unknown): boolean {
+    const role = this.role
+    if (role.kind !== 'detached') return true
+    const scope = fieldOf(ref, 'scope')
+    if (scope !== 'project' && scope !== 'shell') return true
+    return fieldOf(ref, 'projectId') === role.projectId
+  }
   send(channel: string, payload: unknown): void {
+    if (channel === TERMINAL_PUSH_CHANNEL && !this.watches(fieldOf(payload, 'ref'))) return
     if (channel === EVENTS_PUSH_CHANNEL && this.replaying !== null) {
       const events = EventsPush.parse(payload)
       this.replayBytes += Buffer.byteLength(JSON.stringify(events))

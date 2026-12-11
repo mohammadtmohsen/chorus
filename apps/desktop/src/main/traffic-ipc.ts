@@ -49,6 +49,13 @@ const splitDelivery = (push: TrafficPush): { head: TrafficPush; rest: TrafficPus
 export type ShellRole =
   { readonly kind: 'main' } | { readonly kind: 'detached'; readonly projectId: string }
 
+const sourceAllowed = (projectId: string, source: TrafficSourceShape): boolean => {
+  if (source.kind !== 'terminal') return true
+  const ref = source.ref
+  if (ref.scope === 'global') return true
+  return (ref.scope === 'project' || ref.scope === 'shell') && ref.projectId === projectId
+}
+
 /** The channels that act on a project, as opposed to the ones that read or subscribe. */
 type TrafficAction =
   'traffic:start' | 'traffic:stop' | 'traffic:clear' | 'traffic:configure' | 'traffic:selectSource'
@@ -212,14 +219,13 @@ export class TrafficIpc {
           )
           .then((next) => ({ state: next, failure: next.failure }))
       }
-      case 'traffic:selectSource':
-        return {
-          state: registry.selectSource(
-            projectId,
-            (request as { source: TrafficSourceShape }).source,
-            repo
-          ),
+      case 'traffic:selectSource': {
+        const source = (request as { source: TrafficSourceShape }).source
+        if (!sourceAllowed(projectId, source)) {
+          throw new Error('That terminal is not this project’s')
         }
+        return { state: registry.selectSource(projectId, source, repo) }
+      }
     }
   }
 

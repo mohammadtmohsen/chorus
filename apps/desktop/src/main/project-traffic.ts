@@ -574,14 +574,13 @@ export class ProjectTrafficRegistry {
     service.logLine(ref, line, exit)
   }
 
-  /** Where a terminal's lines go: whichever project chose that terminal, if any. */
+  /** Where a terminal's lines go: every capture that chose that terminal. */
   routeLogLine(ref: TerminalRef, line: string, exit: number | null): void {
     for (const entry of this.entries.values()) {
       const chosen = entry.state.source
       if (chosen.kind !== 'terminal') continue
       if (terminalRefKey(chosen.ref) !== terminalRefKey(ref)) continue
       this.logLine(entry.projectId, ref, line, exit, entry.repo)
-      return
     }
   }
 

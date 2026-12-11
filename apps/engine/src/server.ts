@@ -385,6 +385,8 @@ export async function serveEngine(
   const invoke = async (peer: EnginePeer, channel: string, raw: unknown): Promise<unknown> => {
     const handler = registered.get(channel)
     if (handler === undefined) throw new Error('channel-refused')
+    if (!peer.mayTouchTerminal(channel, raw, (id) => runtime.projects.get(id) !== null))
+      throw new Error('terminal-refused')
     if (channel === 'conversation:layout') {
       if (peer.role.kind !== 'main') {
         return { ok: true }
@@ -439,7 +441,8 @@ export async function serveEngine(
     }
     if (channel === 'terminal:detach' || channel === 'terminal:dispose') {
       const request = IPC_CONTRACT['terminal:detach'].request.parse(raw)
-      peer.terminals.delete(JSON.stringify(request.ref))
+      const key = JSON.stringify(request.ref)
+      if (peer.terminals.get(key)?.epoch === request.epoch) peer.terminals.delete(key)
     }
     if (channel === 'settings:write' || channel === 'settings:importGitlabToken') {
       await host.flushSecrets()

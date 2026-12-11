@@ -30,6 +30,24 @@ Nothing here can be finished by me alone.
 
 ## Open
 
+### C-079 · A reconnected window's terminal attach is replayed without registering
+
+**Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3b.1b-iii, and confirmed by
+claude in the source; older than plan 98. When a window's socket drops after a
+`terminal:attach` succeeded but before its answer arrived, the client resends the call on
+the new socket and the engine answers it from its ledger (`apps/engine/src/server.ts:355`)
+without running `invoke` again. The new socket never registers the attachment in
+`peer.terminals`, and the old socket's cleanup has already detached that epoch
+(`apps/engine/src/server.ts:719`).
+
+**Why it matters.** The terminal shows its snapshot and then no fresh output, with
+nothing on screen to say it stopped; and a replayed answer also skips the checks `invoke`
+now runs.
+
+**Done when** a replayed attach gets a fresh attachment registered on the new socket,
+with its checks run again, while ordinary commands keep their deduplication — with a test
+that drops the socket between the attach and its answer.
+
 ### C-078 · A dropped child's live proxy misses settings edits from the other view
 
 **Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3b.1b-ii, and confirmed by

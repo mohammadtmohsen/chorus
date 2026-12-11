@@ -8,6 +8,7 @@ import {
   type ProjectTrafficPush,
 } from './project-traffic.js'
 import { BODY_LIMIT, type TrafficHttpRow } from './traffic.js'
+import type { TerminalRef } from './terminal.js'
 import {
   FolderLeases,
   unitKey,
@@ -910,6 +911,30 @@ describe('a repository inside a project', () => {
     expect(state.failure).toBe('owned-elsewhere')
     expect(state.port).toBeNull()
     expect(registry.capturingPorts().size).toBe(0)
+  })
+
+  it('sends a terminal’s lines to every capture that chose it', async () => {
+    const { registry } = leased(await serving(Buffer.from('ok')), new Set())
+    const shell: TerminalRef = { scope: 'shell', projectId: PROJECT, id: 's1' }
+    try {
+      await registry.start(PROJECT)
+      await registry.start(PROJECT, MOBILE)
+      registry.selectSource(PROJECT, { kind: 'terminal', ref: shell })
+      registry.selectSource(PROJECT, { kind: 'terminal', ref: shell }, MOBILE)
+
+      registry.routeLogLine(shell, 'metro is listening', null)
+
+      await vi.waitFor(() => {
+        for (const repo of [undefined, MOBILE]) {
+          const lines = (registry.journal(PROJECT, repo)?.rows ?? []).flatMap((row) =>
+            row.source === 'log' ? [row.line] : []
+          )
+          expect(lines).toEqual(['metro is listening'])
+        }
+      })
+    } finally {
+      await registry.dispose(PROJECT)
+    }
   })
 
   it('gives the folder back when its listener closes', async () => {
