@@ -136,7 +136,7 @@ import {
   type TasksPush,
   type TrafficSourceShape,
 } from '../shared/ipc.js'
-import type { TrafficLegacy } from '../shared/traffic-ipc.js'
+import type { FolderOwner, TrafficLegacy } from '../shared/traffic-ipc.js'
 import type { WorkbenchTerminalEnv } from '../shared/workbench-ipc.js'
 import { UNREAD_EVENT_TYPES } from '../shared/unread.js'
 import {
@@ -178,7 +178,14 @@ import {
 } from './project-traffic.js'
 import { LineCarries } from './log-lines.js'
 import { ProjectRunner, runAvailable, type RunProject } from './project-run.js'
-import { FolderLeases, unitKey, type ProjectRepos } from './project-repos.js'
+import {
+  FolderLeases,
+  unitKey,
+  type FolderLease,
+  type FolderLeaseOwner,
+  type FolderRefusal,
+  type ProjectRepos,
+} from './project-repos.js'
 import { projectReader } from './project-read.js'
 import type { ConsoleReadRequest, ConsoleRunRequest } from './browser-console.js'
 import { resolveShell } from './shell.js'
@@ -1389,37 +1396,41 @@ export class ChorusRuntime {
     })
   }
 
-  private leaseFor(holder: 'run' | 'traffic'): {
-    readonly acquire: (projectId: string, repo: string | undefined) => boolean
-    readonly release: (projectId: string, repo: string | undefined) => void
-    readonly heldElsewhere: (projectId: string, repo: string | undefined) => boolean
+  unitLive(projectId: string, repo: string): boolean {
+    return this.runner.holds(projectId, repo) || this.traffic.holds(projectId, repo)
+  }
+
+  private leaseFor(holder: 'run' | 'traffic'): FolderLease & {
+    readonly heldElsewhere: (projectId: string, repo: string | undefined) => FolderRefusal | null
     readonly ownedElsewhere: (projectId: string, repo: string | undefined) => boolean
   } {
     const holderOf = (projectId: string, repo: string | undefined): string =>
       `${holder}\u0000${unitKey(projectId, repo)}`
+    const ownerOf = (projectId: string, repo: string | undefined): FolderLeaseOwner | null => {
+      const folder = this.folderKeyOf(projectId, repo)
+      return folder === null ? null : this.leases.ownerOf(folder, projectId)
+    }
     return {
-      acquire: (projectId, repo) => {
+      acquire: (projectId, repo, check) => {
         const folder = this.folderKeyOf(projectId, repo)
-        return folder !== null && this.leases.acquire(folder, projectId, holderOf(projectId, repo))
+        if (folder === null) return { owner: null }
+        const owner = this.leases.acquire(folder, projectId, holderOf(projectId, repo), check)
+        return owner === null ? null : { owner: this.namedOwner(owner) }
       },
       release: (projectId, repo) => {
         this.leases.release(projectId, holderOf(projectId, repo))
       },
       heldElsewhere: (projectId, repo) => {
-        const folder = this.folderKeyOf(projectId, repo)
-        const lease = folder === null ? null : this.leases.holdersOf(folder)
-        return (
-          lease !== null &&
-          lease.projectId !== projectId &&
-          [...lease.holders].some((each) => each.startsWith('traffic\u0000'))
-        )
+        const owner = ownerOf(projectId, repo)
+        return owner?.listens === true ? { owner: this.namedOwner(owner) } : null
       },
-      ownedElsewhere: (projectId, repo) => {
-        const folder = this.folderKeyOf(projectId, repo)
-        const lease = folder === null ? null : this.leases.holdersOf(folder)
-        return lease !== null && lease.projectId !== projectId
-      },
+      ownedElsewhere: (projectId, repo) => ownerOf(projectId, repo) !== null,
     }
+  }
+
+  private namedOwner(owner: FolderLeaseOwner): FolderOwner | null {
+    const project = this.projects.get(owner.projectId)
+    return project === null ? null : { project: project.name, hold: owner.hold }
   }
 
   private projectTrafficConfig(

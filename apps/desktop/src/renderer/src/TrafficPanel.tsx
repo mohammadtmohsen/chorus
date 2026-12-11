@@ -19,6 +19,8 @@ import type {
 import {
   TRAFFIC_ENV_NAME,
   isTrafficHost,
+  type FolderHold,
+  type FolderOwner,
   type TrafficFailure,
   type TrafficLegacy,
   type TrafficPush,
@@ -95,6 +97,15 @@ export const RUN_FAILURE_KEYS: Record<RunFailureShape, string> = {
   'owned-elsewhere': 'run.failedOwnedElsewhere',
 }
 
+const OWNER_KEYS: Record<FolderHold, string> = {
+  proxy: 'project.ownedByProxy',
+  run: 'project.ownedByRun',
+  capture: 'project.ownedByCapture',
+}
+
+const ownerText = (owner: FolderOwner, t: TFunction): string =>
+  t(OWNER_KEYS[owner.hold], { project: owner.project })
+
 export function runBusy(run: RunState | null): boolean {
   const kind = run?.process.kind
   return kind === 'starting' || kind === 'running' || kind === 'stopping'
@@ -116,7 +127,9 @@ export function runStatusText(run: RunState | null, t: TFunction): string {
         ? t('run.exitedUnknown', { label: current.active.label })
         : t('run.exited', { label: current.active.label, code: current.code })
     case 'failed':
-      return t(RUN_FAILURE_KEYS[current.reason])
+      return current.owner === undefined
+        ? t(RUN_FAILURE_KEYS[current.reason])
+        : ownerText(current.owner, t)
   }
 }
 
@@ -943,7 +956,9 @@ export function TrafficPanel(props: {
       ? t('traffic.originFailed')
       : which === 'action'
         ? t('traffic.actionFailed')
-        : t(FAILURE_KEYS[which], { port: capture.wantedPort ?? DEFAULT_TRAFFIC_PORT })
+        : which === 'owned-elsewhere' && capture.owner !== undefined
+          ? ownerText(capture.owner, t)
+          : t(FAILURE_KEYS[which], { port: capture.wantedPort ?? DEFAULT_TRAFFIC_PORT })
 
   /*
    * `capturing` is the only failure `configure` can return — its guard refusing

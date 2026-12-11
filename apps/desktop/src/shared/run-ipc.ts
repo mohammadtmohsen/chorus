@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { FolderOwnerShape } from './traffic-ipc.js'
 
 export const RunCommandShape = z.object({
   id: z.string().min(1).max(64),
@@ -58,6 +59,7 @@ export const RunProcessShape = z.discriminatedUnion('kind', [
     kind: z.literal('failed'),
     reason: RunFailureShape,
     active: RunCommandShape.nullable(),
+    owner: FolderOwnerShape.optional(),
   }),
 ])
 export type RunProcessShape = z.infer<typeof RunProcessShape>

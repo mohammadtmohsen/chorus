@@ -450,6 +450,72 @@ describe('manual capture beside a managed run', () => {
   })
 })
 
+describe('a child repository discovery dropped', () => {
+  const DROPPED = '/repo/p1/web'
+
+  const dropped = (
+    live: boolean
+  ): { readonly event: unknown; readonly asked: string[]; readonly reads: string[] } => {
+    const { sender } = fakeWindow(9)
+    const asked: string[] = []
+    const reads: string[] = []
+    const registry = {
+      subscribe: () => () => undefined,
+      open: (projectId: string, repo?: string) => {
+        reads.push(`open ${projectId} ${repo ?? ''}`)
+        return { captureId: CAPTURE, seq: 0, rows: [] }
+      },
+      state: (projectId: string, repo?: string) => {
+        reads.push(`state ${projectId} ${repo ?? ''}`)
+        return state
+      },
+      configure: () => {
+        asked.push('configure')
+        return Promise.resolve(state)
+      },
+    }
+    const ipc = new TrafficIpc(
+      {
+        registry: registry as never,
+        repos: { resolveOpen: () => Promise.resolve({ kind: 'unknown-repo' as const }) },
+        isAdopted: () => true,
+        legacy: () => legacy,
+        decideLegacy: () => undefined,
+        capture: (projectId, change, repo) => {
+          asked.push(`${change} ${projectId} ${repo ?? ''}`)
+          return Promise.resolve(state)
+        },
+        live: (projectId, repo) => live && projectId === PROJECT && repo === DROPPED,
+      },
+      electronIpcRegistrar
+    )
+    ipc.registerShell(electronShellClient(sender as unknown as WebContents), { kind: 'main' })
+    return { event: { sender, senderFrame: sender['senderFrame'] }, asked, reads }
+  }
+
+  it('still attaches and stops while its run or listener lives, and starts or configures nothing', async () => {
+    const { event, asked, reads } = dropped(true)
+    const placed = { projectId: PROJECT, repo: DROPPED }
+    expect(await call('traffic:attach', event, placed)).toMatchObject({ state })
+    expect(await call('traffic:stop', event, placed)).toEqual({ state })
+    await expect(call('traffic:start', event, placed)).rejects.toThrow('not part of this project')
+    await expect(
+      call('traffic:configure', event, { ...placed, config: { envVar: 'API_URL' } })
+    ).rejects.toThrow('not part of this project')
+    expect(asked).toEqual([`stop ${PROJECT} ${DROPPED}`])
+    expect(reads).toEqual([`open ${PROJECT} ${DROPPED}`, `state ${PROJECT} ${DROPPED}`])
+  })
+
+  it('refuses it once nothing of it lives', async () => {
+    const { event, asked, reads } = dropped(false)
+    const placed = { projectId: PROJECT, repo: DROPPED }
+    await expect(call('traffic:attach', event, placed)).rejects.toThrow('not part of this project')
+    await expect(call('traffic:stop', event, placed)).rejects.toThrow('not part of this project')
+    expect(asked).toEqual([])
+    expect(reads).toEqual([])
+  })
+})
+
 describe('a snapshot asked for', () => {
   it('answers only the caller’s own live subscription to that project', async () => {
     const { event } = stubRegistry()

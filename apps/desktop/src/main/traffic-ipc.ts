@@ -74,6 +74,7 @@ interface Deps {
     change: 'start' | 'stop',
     repo: string | undefined
   ) => Promise<ProjectTrafficState>
+  readonly live?: (projectId: string, repo: string) => boolean
 }
 
 export class TrafficIpc {
@@ -181,7 +182,11 @@ export class TrafficIpc {
     if (projectId === null || !this.mayInspect(role, projectId)) {
       throw new Error('That project is not this shell’s to inspect')
     }
-    const repo = await this.repoOf(projectId, (request as { repo?: string }).repo)
+    const repo = await this.repoOf(
+      projectId,
+      (request as { repo?: string }).repo,
+      channel === 'traffic:stop'
+    )
     const registry = this.deps.registry
 
     switch (channel) {
@@ -218,11 +223,16 @@ export class TrafficIpc {
     }
   }
 
-  private async repoOf(projectId: string, asked: string | undefined): Promise<string | undefined> {
+  private async repoOf(
+    projectId: string,
+    asked: string | undefined,
+    whileLive = false
+  ): Promise<string | undefined> {
     if (asked === undefined) return undefined
     const resolved = await this.deps.repos.resolveOpen(projectId, asked)
-    if (resolved.kind !== 'repo') throw new Error('That repository is not part of this project')
-    return resolved.atRoot ? undefined : resolved.repo.id
+    if (resolved.kind === 'repo') return resolved.atRoot ? undefined : resolved.repo.id
+    if (whileLive && this.deps.live?.(projectId, asked) === true) return asked
+    throw new Error('That repository is not part of this project')
   }
 
   private capture(
@@ -244,7 +254,7 @@ export class TrafficIpc {
     if (!this.mayInspect(role, request.projectId)) {
       throw new Error('That project is not this shell’s to inspect')
     }
-    const repo = await this.repoOf(request.projectId, request.repo)
+    const repo = await this.repoOf(request.projectId, request.repo, true)
     const journal = this.deps.registry.open(request.projectId, repo)
     const current = this.deps.registry.state(request.projectId, repo)
     if (current === null) {

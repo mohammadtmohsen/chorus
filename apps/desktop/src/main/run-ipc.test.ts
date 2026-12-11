@@ -101,6 +101,7 @@ interface Harness {
   readonly calls: string[]
   readonly emit: (change: RunChange) => void
   readonly shell: (id: number, role: ShellRole) => Sender
+  readonly live: Set<string>
 }
 
 function build(platform: NodeJS.Platform = 'darwin'): Harness {
@@ -150,6 +151,7 @@ function build(platform: NodeJS.Platform = 'darwin'): Harness {
   const saved: [string, RunCommands | null][] = []
   const detected: string[] = []
   const calls: string[] = []
+  const live = new Set<string>()
   let listener: (change: RunChange) => void = () => undefined
   const answer = (name: string, projectId: string): Promise<RunSnapshot> => {
     calls.push(`${name} ${projectId}`)
@@ -180,6 +182,7 @@ function build(platform: NodeJS.Platform = 'darwin'): Harness {
         rowOf(projectId, repo) === unitOf('p1', MOBILE.id)
           ? [{ projectId: 'p1', repo: MOBILE.id }, { projectId: STANDALONE }]
           : [{ projectId, ...(repo === undefined ? {} : { repo }) }],
+      live: (projectId, repo) => live.has(unitOf(projectId, repo)),
       setCommands: (projectId, repo, commands) => {
         const row = rowOf(projectId, repo)
         saved.push([row, commands])
@@ -208,6 +211,7 @@ function build(platform: NodeJS.Platform = 'darwin'): Harness {
       ipc.registerShell(electronShellClient(made as unknown as WebContents), role)
       return made
     },
+    live,
   }
 }
 
@@ -378,6 +382,35 @@ describe('a repository named in the request', () => {
     await expect(
       call('run:start', eventFrom(main), { projectId: 'p1', repo: '/repo/p1' })
     ).rejects.toThrow()
+    expect(calls).toEqual([])
+  })
+
+  it('still reaches a child discovery dropped while its run lives, for state and the two stops only', async () => {
+    const { shell, calls, live } = build()
+    const main = shell(1, { kind: 'main' })
+    const dropped = '/repo/p1/web'
+    live.add(unitOf('p1', dropped))
+    const state = await call('run:state', eventFrom(main), { projectId: 'p1', repo: dropped })
+    expect(state).toMatchObject({ commands: null, available: false })
+    await call('run:stop', eventFrom(main), { projectId: 'p1', repo: dropped })
+    await call('run:stopRecording', eventFrom(main), { projectId: 'p1', repo: dropped })
+    for (const channel of ['run:start', 'run:restart', 'run:detect']) {
+      await expect(
+        call(channel, eventFrom(main), { projectId: 'p1', repo: dropped })
+      ).rejects.toThrow('not part of this project')
+    }
+    expect(calls).toEqual([
+      `stop ${unitOf('p1', dropped)}`,
+      `stopRecording ${unitOf('p1', dropped)}`,
+    ])
+  })
+
+  it('refuses a dropped child once nothing of it lives', async () => {
+    const { shell, calls } = build()
+    const main = shell(1, { kind: 'main' })
+    await expect(
+      call('run:stop', eventFrom(main), { projectId: 'p1', repo: '/repo/p1/web' })
+    ).rejects.toThrow('not part of this project')
     expect(calls).toEqual([])
   })
 

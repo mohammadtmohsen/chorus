@@ -8,7 +8,12 @@ import {
   type ProjectTrafficPush,
 } from './project-traffic.js'
 import { BODY_LIMIT, type TrafficHttpRow } from './traffic.js'
-import { FolderLeases, unitKey } from './project-repos.js'
+import {
+  FolderLeases,
+  unitKey,
+  type FolderLeaseOwner,
+  type FolderRefusal,
+} from './project-repos.js'
 
 const PROJECT = 'p1'
 
@@ -879,7 +884,7 @@ describe('a repository inside a project', () => {
       remember: () => undefined,
       address: () => '127.0.0.1',
       lease: {
-        acquire: (projectId, repo) => !refused.has(repo ?? projectId),
+        acquire: (projectId, repo) => (refused.has(repo ?? projectId) ? { owner: null } : null),
         release: (projectId, repo) => {
           released.push(repo ?? projectId)
         },
@@ -919,10 +924,23 @@ describe('a repository inside a project', () => {
 describe('one folder seen from two projects', () => {
   const CHILD = '/tpa/mobile'
 
+  const named = (owner: FolderLeaseOwner): FolderRefusal => ({
+    owner: { project: owner.projectId, hold: owner.hold },
+  })
+
   const sharedFolder = (
     origin: number,
-    options: { readonly forwarding?: boolean; readonly envVar?: string } = {}
-  ): { readonly registry: ProjectTrafficRegistry; readonly row: () => ProjectTrafficConfig } => {
+    options: {
+      readonly forwarding?: boolean
+      readonly envVar?: string
+      readonly keepsLeases?: boolean
+    } = {}
+  ): {
+    readonly registry: ProjectTrafficRegistry
+    readonly row: () => ProjectTrafficConfig
+    readonly released: string[]
+  } => {
+    const released: string[] = []
     let row: ProjectTrafficConfig = {
       origin: `http://127.0.0.1:${String(origin)}`,
       port: null,
@@ -943,21 +961,22 @@ describe('one folder seen from two projects', () => {
       localProject: () => options.forwarding === true,
       folderOf: () => 'mobile',
       lease: {
-        acquire: (projectId, repo) => leases.acquire('mobile', projectId, holder(projectId, repo)),
+        acquire: (projectId, repo, check) => {
+          const owner = leases.acquire('mobile', projectId, holder(projectId, repo), check)
+          return owner === null ? null : named(owner)
+        },
         release: (projectId, repo) => {
-          leases.release(projectId, holder(projectId, repo))
+          released.push(unitKey(projectId, repo))
+          if (options.keepsLeases !== true) leases.release(projectId, holder(projectId, repo))
         },
         heldElsewhere: (projectId) => {
-          const lease = leases.holdersOf('mobile')
-          return lease !== null && lease.projectId !== projectId
+          const owner = leases.ownerOf('mobile', projectId)
+          return owner?.listens === true ? named(owner) : null
         },
-        ownedElsewhere: (projectId) => {
-          const lease = leases.holdersOf('mobile')
-          return lease !== null && lease.projectId !== projectId
-        },
+        ownedElsewhere: (projectId) => leases.ownerOf('mobile', projectId) !== null,
       },
     })
-    return { registry, row: () => row }
+    return { registry, row: () => row, released }
   }
 
   it('keeps the listening project’s port when the other view edits only its variable', async () => {
@@ -1004,9 +1023,71 @@ describe('one folder seen from two projects', () => {
 
     const refused = await registry.configure('TPA', { port: 1_234 }, CHILD)
     expect(refused.failure).toBe('owned-elsewhere')
+    expect(refused.owner).toEqual({ project: 'MOBILE', hold: 'capture' })
     expect(row().port).toBe(started.port)
 
+    const saved = await registry.configure('TPA', { envVar: 'API_URL' }, CHILD)
+    expect(saved.failure).toBeNull()
+    expect(saved.owner).toBeUndefined()
+
     await registry.dispose('MOBILE')
+    await registry.dispose('TPA')
+  })
+
+  it('names a forwarding proxy as the owner, which Traffic Stop would leave up', async () => {
+    const { registry } = sharedFolder(await serving(Buffer.from('ok')), {
+      forwarding: true,
+      envVar: 'API_URL',
+    })
+    const ready = await registry.prepare('MOBILE')
+    expect(ready.port).not.toBeNull()
+
+    const refused = await registry.start('TPA', CHILD)
+    expect(refused.failure).toBe('owned-elsewhere')
+    expect(refused.owner).toEqual({ project: 'MOBILE', hold: 'proxy' })
+
+    await registry.dispose('MOBILE')
+    await registry.dispose('TPA')
+  })
+
+  it('holds the folder only while its listener is up', async () => {
+    const { registry } = sharedFolder(await serving(Buffer.from('ok')))
+    await registry.start('MOBILE')
+    expect(registry.holds('MOBILE')).toBe(true)
+    expect(registry.holds('TPA', CHILD)).toBe(false)
+    await registry.stop('MOBILE')
+    expect(registry.holds('MOBILE')).toBe(false)
+
+    await registry.dispose('MOBILE')
+  })
+
+  it('keeps the folder through a rebind of its own proxy', async () => {
+    const { registry, released } = sharedFolder(await serving(Buffer.from('ok')), {
+      forwarding: true,
+      envVar: 'API_URL',
+    })
+    const ready = await registry.prepare('MOBILE')
+    expect(ready.port).not.toBeNull()
+
+    const moved = await registry.configure('MOBILE', { port: 0 })
+    expect(moved.failure).toBeNull()
+    expect(moved.port).not.toBeNull()
+    expect(released).toEqual([])
+    expect(registry.holds('MOBILE')).toBe(true)
+
+    await registry.dispose('MOBILE')
+    expect(released).toEqual(['MOBILE'])
+  })
+
+  it('hands the folder over when the holder’s listener has gone without giving it back', async () => {
+    const { registry } = sharedFolder(await serving(Buffer.from('ok')), { keepsLeases: true })
+    await registry.start('MOBILE')
+    await registry.dispose('MOBILE')
+
+    const started = await registry.start('TPA', CHILD)
+    expect(started.failure).toBeNull()
+    expect(started.capturing).toBe(true)
+
     await registry.dispose('TPA')
   })
 })

@@ -1,14 +1,14 @@
 import { basename } from 'node:path'
 import { LOCAL_HOST, type Project, type RunCommands } from '@chorus/event-store'
 import type { Logger } from '@chorus/shared'
-import { TRAFFIC_ENV_NAME } from '../shared/traffic-ipc.js'
+import { TRAFFIC_ENV_NAME, type FolderHold, type FolderOwner } from '../shared/traffic-ipc.js'
 import type { WorkbenchTerminalEnv } from '../shared/workbench-ipc.js'
 import {
   terminalEnvOf,
   type ProjectTrafficRegistry,
   type ProjectTrafficState,
 } from './project-traffic.js'
-import { unitKey } from './project-repos.js'
+import { refusalOwner, unitKey, type FolderLease } from './project-repos.js'
 import type { ShellChoice } from './shell.js'
 import type { ProjectTerminalRef, TerminalService } from './terminal.js'
 
@@ -48,7 +48,12 @@ export type RunProcess =
       readonly active: ActiveCommand
       readonly code: number | null
     }
-  | { readonly kind: 'failed'; readonly reason: RunFailure; readonly active: ActiveCommand | null }
+  | {
+      readonly kind: 'failed'
+      readonly reason: RunFailure
+      readonly active: ActiveCommand | null
+      readonly owner?: FolderOwner
+    }
 
 export interface RunSnapshot {
   readonly process: RunProcess
@@ -67,10 +72,7 @@ export type RunProject = Pick<
 
 export interface ProjectRunnerDeps {
   readonly project: (projectId: string, repo: string | undefined) => RunProject | null
-  readonly lease: {
-    readonly acquire: (projectId: string, repo: string | undefined) => boolean
-    readonly release: (projectId: string, repo: string | undefined) => void
-  }
+  readonly lease: FolderLease
   readonly traffic: Pick<ProjectTrafficRegistry, 'start' | 'stop' | 'state'>
   readonly terminals: Pick<TerminalService, 'launch' | 'interrupt' | 'tap' | 'dispose'>
   readonly shell: () => ShellChoice
@@ -284,6 +286,11 @@ export class ProjectRunner {
         cleanupPending
       )
     })
+  }
+
+  holds(projectId: string, repo?: string): boolean {
+    const entry = this.entries.get(unitKey(projectId, repo))
+    return entry !== undefined && this.holdOf(entry) !== null
   }
 
   private readonly suspended = new Set<string>()
@@ -502,13 +509,18 @@ export class ProjectRunner {
     project: RunProject | null,
     active: ActiveCommand | null
   ): Promise<RunSnapshot> {
-    const validated = this.validate(project, active)
-    const prepared =
-      typeof validated === 'string' || this.deps.lease.acquire(entry.projectId, entry.repo)
-        ? validated
-        : 'owned-elsewhere'
-    if (typeof prepared === 'string') {
-      this.publish(entry, { kind: 'failed', reason: prepared, active })
+    const prepared = this.validate(project, active)
+    const refusal =
+      typeof prepared === 'string'
+        ? null
+        : this.deps.lease.acquire(entry.projectId, entry.repo, () => this.holdOf(entry))
+    if (typeof prepared === 'string' || refusal !== null) {
+      this.publish(entry, {
+        kind: 'failed',
+        reason: typeof prepared === 'string' ? prepared : 'owned-elsewhere',
+        active,
+        ...refusalOwner(refusal),
+      })
       return Promise.resolve(this.snapshotOf(entry))
     }
     this.tokens += 1
@@ -759,10 +771,12 @@ export class ProjectRunner {
     await pause(ender, deadline - Date.now(), Promise.all(pending).then(noop))
     if (ender.cancelled) return false
     const run = ownedRun(entry)
+    let outlived = false
     if (run !== null) {
       const outcome = await this.escalate(run, budget, deadline)
       if (outcome === 'superseded' || isCancelled(ender)) return false
-      if (outcome === 'present') {
+      outlived = outcome === 'present'
+      if (outlived) {
         this.deps.log.warn('a run outlived its cleanup', {
           projectId: entry.projectId,
           ...(entry.repo === undefined ? {} : { repo: entry.repo }),
@@ -772,7 +786,7 @@ export class ProjectRunner {
         })
       }
     }
-    this.clearRun(entry)
+    if (!outlived) this.clearRun(entry)
     if (this.entries.get(entry.key) === entry) this.entries.delete(entry.key)
     this.deps.terminals.dispose(runRef(entry.projectId, entry.repo))
     return true
@@ -781,6 +795,24 @@ export class ProjectRunner {
   private clearRun(entry: Entry): void {
     entry.run = null
     this.deps.lease.release(entry.projectId, entry.repo)
+  }
+
+  private holdOf(entry: Entry): FolderHold | null {
+    const run = entry.run
+    if (run === null) return null
+    if (entry.stopping !== null && entry.stopping.relaunch !== null) return 'run'
+    return this.groupAlive(run) ? 'run' : null
+  }
+
+  private groupAlive(run: Run): boolean {
+    if (run.gone) return false
+    if (run.pgid === null) return true
+    try {
+      this.deps.kill(-run.pgid, 0)
+      return true
+    } catch (error) {
+      return errnoOf(error) !== 'ESRCH'
+    }
   }
 
   private async stopTraffic(entry: Entry): Promise<void> {

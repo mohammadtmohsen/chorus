@@ -30,6 +30,23 @@ Nothing here can be finished by me alone.
 
 ## Open
 
+### C-078 · A dropped child's live proxy misses settings edits from the other view
+
+**Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3b.1b-ii, and confirmed by
+claude in the source. Once discovery stops listing a child repository, its folder no
+longer resolves (`apps/desktop/src/main/runtime.ts:1368`), so `refreshSharing`
+(`apps/desktop/src/main/project-traffic.ts`) skips the child's still-live Traffic entry
+when the same folder's standalone project saves a change. The entry keeps its old
+config: a cleared variable leaves its forwarding proxy up, and its Stop decides from the
+old settings.
+
+**Why it matters.** Reachable only once Phase 3d lets a child be chosen. A proxy the
+person turned off in one view would keep forwarding until the parent project closes.
+
+**Done when** a live entry keeps the folder it was started in for settings refresh and
+cleanup, while a new start still needs fresh discovery, with a test that clears the
+variable from the standalone view after the child is dropped.
+
 ### C-077 · A Traffic panel opened fresh shows the default port, not the saved one
 
 **Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3b.1b-i, and confirmed by

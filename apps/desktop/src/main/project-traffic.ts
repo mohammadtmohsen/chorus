@@ -4,6 +4,8 @@ import {
   BODY_PAGE,
   TRAFFIC_ENV_NAME,
   isTrafficHost,
+  type FolderHold,
+  type FolderOwner,
   type TrafficAccess,
   type TrafficDetail,
   type TrafficFailure,
@@ -17,7 +19,7 @@ import {
   type TrafficRow,
 } from './traffic.js'
 import type { TerminalRef } from './terminal.js'
-import { unitKey } from './project-repos.js'
+import { refusalOwner, unitKey, type FolderLease, type FolderRefusal } from './project-repos.js'
 
 const ROWS_PER_PROJECT = 1_000
 const ROWS_OVERALL = 4_000
@@ -52,6 +54,7 @@ export interface ProjectTrafficState {
   readonly envVar: string | null
   readonly source: TrafficSourceShape
   readonly failure: TrafficFailure | null
+  readonly owner?: FolderOwner
   readonly forwardedDevices: number
 }
 
@@ -87,10 +90,8 @@ export interface ProjectTrafficDeps {
   readonly capture?: number
   readonly wantsReady?: (projectId: string) => boolean
   readonly localProject?: (projectId: string) => boolean
-  readonly lease?: {
-    readonly acquire: (projectId: string, repo: string | undefined) => boolean
-    readonly release: (projectId: string, repo: string | undefined) => void
-    readonly heldElsewhere?: (projectId: string, repo: string | undefined) => boolean
+  readonly lease?: FolderLease & {
+    readonly heldElsewhere?: (projectId: string, repo: string | undefined) => FolderRefusal | null
     readonly ownedElsewhere?: (projectId: string, repo: string | undefined) => boolean
   }
   readonly folderOf?: (projectId: string, repo: string | undefined) => string | null
@@ -259,12 +260,12 @@ export class ProjectTrafficRegistry {
       if (recording && rebinds) {
         return this.publish(entry, { failure: 'capturing' })
       }
-      if (
-        service === null &&
-        rebinds &&
-        this.deps.lease?.heldElsewhere?.(projectId, entry.repo) === true
-      ) {
-        return this.publish(entry, { failure: 'owned-elsewhere' })
+      const held =
+        service === null && rebinds
+          ? (this.deps.lease?.heldElsewhere?.(projectId, entry.repo) ?? null)
+          : null
+      if (held !== null) {
+        return this.publish(entry, { failure: 'owned-elsewhere', ...refusalOwner(held) })
       }
       const next: ProjectTrafficConfig = {
         origin: config.origin === undefined ? (current?.origin ?? null) : config.origin,
@@ -290,10 +291,12 @@ export class ProjectTrafficRegistry {
       if (!this.forwards(projectId, next) || movesPort || movesAccess) {
         this.binding.add(entry)
         try {
-          await this.shut(entry, service)
-          if (this.gone(entry)) return entry.state
-          if (this.forwards(projectId, next))
+          await this.shut(entry, service, true)
+          if (this.forwards(projectId, next) && !this.gone(entry)) {
             return await this.listen(entry, next, next.origin, false)
+          }
+          this.releaseLease(entry)
+          if (this.gone(entry)) return entry.state
           return this.publish(entry, { ...RELINQUISHED, failure: null })
         } finally {
           this.binding.delete(entry)
@@ -425,6 +428,11 @@ export class ProjectTrafficRegistry {
       (entry) =>
         entry.projectId === projectId && (entry.service !== null || this.binding.has(entry))
     )
+  }
+
+  holds(projectId: string, repo?: string): boolean {
+    const entry = this.entries.get(unitKey(projectId, repo))
+    return entry !== undefined && this.holdOf(entry) !== null
   }
 
   /** The project holding the device logcat, whoever that is. */
@@ -797,8 +805,14 @@ export class ProjectTrafficRegistry {
     // where it will actually serve is the only availability test the plan
     // allows, and `0.0.0.0` is never offered to a person as an address.
     const host = config.access === 'lan' ? EVERY_INTERFACE : LOOPBACK
-    if (this.deps.lease !== undefined && !this.deps.lease.acquire(entry.projectId, entry.repo)) {
-      return this.publish(entry, { ...RELINQUISHED, failure: 'owned-elsewhere' })
+    const refusal =
+      this.deps.lease?.acquire(entry.projectId, entry.repo, () => this.holdOf(entry)) ?? null
+    if (refusal !== null) {
+      return this.publish(entry, {
+        ...RELINQUISHED,
+        failure: 'owned-elsewhere',
+        ...refusalOwner(refusal),
+      })
     }
     this.binding.add(entry)
     try {
@@ -890,7 +904,7 @@ export class ProjectTrafficRegistry {
     })
   }
 
-  private async shut(entry: Entry, service: TrafficService): Promise<void> {
+  private async shut(entry: Entry, service: TrafficService, keepLease = false): Promise<void> {
     entry.service = null
     entry.unsubscribe?.()
     entry.unsubscribe = null
@@ -898,11 +912,16 @@ export class ProjectTrafficRegistry {
     const closing = service.close()
     this.dischargeProject(entry.key)
     await closing
-    this.releaseLease(entry)
+    if (!keepLease) this.releaseLease(entry)
   }
 
   private releaseLease(entry: Entry): void {
     this.deps.lease?.release(entry.projectId, entry.repo)
+  }
+
+  private holdOf(entry: Entry): FolderHold | null {
+    if (this.gone(entry) || (entry.service === null && !this.binding.has(entry))) return null
+    return this.forwards(entry.projectId, entry.config) ? 'proxy' : 'capture'
   }
 
   private refreshSharing(entry: Entry): void {
@@ -1001,7 +1020,8 @@ export class ProjectTrafficRegistry {
     const access = config?.access ?? entry.state.access
     const host = this.hostFor(entry, access)
     const port = patch.port === undefined ? entry.state.port : patch.port
-    entry.state =
+    const owner = patch.failure === undefined ? entry.state.owner : patch.owner
+    const { owner: _owner, ...merged } =
       config === null
         ? { ...entry.state, ...patch }
         : {
@@ -1013,7 +1033,8 @@ export class ProjectTrafficRegistry {
             wantedPort: config.port,
           }
     entry.state = {
-      ...entry.state,
+      ...merged,
+      ...(owner === undefined ? {} : { owner }),
       host,
       hostOverridden: entry.hostOverride !== null,
       address: port === null ? null : `${host ?? EVERY_INTERFACE}:${String(port)}`,

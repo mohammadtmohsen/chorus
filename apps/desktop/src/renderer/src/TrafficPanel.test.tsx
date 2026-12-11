@@ -4,12 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { TrafficRowShape } from '../../shared/ipc.js'
 import type { DetectedScriptsShape, RunPush, RunResponse, RunState } from '../../shared/run-ipc.js'
 import type {
+  FolderOwner,
   TrafficLive,
   TrafficPush,
   TrafficRequest,
   TrafficState,
 } from '../../shared/traffic-ipc.js'
-import { TrafficPanel, type TrafficRunHost } from './TrafficPanel.js'
+import { TrafficPanel, runStatusText, type TrafficRunHost } from './TrafficPanel.js'
 import { useProjectRun, useTrafficLive } from './workspace/hooks.js'
 import { useWorkspaceStore } from './workspace/store.js'
 
@@ -135,6 +136,58 @@ const commit = async (field: HTMLInputElement, text: string): Promise<void> => {
   fireEvent.keyDown(field, { key: 'Enter' })
   await act(() => Promise.resolve())
 }
+
+describe('a run refused because another project holds its folder', () => {
+  it('names the holding project and what frees the folder, or says what it said before', () => {
+    const t = ((key: string, options?: { readonly project?: string }) =>
+      options?.project === undefined ? key : `${key}:${options.project}`) as never
+    const failed = (owner?: FolderOwner): RunState => ({
+      process: {
+        kind: 'failed',
+        reason: 'owned-elsewhere',
+        active: null,
+        ...(owner === undefined ? {} : { owner }),
+      },
+      cleanupPending: false,
+      commands: null,
+      available: true,
+    })
+    expect(runStatusText(failed({ project: 'TPA', hold: 'run' }), t)).toBe('project.ownedByRun:TPA')
+    expect(runStatusText(failed({ project: 'TPA', hold: 'proxy' }), t)).toBe(
+      'project.ownedByProxy:TPA'
+    )
+    expect(runStatusText(failed({ project: 'TPA', hold: 'capture' }), t)).toBe(
+      'project.ownedByCapture:TPA'
+    )
+    expect(runStatusText(failed(), t)).toBe('run.failedOwnedElsewhere')
+  })
+})
+
+describe('a Traffic change refused because another project holds its folder', () => {
+  it('names the holding project at the foot of the panel', async () => {
+    const refused = state({
+      capturing: false,
+      port: null,
+      address: null,
+      failure: 'owned-elsewhere',
+      owner: { project: 'TPA', hold: 'proxy' },
+    })
+    Object.assign(
+      installed,
+      bridge(() => Promise.resolve({ state: refused, failure: 'owned-elsewhere' }))
+    )
+    const { container } = render(<TrafficPanel projectId="p1" terminals={[]} />)
+    await act(() => Promise.resolve())
+    const port = container.querySelector<HTMLInputElement>('[data-traffic-field="port"] input')
+    if (port === null) throw new Error('the port field is not drawn')
+
+    await commit(port, '39999')
+
+    const shown = [...document.querySelectorAll('.traffic-stopped')].map((node) => node.textContent)
+    expect(shown).toContain('project.ownedByProxy')
+    expect(shown).not.toContain('traffic.ownedElsewhere')
+  })
+})
 
 describe('a refused change to Forward to', () => {
   it('puts the stored address back, and says why under the field', async () => {

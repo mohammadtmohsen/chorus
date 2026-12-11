@@ -3,6 +3,7 @@ import { basename, join } from 'node:path'
 import { LOCAL_HOST } from '@chorus/event-store'
 import { mapLimit, readStatus, type DiscoveredRepos, type Repo } from '@chorus/workspace'
 import type { RepoInfo, ReposState } from '../shared/repos-ipc.js'
+import type { FolderHold, FolderOwner } from '../shared/traffic-ipc.js'
 
 export interface RepoStatus {
   readonly branch: string | null
@@ -37,18 +38,55 @@ export function unitKey(projectId: string, repo: string | undefined): string {
   return repo === undefined ? projectId : `${projectId}\u0000${repo}`
 }
 
-export class FolderLeases {
-  private readonly held = new Map<string, { readonly projectId: string; holders: Set<string> }>()
+export type HoldCheck = () => FolderHold | null
 
-  acquire(folder: string, projectId: string, holder: string): boolean {
+const HOLD_ORDER: readonly FolderHold[] = ['proxy', 'run', 'capture']
+
+export interface FolderLeaseOwner {
+  readonly projectId: string
+  readonly hold: FolderHold
+  readonly listens: boolean
+}
+
+export interface FolderRefusal {
+  readonly owner: FolderOwner | null
+}
+
+export const refusalOwner = (refusal: FolderRefusal | null): { readonly owner?: FolderOwner } => {
+  const owner = refusal?.owner ?? null
+  return owner === null ? {} : { owner }
+}
+
+export interface FolderLease {
+  readonly acquire: (
+    projectId: string,
+    repo: string | undefined,
+    check: HoldCheck
+  ) => FolderRefusal | null
+  readonly release: (projectId: string, repo: string | undefined) => void
+}
+
+export class FolderLeases {
+  private readonly held = new Map<
+    string,
+    { readonly projectId: string; readonly holders: Map<string, HoldCheck> }
+  >()
+
+  acquire(
+    folder: string,
+    projectId: string,
+    holder: string,
+    check: HoldCheck
+  ): FolderLeaseOwner | null {
+    const owner = this.ownerOf(folder, projectId)
+    if (owner !== null) return owner
     const lease = this.held.get(folder)
     if (lease === undefined) {
-      this.held.set(folder, { projectId, holders: new Set([holder]) })
-      return true
+      this.held.set(folder, { projectId, holders: new Map([[holder, check]]) })
+    } else {
+      lease.holders.set(holder, check)
     }
-    if (lease.projectId !== projectId) return false
-    lease.holders.add(holder)
-    return true
+    return null
   }
 
   release(projectId: string, holder: string): void {
@@ -58,10 +96,21 @@ export class FolderLeases {
     }
   }
 
-  holdersOf(
-    folder: string
-  ): { readonly projectId: string; readonly holders: ReadonlySet<string> } | null {
-    return this.held.get(folder) ?? null
+  ownerOf(folder: string, projectId: string): FolderLeaseOwner | null {
+    const lease = this.held.get(folder)
+    if (lease === undefined || lease.projectId === projectId) return null
+    const holds: FolderHold[] = []
+    for (const [holder, check] of [...lease.holders]) {
+      const hold = check()
+      if (hold === null) lease.holders.delete(holder)
+      else holds.push(hold)
+    }
+    const hold = HOLD_ORDER.find((each) => holds.includes(each))
+    if (hold !== undefined) {
+      return { projectId: lease.projectId, hold, listens: holds.some((each) => each !== 'run') }
+    }
+    this.held.delete(folder)
+    return null
   }
 }
 

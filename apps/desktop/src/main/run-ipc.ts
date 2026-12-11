@@ -31,9 +31,16 @@ export interface RunIpcDeps {
     projectId: string,
     repo: string | undefined
   ) => readonly { readonly projectId: string; readonly repo?: string }[]
+  readonly live?: (projectId: string, repo: string) => boolean
   readonly detect: (root: string) => Promise<DetectedScripts>
   readonly platform: NodeJS.Platform
 }
+
+const WHILE_LIVE: ReadonlySet<RunChannel> = new Set<RunChannel>([
+  'run:state',
+  'run:stop',
+  'run:stopRecording',
+])
 
 export class RunIpc {
   private readonly shells = new Map<
@@ -94,7 +101,7 @@ export class RunIpc {
     if (!this.mayInspect(role, projectId)) {
       throw new Error('That project is not this shell’s to run')
     }
-    const repo = await this.repoOf(projectId, request.repo)
+    const repo = await this.repoOf(projectId, request.repo, WHILE_LIVE.has(channel))
     const runner = this.deps.runner
 
     switch (channel) {
@@ -119,11 +126,16 @@ export class RunIpc {
     }
   }
 
-  private async repoOf(projectId: string, asked: string | undefined): Promise<string | undefined> {
+  private async repoOf(
+    projectId: string,
+    asked: string | undefined,
+    whileLive: boolean
+  ): Promise<string | undefined> {
     if (asked === undefined) return undefined
     const resolved = await this.deps.repos.resolveOpen(projectId, asked)
-    if (resolved.kind !== 'repo') throw new Error('That repository is not part of this project')
-    return resolved.atRoot ? undefined : resolved.repo.id
+    if (resolved.kind === 'repo') return resolved.atRoot ? undefined : resolved.repo.id
+    if (whileLive && this.deps.live?.(projectId, asked) === true) return asked
+    throw new Error('That repository is not part of this project')
   }
 
   private detect(projectId: string, repo: string | undefined): Promise<DetectedScripts> {

@@ -152,6 +152,7 @@ export async function serveEngine(
         runtime.decideLegacyTraffic(keep)
       },
       capture: (id, change, repo) => runtime.projectRunner().captureOnly(id, change, repo),
+      live: (id, repo) => runtime.unitLive(id, repo),
     },
     registrar
   )
@@ -165,6 +166,7 @@ export async function serveEngine(
         runtime.setRunCommands(id, commands, repo)
       },
       sharing: (id, repo) => runtime.unitsSharing(id, repo),
+      live: (id, repo) => runtime.unitLive(id, repo),
       detect: detectScripts,
       platform: process.platform,
     },

@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { DiscoveredRepos, Repo } from '@chorus/workspace'
 import type { ReposState } from '../shared/repos-ipc.js'
+import type { FolderHold } from '../shared/traffic-ipc.js'
 import {
   FolderLeases,
   ProjectRepos,
   unitKey,
+  type HoldCheck,
   type ProjectReposDeps,
   type RepoStatus,
 } from './project-repos.js'
@@ -326,22 +328,76 @@ describe('ProjectRepos', () => {
 })
 
 describe('FolderLeases', () => {
+  const holding =
+    (hold: FolderHold): HoldCheck =>
+    () =>
+      hold
+
   it('gives a folder to one project at a time, shared by that project’s own holders', () => {
     const leases = new FolderLeases()
-    expect(leases.acquire('/tpa/mobile', 'tpa', 'run')).toBe(true)
-    expect(leases.acquire('/tpa/mobile', 'tpa', 'traffic')).toBe(true)
-    expect(leases.acquire('/tpa/mobile', 'mobile', 'run')).toBe(false)
+    expect(leases.acquire('/tpa/mobile', 'tpa', 'run', holding('run'))).toBeNull()
+    expect(leases.acquire('/tpa/mobile', 'tpa', 'traffic', holding('capture'))).toBeNull()
+    expect(leases.acquire('/tpa/mobile', 'mobile', 'run', holding('run'))).toEqual({
+      projectId: 'tpa',
+      hold: 'run',
+      listens: true,
+    })
     leases.release('tpa', 'run')
-    expect(leases.acquire('/tpa/mobile', 'mobile', 'run')).toBe(false)
+    expect(leases.acquire('/tpa/mobile', 'mobile', 'run', holding('run'))).toEqual({
+      projectId: 'tpa',
+      hold: 'capture',
+      listens: true,
+    })
     leases.release('tpa', 'traffic')
-    expect(leases.acquire('/tpa/mobile', 'mobile', 'run')).toBe(true)
+    expect(leases.acquire('/tpa/mobile', 'mobile', 'run', holding('run'))).toBeNull()
   })
 
   it('ignores a release from a project that does not hold the folder', () => {
     const leases = new FolderLeases()
-    expect(leases.acquire('/tpa/web', 'tpa', 'run')).toBe(true)
+    expect(leases.acquire('/tpa/web', 'tpa', 'run', holding('run'))).toBeNull()
     leases.release('other', 'run')
-    expect(leases.acquire('/tpa/web', 'other', 'run')).toBe(false)
+    expect(leases.acquire('/tpa/web', 'other', 'run', holding('run'))).not.toBeNull()
+  })
+
+  it('names a forwarding proxy before a run, and a run before a capture', () => {
+    const capturing = new FolderLeases()
+    capturing.acquire('/tpa/mobile', 'tpa', 'traffic', holding('capture'))
+    capturing.acquire('/tpa/mobile', 'tpa', 'run', holding('run'))
+    expect(capturing.ownerOf('/tpa/mobile', 'mobile')).toEqual({
+      projectId: 'tpa',
+      hold: 'run',
+      listens: true,
+    })
+    const forwarding = new FolderLeases()
+    forwarding.acquire('/tpa/mobile', 'tpa', 'run', holding('run'))
+    forwarding.acquire('/tpa/mobile', 'tpa', 'traffic', holding('proxy'))
+    expect(forwarding.ownerOf('/tpa/mobile', 'mobile')?.hold).toBe('proxy')
+  })
+
+  it('drops a holder that has gone before refusing, and hands the folder over', () => {
+    const leases = new FolderLeases()
+    let alive = true
+    leases.acquire('/tpa/mobile', 'tpa', 'run', () => (alive ? 'run' : null))
+    expect(leases.acquire('/tpa/mobile', 'mobile', 'run', holding('run'))).not.toBeNull()
+    alive = false
+    expect(leases.acquire('/tpa/mobile', 'mobile', 'run', holding('run'))).toBeNull()
+    expect(leases.ownerOf('/tpa/mobile', 'tpa')).toEqual({
+      projectId: 'mobile',
+      hold: 'run',
+      listens: false,
+    })
+  })
+
+  it('asks no holder when its own project takes the folder again', () => {
+    const leases = new FolderLeases()
+    let asked = 0
+    leases.acquire('/tpa/mobile', 'tpa', 'run', () => {
+      asked += 1
+      return 'run'
+    })
+    expect(leases.acquire('/tpa/mobile', 'tpa', 'traffic', holding('capture'))).toBeNull()
+    expect(leases.ownerOf('/tpa/mobile', 'tpa')).toBeNull()
+    expect(asked).toBe(0)
   })
 
   it('keys a project’s own folder by its id alone', () => {

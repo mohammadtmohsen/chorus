@@ -7,6 +7,8 @@ import {
   type RunFailure,
   type RunProject,
 } from './project-run.js'
+import type { FolderOwner } from '../shared/traffic-ipc.js'
+import type { HoldCheck } from './project-repos.js'
 import type { ProjectTrafficState } from './project-traffic.js'
 import type {
   LaunchResult,
@@ -258,8 +260,9 @@ interface Harness {
   readonly changes: RunChange[]
   readonly events: string[]
   readonly warnings: (Record<string, unknown> | undefined)[]
-  readonly refused: Set<string>
+  readonly refused: Map<string, FolderOwner | null>
   readonly released: string[]
+  readonly checks: Map<string, HoldCheck>
 }
 
 const unitOf = (projectId: string, repo: string | undefined): string =>
@@ -284,12 +287,19 @@ function build(options: Options = {}): Harness {
   }
   const changes: RunChange[] = []
   const warnings: (Record<string, unknown> | undefined)[] = []
-  const refused = new Set<string>()
+  const refused = new Map<string, FolderOwner | null>()
   const released: string[] = []
+  const checks = new Map<string, HoldCheck>()
   const runner = new ProjectRunner({
     project: (projectId, repo) => projects.get(unitOf(projectId, repo)) ?? null,
     lease: {
-      acquire: (projectId, repo) => !refused.has(unitOf(projectId, repo)),
+      acquire: (projectId, repo, check) => {
+        const unit = unitOf(projectId, repo)
+        const owner = refused.get(unit)
+        if (owner !== undefined) return { owner }
+        checks.set(unit, check)
+        return null
+      },
       release: (projectId, repo) => {
         released.push(unitOf(projectId, repo))
       },
@@ -320,6 +330,7 @@ function build(options: Options = {}): Harness {
     warnings,
     refused,
     released,
+    checks,
   }
 }
 
@@ -1299,7 +1310,7 @@ describe('a child repository', () => {
 
   it('refuses a run whose folder another project holds, and starts nothing', async () => {
     const { runner, refused, terminals, traffic } = build()
-    refused.add('p1')
+    refused.set('p1', null)
     expect((await runner.run('p1')).process).toMatchObject({
       kind: 'failed',
       reason: 'owned-elsewhere',
@@ -1314,6 +1325,73 @@ describe('a child repository', () => {
     expect(released).toEqual([])
     await runner.stop('p1')
     expect(released).toContain('p1')
+  })
+
+  it('names the project that holds the folder when it refuses', async () => {
+    const { runner, refused } = build()
+    refused.set('p1', { project: 'TPA', hold: 'run' })
+    expect((await runner.run('p1')).process).toEqual({
+      kind: 'failed',
+      reason: 'owned-elsewhere',
+      active: DEV_CLEAN,
+      owner: { project: 'TPA', hold: 'run' },
+    })
+  })
+
+  it('holds its folder while the group lives, and not once it has stopped', async () => {
+    const { runner, checks } = build()
+    await runner.run('p1')
+    expect(checks.get('p1')?.()).toBe('run')
+    expect(runner.holds('p1')).toBe(true)
+    await runner.stop('p1')
+    expect(checks.get('p1')?.()).toBeNull()
+    expect(runner.holds('p1')).toBe(false)
+  })
+
+  it('still holds after a Stop the group survived, until the group is gone', async () => {
+    const { runner, processes, checks, released, changes } = build()
+    processes.behaviour = STUBBORN
+    await runner.run('p1')
+    const stopping = runner.stop('p1')
+    await elapse(8_000)
+    expect((await stopping).process).toMatchObject({ reason: 'stop-incomplete' })
+    expect(released).toEqual([])
+    expect(checks.get('p1')?.()).toBe('run')
+    processes.end(processes.group(100), 0)
+    expect(checks.get('p1')?.()).toBeNull()
+
+    await runner.stop('p1')
+    expect(changes.at(-1)).toMatchObject({
+      projectId: 'p1',
+      process: { kind: 'exited' },
+      cleanupPending: false,
+    })
+  })
+
+  it('keeps holding its folder while a Restart waits to relaunch', async () => {
+    const { runner, processes, terminals, checks } = build()
+    await runner.run('p1')
+    processes.leaderExit = () => undefined
+    const restarting = runner.restart('p1')
+    await elapse(5_000)
+    expect(checks.get('p1')?.()).toBe('run')
+    await elapse(250)
+    expect((await restarting).process).toMatchObject({ kind: 'running', token: 2 })
+    expect(terminals.launches).toHaveLength(2)
+  })
+
+  it('keeps the folder of a group that outlived removal until the group is gone', async () => {
+    const { runner, processes, checks, released } = build()
+    processes.behaviour = STUBBORN
+    await runner.run('p1')
+    const disposing = runner.dispose('p1')
+    await elapse(8_000)
+    await disposing
+    expect(released).toEqual([])
+    expect(runner.holds('p1')).toBe(false)
+    expect(checks.get('p1')?.()).toBe('run')
+    processes.group(100).alive = false
+    expect(checks.get('p1')?.()).toBeNull()
   })
 
   it('tears down every repository’s run when the project goes', async () => {

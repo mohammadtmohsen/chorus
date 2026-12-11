@@ -33,6 +33,15 @@ export const TrafficFailure = z.enum([
 ])
 export type TrafficFailure = z.infer<typeof TrafficFailure>
 
+export const FolderHoldShape = z.enum(['proxy', 'run', 'capture'])
+export type FolderHold = z.infer<typeof FolderHoldShape>
+
+export const FolderOwnerShape = z.object({
+  project: z.string().min(1),
+  hold: FolderHoldShape,
+})
+export type FolderOwner = z.infer<typeof FolderOwnerShape>
+
 export const TrafficLegacy = z.object({
   completed: z.boolean(),
   assignedProjectId: z.string().nullable(),
@@ -73,6 +82,7 @@ export const TrafficState = z.object({
   envVar: z.string().nullable(),
   source: TrafficSourceShape,
   failure: TrafficFailure.nullable(),
+  owner: FolderOwnerShape.optional(),
   forwardedDevices: z.number().int().nonnegative(),
 })
 export type TrafficState = z.infer<typeof TrafficState>
