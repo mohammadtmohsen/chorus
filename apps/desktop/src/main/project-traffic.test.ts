@@ -8,6 +8,7 @@ import {
   type ProjectTrafficPush,
 } from './project-traffic.js'
 import { BODY_LIMIT, type TrafficHttpRow } from './traffic.js'
+import { FolderLeases, unitKey } from './project-repos.js'
 
 const PROJECT = 'p1'
 
@@ -912,5 +913,100 @@ describe('a repository inside a project', () => {
     expect(released).toEqual([])
     await registry.stop(PROJECT)
     expect(released).toEqual([PROJECT])
+  })
+})
+
+describe('one folder seen from two projects', () => {
+  const CHILD = '/tpa/mobile'
+
+  const sharedFolder = (
+    origin: number,
+    options: { readonly forwarding?: boolean; readonly envVar?: string } = {}
+  ): { readonly registry: ProjectTrafficRegistry; readonly row: () => ProjectTrafficConfig } => {
+    let row: ProjectTrafficConfig = {
+      origin: `http://127.0.0.1:${String(origin)}`,
+      port: null,
+      access: 'loopback',
+      envVar: options.envVar ?? null,
+    }
+    const leases = new FolderLeases()
+    const holder = (projectId: string, repo: string | undefined): string =>
+      `traffic ${unitKey(projectId, repo)}`
+    const registry = new ProjectTrafficRegistry({
+      config: () => row,
+      nextPort: () => 0,
+      remember: (_projectId, _repo, config) => {
+        row = config
+      },
+      address: () => '127.0.0.1',
+      wantsReady: () => options.forwarding === true,
+      localProject: () => options.forwarding === true,
+      folderOf: () => 'mobile',
+      lease: {
+        acquire: (projectId, repo) => leases.acquire('mobile', projectId, holder(projectId, repo)),
+        release: (projectId, repo) => {
+          leases.release(projectId, holder(projectId, repo))
+        },
+        heldElsewhere: (projectId) => {
+          const lease = leases.holdersOf('mobile')
+          return lease !== null && lease.projectId !== projectId
+        },
+        ownedElsewhere: (projectId) => {
+          const lease = leases.holdersOf('mobile')
+          return lease !== null && lease.projectId !== projectId
+        },
+      },
+    })
+    return { registry, row: () => row }
+  }
+
+  it('keeps the listening project’s port when the other view edits only its variable', async () => {
+    const { registry, row } = sharedFolder(await serving(Buffer.from('ok')))
+    registry.open('TPA', CHILD)
+    const started = await registry.start('MOBILE')
+    expect(started.port).not.toBeNull()
+
+    await registry.configure('TPA', { envVar: 'API_URL' }, CHILD)
+    expect(row()).toMatchObject({ port: started.port, envVar: 'API_URL' })
+    expect(registry.state('MOBILE')?.envVar).toBe('API_URL')
+
+    await registry.dispose('MOBILE')
+    await registry.dispose('TPA')
+  })
+
+  it('saves the other view’s variable without a second listener, and closes an idle proxy when it is cleared', async () => {
+    const { registry, row } = sharedFolder(await serving(Buffer.from('ok')), {
+      forwarding: true,
+      envVar: 'API_URL',
+    })
+    const ready = await registry.prepare('MOBILE')
+    expect(ready.port).not.toBeNull()
+
+    const saved = await registry.configure('TPA', { envVar: 'BASE_URL' }, CHILD)
+    expect(saved.failure).toBeNull()
+    expect(saved.port).toBeNull()
+    expect(row().envVar).toBe('BASE_URL')
+
+    const cleared = await registry.configure('TPA', { envVar: null }, CHILD)
+    expect(cleared.failure).toBeNull()
+    await vi.waitFor(() => {
+      expect(registry.state('MOBILE')?.port).toBeNull()
+    })
+    expect(await bindable(ready.port ?? 0)).toBe(true)
+
+    await registry.dispose('MOBILE')
+    await registry.dispose('TPA')
+  })
+
+  it('refuses a binding change from the other view while one project listens', async () => {
+    const { registry, row } = sharedFolder(await serving(Buffer.from('ok')))
+    const started = await registry.start('MOBILE')
+
+    const refused = await registry.configure('TPA', { port: 1_234 }, CHILD)
+    expect(refused.failure).toBe('owned-elsewhere')
+    expect(row().port).toBe(started.port)
+
+    await registry.dispose('MOBILE')
+    await registry.dispose('TPA')
   })
 })

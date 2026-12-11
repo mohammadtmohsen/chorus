@@ -465,6 +465,29 @@ type FolderSettingsRow = Pick<
   'traffic_origin' | 'traffic_env_var' | 'traffic_port' | 'traffic_access' | 'run_commands'
 >
 
+function parentKeyOf(key: string): string | null {
+  const posix = key.startsWith('/')
+  if (key === '/') return null
+  const cut = posix ? key.lastIndexOf('/') : Math.max(key.lastIndexOf('/'), key.lastIndexOf('\\'))
+  if (cut < 0 || (!posix && cut === 0)) return null
+  const parent = key.slice(0, cut).replace(/[/\\]+$/, '')
+  return parent === '' ? key.slice(0, 1) : parent
+}
+
+function lastSegmentOf(path: string): string {
+  const trimmed = path.replace(path.startsWith('/') ? /\/+$/ : /[/\\]+$/, '')
+  const cut = path.startsWith('/')
+    ? trimmed.lastIndexOf('/')
+    : Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+  return trimmed.slice(cut + 1)
+}
+
+function childRootOf(parentRoot: string, name: string): string {
+  const posix = parentRoot.startsWith('/')
+  const separator = posix || parentRoot.includes('/') ? '/' : '\\'
+  return `${parentRoot.replace(posix ? /\/+$/ : /[/\\]+$/, '')}${separator}${name}`
+}
+
 function mergedTraffic(current: FolderSettings, input: TrafficConfigInput): FolderTraffic {
   return {
     origin:
@@ -740,6 +763,10 @@ export class ProjectStore {
         .get({ projectId }) as { id: string; host: string; canonical_key: string } | undefined
       if (existing === undefined) throw new UnknownProjectError(projectId)
       const host = existing.host
+      const children = this.childFolders(host, existing.canonical_key).map((child) => ({
+        key: child,
+        held: this.projectAt(host, child) !== null,
+      }))
 
       const clash = this.db
         .prepare(
@@ -767,7 +794,24 @@ export class ProjectStore {
           workspaceFile: parsed.workspaceFile,
           projectId,
         })
-      this.repos.move(host, existing.canonical_key, { key, root: parsed.canonicalRoot })
+      const to = { key, root: parsed.canonicalRoot }
+      const fromKey = existing.canonical_key
+      if (fromKey !== key && this.containedByAnother(host, fromKey, projectId)) {
+        this.repos.copy(host, fromKey, to)
+      } else {
+        this.repos.move(host, fromKey, to)
+      }
+      if (fromKey === key) return
+      for (const child of children) {
+        if (child.key === key) continue
+        const root = childRootOf(
+          parsed.canonicalRoot,
+          lastSegmentOf(this.repos.rootOf(host, child.key) ?? child.key)
+        )
+        const target = { key: this.keyFor(root), root }
+        if (child.held) this.repos.copy(host, child.key, target)
+        else this.repos.move(host, child.key, target)
+      }
     })
 
     move()
@@ -1059,6 +1103,22 @@ export class ProjectStore {
     return { host: row.host, key: row.canonical_key, root: row.canonical_root }
   }
 
+  private containedByAnother(host: string, key: string, projectId: string): boolean {
+    const parent = parentKeyOf(key)
+    if (parent === null) return false
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS found FROM projects
+          WHERE host = @host AND canonical_key = @parent AND id <> @projectId`
+      )
+      .get({ host, parent, projectId })
+    return row !== undefined
+  }
+
+  private childFolders(host: string, key: string): string[] {
+    return this.repos.keysOn(host).filter((each) => parentKeyOf(each) === key)
+  }
+
   private projectAt(host: string, key: string): ProjectId | null {
     const row = this.db
       .prepare(`SELECT id FROM projects WHERE host = @host AND canonical_key = @key`)
@@ -1118,8 +1178,14 @@ export class ProjectStore {
         .get({ projectId }) as { host: string; canonical_key: string } | undefined
       if (folder === undefined) return false
       this.db.prepare(`DELETE FROM projects WHERE id = @projectId`).run({ projectId })
-      if (this.projectAt(folder.host, folder.canonical_key) === null) {
+      if (
+        this.projectAt(folder.host, folder.canonical_key) === null &&
+        !this.containedByAnother(folder.host, folder.canonical_key, projectId)
+      ) {
         this.repos.forget(folder.host, folder.canonical_key)
+      }
+      for (const child of this.childFolders(folder.host, folder.canonical_key)) {
+        if (this.projectAt(folder.host, child) === null) this.repos.forget(folder.host, child)
       }
       return true
     })

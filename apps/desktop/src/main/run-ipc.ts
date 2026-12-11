@@ -27,6 +27,10 @@ export interface RunIpcDeps {
     repo: string | undefined,
     commands: RunCommandsShape | null
   ) => void
+  readonly sharing?: (
+    projectId: string,
+    repo: string | undefined
+  ) => readonly { readonly projectId: string; readonly repo?: string }[]
   readonly detect: (root: string) => Promise<DetectedScripts>
   readonly platform: NodeJS.Platform
 }
@@ -100,7 +104,9 @@ export class RunIpc {
         return this.detect(projectId, repo)
       case 'run:configure':
         this.deps.setCommands(projectId, repo, (request as RunRequest<'run:configure'>).commands)
-        this.announce(projectId, repo)
+        for (const unit of this.deps.sharing?.(projectId, repo) ?? [{ projectId, repo }]) {
+          this.announce(unit.projectId, unit.repo)
+        }
         return this.stateOf(projectId, repo)
       case 'run:start':
         return runner.run(projectId, (request as RunRequest<'run:start'>).commandId, repo)

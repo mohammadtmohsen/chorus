@@ -30,6 +30,22 @@ Nothing here can be finished by me alone.
 
 ## Open
 
+### C-077 · A Traffic panel opened fresh shows the default port, not the saved one
+
+**Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3b.1b-i, and confirmed by
+claude in the source; older than that phase. A project's capture entry starts with
+`wantedPort: null` (`apps/desktop/src/main/project-traffic.ts:766`) even when its
+folder already has a saved port, and the state only carries the saved port after its
+first publish. A panel that attaches before then fills its port field with the
+default (`apps/desktop/src/renderer/src/TrafficPanel.tsx:385`).
+
+**Why it matters.** The field shows a port the project does not use, and saving the
+form as shown would move the project to it.
+
+**Done when** a new entry's state starts from its saved config — `wantedPort`, with
+origin, access and variable — with a test that attaches to a project with a saved
+port.
+
 ### C-076 · Two first starts at once can be offered the same Traffic port
 
 **Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3b.1, and confirmed by

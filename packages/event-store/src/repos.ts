@@ -151,6 +151,24 @@ export class RepoSettingsStore {
     return row !== undefined
   }
 
+  keysOn(host: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT canonical_key FROM repos WHERE host = @host
+         UNION
+         SELECT canonical_key FROM repo_ports WHERE host = @host`
+      )
+      .all({ host }) as { canonical_key: string }[]
+    return rows.map((row) => row.canonical_key)
+  }
+
+  rootOf(host: string, key: string): string | null {
+    const row = this.db
+      .prepare(`SELECT canonical_root FROM repos WHERE host = @host AND canonical_key = @key`)
+      .get({ host, key }) as { canonical_root: string } | undefined
+    return row?.canonical_root ?? null
+  }
+
   reservedPorts(): ReadonlySet<number> {
     const rows = this.db.prepare(`SELECT port FROM repo_ports`).all() as { port: number }[]
     return new Set(rows.map((row) => row.port))
@@ -170,6 +188,20 @@ export class RepoSettingsStore {
     this.db
       .prepare(
         `UPDATE repos SET canonical_key = @toKey, canonical_root = @root
+          WHERE host = @host AND canonical_key = @fromKey`
+      )
+      .run({ host, fromKey, toKey: to.key, root: to.root })
+  }
+
+  copy(host: string, fromKey: string, to: { readonly key: string; readonly root: string }): void {
+    if (fromKey === to.key || !this.holdsSettings(host, fromKey)) return
+    if (this.holdsSettings(host, to.key)) throw new FolderSettingsConflictError(to.root)
+    this.db
+      .prepare(
+        `INSERT INTO repos (host, canonical_key, canonical_root, traffic_origin, traffic_access,
+                            traffic_env_var, run_commands)
+         SELECT host, @toKey, @root, traffic_origin, traffic_access, traffic_env_var, run_commands
+           FROM repos
           WHERE host = @host AND canonical_key = @fromKey`
       )
       .run({ host, fromKey, toKey: to.key, root: to.root })

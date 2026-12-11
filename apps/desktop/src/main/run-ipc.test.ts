@@ -43,6 +43,11 @@ const P2_ROOT: Repo = { id: '/repo/p2', root: '/repo/p2', name: 'p2', worktreeOf
 const unitOf = (projectId: string, repo: string | undefined): string =>
   repo === undefined ? projectId : `${projectId} ${repo}`
 
+const STANDALONE = 'mobile-standalone'
+
+const rowOf = (projectId: string, repo: string | undefined): string =>
+  projectId === STANDALONE ? unitOf('p1', MOBILE.id) : unitOf(projectId, repo)
+
 function resolveRepo(projectId: string, repo: string | undefined): RepoResolution {
   if (projectId === 'p1' && repo === MOBILE.id) {
     return { kind: 'repo', repo: MOBILE, atRoot: false, projectRoot: '/repo/p1' }
@@ -166,16 +171,20 @@ function build(platform: NodeJS.Platform = 'darwin'): Harness {
           }
         },
       },
-      project: (projectId, repo) => projects.get(unitOf(projectId, repo)) ?? null,
+      project: (projectId, repo) => projects.get(rowOf(projectId, repo)) ?? null,
       repos: {
         resolveOpen: (projectId, repo) => Promise.resolve(resolveRepo(projectId, repo)),
       },
-      isAdopted: (projectId) => projects.has(projectId),
+      isAdopted: (projectId) => projects.has(projectId) || projectId === STANDALONE,
+      sharing: (projectId, repo) =>
+        rowOf(projectId, repo) === unitOf('p1', MOBILE.id)
+          ? [{ projectId: 'p1', repo: MOBILE.id }, { projectId: STANDALONE }]
+          : [{ projectId, ...(repo === undefined ? {} : { repo }) }],
       setCommands: (projectId, repo, commands) => {
-        const unit = unitOf(projectId, repo)
-        saved.push([unit, commands])
-        const current = projects.get(unit)
-        if (current !== undefined) projects.set(unit, { ...current, runCommands: commands })
+        const row = rowOf(projectId, repo)
+        saved.push([row, commands])
+        const current = projects.get(row)
+        if (current !== undefined) projects.set(row, { ...current, runCommands: commands })
       },
       detect: (root) => {
         detected.push(root)
@@ -378,6 +387,31 @@ describe('a repository named in the request', () => {
     emit({ projectId: 'p1', repo: MOBILE.id, ...IDLE })
     expect(pushes(main)).toEqual([
       { projectId: 'p1', repo: MOBILE.id, ...IDLE, commands: null, available: true },
+    ])
+  })
+})
+
+describe('a run-command change in a folder two projects show', () => {
+  it('reaches every project showing that folder, not only the one that made it', async () => {
+    const { shell } = build()
+    const main = shell(1, { kind: 'main' })
+    await call('run:configure', eventFrom(main), {
+      projectId: 'p1',
+      repo: MOBILE.id,
+      commands: COMMANDS,
+    })
+    expect(
+      pushes(main).map((push) => {
+        const { projectId, repo, commands } = push as {
+          projectId: string
+          repo?: string
+          commands: RunCommands | null
+        }
+        return [unitOf(projectId, repo), commands]
+      })
+    ).toEqual([
+      [unitOf('p1', MOBILE.id), COMMANDS],
+      [STANDALONE, COMMANDS],
     ])
   })
 })

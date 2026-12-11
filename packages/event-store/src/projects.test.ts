@@ -1044,3 +1044,174 @@ describe('settings read and written by folder', () => {
     expect(store.nextFolderTrafficPort(30_100)).toBe(30_101)
   })
 })
+
+describe('a folder that is its own project and a child of another', () => {
+  const COMMANDS = {
+    version: 1 as const,
+    defaultId: 'dev',
+    commands: [{ id: 'dev', label: 'dev', command: 'npm run dev' }],
+  }
+
+  it('keeps its settings and port when its own project is forgotten while a parent holds it', () => {
+    const store = sensitive()
+    add(store, '/tpa', 'TPA')
+    const mobile = add(store, '/tpa/mobile', 'MOBILE')
+    store.setRunCommands(mobile.id, COMMANDS)
+    store.setTrafficConfig(mobile.id, { trafficPort: 30_100 })
+    expect(store.remove(mobile.id)).toBe(true)
+    expect(store.folderSettings({ host: LOCAL_HOST, key: '/tpa/mobile' })).toMatchObject({
+      runCommands: COMMANDS,
+      trafficPort: 30_100,
+    })
+  })
+
+  it('still clears a folder nobody else holds when its project is forgotten', () => {
+    const store = sensitive()
+    const alone = add(store, '/code/alone')
+    store.setTrafficConfig(alone.id, { trafficPort: 30_100 })
+    store.remove(alone.id)
+    expect(store.folderSettings({ host: LOCAL_HOST, key: '/code/alone' }).trafficPort).toBeNull()
+  })
+
+  it('copies its settings on relocation and leaves the parent’s copy and the port in place', () => {
+    const store = sensitive()
+    add(store, '/tpa', 'TPA')
+    const mobile = add(store, '/tpa/mobile', 'MOBILE')
+    store.setRunCommands(mobile.id, COMMANDS)
+    store.setTrafficConfig(mobile.id, { trafficPort: 30_100 })
+    const moved = store.relocate(mobile.id, {
+      root: '/code/mobile',
+      canonicalRoot: '/code/mobile',
+      workspaceFile: null,
+    })
+    expect(moved).toMatchObject({ runCommands: COMMANDS, trafficPort: null })
+    expect(store.folderSettings({ host: LOCAL_HOST, key: '/tpa/mobile' })).toMatchObject({
+      runCommands: COMMANDS,
+      trafficPort: 30_100,
+    })
+  })
+
+  it('moves the settings of a folder nobody else holds, as before', () => {
+    const store = sensitive()
+    const alone = add(store, '/code/alone')
+    store.setTrafficConfig(alone.id, { trafficPort: 30_100 })
+    store.relocate(alone.id, {
+      root: '/code/moved',
+      canonicalRoot: '/code/moved',
+      workspaceFile: null,
+    })
+    expect(store.get(alone.id)?.trafficPort).toBe(30_100)
+    expect(store.folderSettings({ host: LOCAL_HOST, key: '/code/alone' }).trafficPort).toBeNull()
+  })
+})
+
+describe('a parent project’s child folders', () => {
+  const COMMANDS = {
+    version: 1 as const,
+    defaultId: 'dev',
+    commands: [{ id: 'dev', label: 'dev', command: 'npm run dev' }],
+  }
+  const WEB = { host: LOCAL_HOST, key: '/tpa/web', root: '/tpa/web' }
+
+  it('finds the parent of a POSIX folder whose name holds a backslash', () => {
+    const store = sensitive()
+    add(store, '/work', 'Work')
+    const odd = add(store, '/work/a\\b', 'Odd')
+    store.setTrafficConfig(odd.id, { trafficPort: 30_100 })
+    store.remove(odd.id)
+    expect(store.folderSettings({ host: LOCAL_HOST, key: '/work/a\\b' }).trafficPort).toBe(30_100)
+  })
+
+  it('clears a child folder once the last project holding it is forgotten', () => {
+    const store = sensitive()
+    const tpa = add(store, '/tpa', 'TPA')
+    const mobile = add(store, '/tpa/mobile', 'MOBILE')
+    store.setTrafficConfig(mobile.id, { trafficPort: 30_100 })
+    store.setFolderRunCommands(WEB, COMMANDS)
+    store.remove(mobile.id)
+    expect(store.folderSettings({ host: LOCAL_HOST, key: '/tpa/mobile' }).trafficPort).toBe(30_100)
+    store.remove(tpa.id)
+    expect(store.folderSettings({ host: LOCAL_HOST, key: '/tpa/mobile' }).trafficPort).toBeNull()
+    expect(store.folderSettings(WEB).runCommands).toBeNull()
+    expect(store.nextFolderTrafficPort(30_100)).toBe(30_100)
+  })
+
+  it('moves a parent’s child folders with it, and copies one a standalone project still holds', () => {
+    const store = sensitive()
+    const tpa = add(store, '/tpa', 'TPA')
+    const mobile = add(store, '/tpa/mobile', 'MOBILE')
+    store.setRunCommands(mobile.id, COMMANDS)
+    store.setFolderRunCommands(WEB, COMMANDS)
+    store.relocate(tpa.id, { root: '/work/tpa', canonicalRoot: '/work/tpa', workspaceFile: null })
+    expect(store.folderSettings({ host: LOCAL_HOST, key: '/work/tpa/web' }).runCommands).toEqual(
+      COMMANDS
+    )
+    expect(store.folderSettings(WEB).runCommands).toBeNull()
+    expect(store.folderSettings({ host: LOCAL_HOST, key: '/work/tpa/mobile' }).runCommands).toEqual(
+      COMMANDS
+    )
+    expect(store.get(mobile.id)?.runCommands).toEqual(COMMANDS)
+  })
+
+  it('re-spells a shared folder’s row on a case-only relocate', () => {
+    const store = insensitive()
+    add(store, '/TPA', 'TPA')
+    const mobile = add(store, '/TPA/Mobile', 'MOBILE')
+    store.setRunCommands(mobile.id, COMMANDS)
+    store.relocate(mobile.id, {
+      root: '/TPA/mobile',
+      canonicalRoot: '/TPA/mobile',
+      workspaceFile: null,
+    })
+    expect(
+      db.prepare(`SELECT canonical_root FROM repos WHERE canonical_key = '/tpa/mobile'`).get()
+    ).toEqual({ canonical_root: '/TPA/mobile' })
+    expect(store.get(mobile.id)?.runCommands).toEqual(COMMANDS)
+  })
+})
+
+describe('child folders on unusual paths', () => {
+  const COMMANDS = {
+    version: 1 as const,
+    defaultId: 'dev',
+    commands: [{ id: 'dev', label: 'dev', command: 'npm run dev' }],
+  }
+
+  it('finds a parent whose stored name dropped a trailing backslash', () => {
+    const store = sensitive()
+    add(store, '/work/team\\', 'Team')
+    const mobile = add(store, '/work/team\\/mobile', 'MOBILE')
+    store.setTrafficConfig(mobile.id, { trafficPort: 30_100 })
+    store.remove(mobile.id)
+    expect(store.folderSettings({ host: LOCAL_HOST, key: '/work/team\\/mobile' }).trafficPort).toBe(
+      30_100
+    )
+  })
+
+  it('gives a relocated child the key its own path would have, in the destination’s style', () => {
+    const store = sensitive()
+    const old = add(store, 'C:/old', 'Old')
+    store.setFolderRunCommands(
+      { host: LOCAL_HOST, key: 'C:/old/web', root: 'C:/old/web' },
+      COMMANDS
+    )
+    store.relocate(old.id, { root: 'C:/new', canonicalRoot: 'C:/new', workspaceFile: null })
+    expect(store.folderSettings({ host: LOCAL_HOST, key: 'C:/new/web' }).runCommands).toEqual(
+      COMMANDS
+    )
+  })
+
+  it('makes a configured child the project’s own folder when the project moves into it', () => {
+    const store = sensitive()
+    const p = add(store, '/p', 'P')
+    const child = { host: LOCAL_HOST, key: '/p/mobile', root: '/p/mobile' }
+    store.setFolderRunCommands(child, COMMANDS)
+    store.setFolderTrafficConfig(child, { trafficPort: 30_100 })
+    store.relocate(p.id, { root: '/p/mobile', canonicalRoot: '/p/mobile', workspaceFile: null })
+    expect(store.get(p.id)).toMatchObject({ runCommands: COMMANDS, trafficPort: 30_100 })
+    expect(store.folderSettings({ host: LOCAL_HOST, key: '/p/mobile/mobile' })).toMatchObject({
+      runCommands: null,
+      trafficPort: null,
+    })
+  })
+})

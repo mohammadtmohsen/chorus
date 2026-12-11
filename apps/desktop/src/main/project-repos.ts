@@ -57,6 +57,12 @@ export class FolderLeases {
       if (lease.holders.size === 0) this.held.delete(folder)
     }
   }
+
+  holdersOf(
+    folder: string
+  ): { readonly projectId: string; readonly holders: ReadonlySet<string> } | null {
+    return this.held.get(folder) ?? null
+  }
 }
 
 interface Entry {

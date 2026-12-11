@@ -164,6 +164,7 @@ export async function serveEngine(
       setCommands: (id, repo, commands) => {
         runtime.setRunCommands(id, commands, repo)
       },
+      sharing: (id, repo) => runtime.unitsSharing(id, repo),
       detect: detectScripts,
       platform: process.platform,
     },

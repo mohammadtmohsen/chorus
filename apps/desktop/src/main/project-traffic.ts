@@ -90,7 +90,10 @@ export interface ProjectTrafficDeps {
   readonly lease?: {
     readonly acquire: (projectId: string, repo: string | undefined) => boolean
     readonly release: (projectId: string, repo: string | undefined) => void
+    readonly heldElsewhere?: (projectId: string, repo: string | undefined) => boolean
+    readonly ownedElsewhere?: (projectId: string, repo: string | undefined) => boolean
   }
+  readonly folderOf?: (projectId: string, repo: string | undefined) => string | null
 }
 
 interface Entry {
@@ -157,6 +160,7 @@ export class ProjectTrafficRegistry {
    * retention was refused part-way.
    */
   private readonly charges = new Map<string, { readonly key: string; bytes: number }>()
+  private readonly binding = new Set<Entry>()
   private readonly projectBytes = new Map<string, number>()
   private totalBytes = 0
   private addressRefresh: ReturnType<typeof setInterval> | null = null
@@ -236,8 +240,9 @@ export class ProjectTrafficRegistry {
       if (config.host !== undefined && config.host !== null && !isTrafficHost(config.host)) {
         return this.publish(entry, { failure: 'invalid-host' })
       }
-      const movesOrigin = config.origin !== undefined && config.origin !== entry.config?.origin
-      const movesPort = config.port !== undefined && config.port !== entry.config?.port
+      const current = this.deps.config(projectId, entry.repo) ?? entry.config
+      const movesOrigin = config.origin !== undefined && config.origin !== current?.origin
+      const movesPort = config.port !== undefined && config.port !== current?.port
       /*
        * `access` is guarded with the other two even though it needs no teardown to
        * apply. It is read once, in `start`, to choose the bind host, and nothing
@@ -247,33 +252,52 @@ export class ProjectTrafficRegistry {
        * screen that the change waits for a restart. Refusing says the same thing
        * the other two say: stop, change it, start again.
        */
-      const movesAccess = config.access !== undefined && config.access !== entry.config?.access
+      const movesAccess = config.access !== undefined && config.access !== current?.access
       const service = entry.service
       const recording = service?.isRecording() ?? false
-      if (recording && (movesOrigin || movesPort || movesAccess)) {
+      const rebinds = movesOrigin || movesPort || movesAccess
+      if (recording && rebinds) {
         return this.publish(entry, { failure: 'capturing' })
       }
+      if (
+        service === null &&
+        rebinds &&
+        this.deps.lease?.heldElsewhere?.(projectId, entry.repo) === true
+      ) {
+        return this.publish(entry, { failure: 'owned-elsewhere' })
+      }
       const next: ProjectTrafficConfig = {
-        origin: config.origin === undefined ? (entry.config?.origin ?? null) : config.origin,
-        port: config.port === undefined ? (entry.config?.port ?? null) : config.port,
-        access: config.access ?? entry.config?.access ?? DEFAULT_ACCESS,
-        envVar: config.envVar === undefined ? (entry.config?.envVar ?? null) : config.envVar,
+        origin: config.origin === undefined ? (current?.origin ?? null) : config.origin,
+        port: config.port === undefined ? (current?.port ?? null) : config.port,
+        access: config.access ?? current?.access ?? DEFAULT_ACCESS,
+        envVar: config.envVar === undefined ? (current?.envVar ?? null) : config.envVar,
       }
       this.deps.remember(projectId, entry.repo, next)
       entry.config = next
+      this.refreshSharing(entry)
       if (config.host !== undefined) entry.hostOverride = config.host
       if (service === null) {
-        if (this.forwards(projectId, next) && this.wants(projectId)) {
+        if (
+          this.forwards(projectId, next) &&
+          this.wants(projectId) &&
+          this.deps.lease?.ownedElsewhere?.(projectId, entry.repo) !== true
+        ) {
           return this.listen(entry, next, next.origin, false)
         }
         return this.publish(entry, { failure: null })
       }
       if (recording) return this.publish(entry, { failure: null })
       if (!this.forwards(projectId, next) || movesPort || movesAccess) {
-        await this.shut(entry, service)
-        if (this.gone(entry)) return entry.state
-        if (this.forwards(projectId, next)) return this.listen(entry, next, next.origin, false)
-        return this.publish(entry, { ...RELINQUISHED, failure: null })
+        this.binding.add(entry)
+        try {
+          await this.shut(entry, service)
+          if (this.gone(entry)) return entry.state
+          if (this.forwards(projectId, next))
+            return await this.listen(entry, next, next.origin, false)
+          return this.publish(entry, { ...RELINQUISHED, failure: null })
+        } finally {
+          this.binding.delete(entry)
+        }
       }
       if (movesOrigin) service.setOrigin(next.origin)
       return this.publish(entry, { failure: null })
@@ -394,6 +418,13 @@ export class ProjectTrafficRegistry {
     entry.state = { ...entry.state, source }
     this.emitState(entry)
     return entry.state
+  }
+
+  listening(projectId: string): boolean {
+    return [...this.entries.values()].some(
+      (entry) =>
+        entry.projectId === projectId && (entry.service !== null || this.binding.has(entry))
+    )
   }
 
   /** The project holding the device logcat, whoever that is. */
@@ -769,7 +800,21 @@ export class ProjectTrafficRegistry {
     if (this.deps.lease !== undefined && !this.deps.lease.acquire(entry.projectId, entry.repo)) {
       return this.publish(entry, { ...RELINQUISHED, failure: 'owned-elsewhere' })
     }
+    this.binding.add(entry)
+    try {
+      return await this.bind(entry, config, origin, recording, host)
+    } finally {
+      this.binding.delete(entry)
+    }
+  }
 
+  private async bind(
+    entry: Entry,
+    config: ProjectTrafficConfig,
+    origin: string,
+    recording: boolean,
+    host: string
+  ): Promise<ProjectTrafficState> {
     const service = new TrafficService({
       origin,
       capture: this.capture,
@@ -797,8 +842,10 @@ export class ProjectTrafficRegistry {
 
     if (config.port === null) {
       try {
-        this.deps.remember(entry.projectId, entry.repo, { ...config, port: bound })
-        entry.config = { ...config, port: bound }
+        const latest = this.deps.config(entry.projectId, entry.repo) ?? config
+        this.deps.remember(entry.projectId, entry.repo, { ...latest, port: bound })
+        entry.config = { ...latest, port: bound }
+        this.refreshSharing(entry)
       } catch {
         await service.close()
         this.releaseLease(entry)
@@ -813,6 +860,14 @@ export class ProjectTrafficRegistry {
     })
     service.attach()
     if (recording) this.renew(entry)
+    if (!recording) {
+      const latest = this.deps.config(entry.projectId, entry.repo) ?? entry.config
+      if (!this.forwards(entry.projectId, latest)) {
+        entry.config = latest
+        await this.shut(entry, service)
+        return this.publish(entry, { ...RELINQUISHED, failure: null })
+      }
+    }
 
     return this.publish(entry, {
       capturing: recording,
@@ -848,6 +903,26 @@ export class ProjectTrafficRegistry {
 
   private releaseLease(entry: Entry): void {
     this.deps.lease?.release(entry.projectId, entry.repo)
+  }
+
+  private refreshSharing(entry: Entry): void {
+    const folderOf = this.deps.folderOf
+    const folder = folderOf?.(entry.projectId, entry.repo) ?? null
+    if (folderOf === undefined || folder === null) return
+    for (const other of [...this.entries.values()]) {
+      if (other === entry || folderOf(other.projectId, other.repo) !== folder) continue
+      other.config = this.deps.config(other.projectId, other.repo) ?? other.config
+      this.publish(other, {})
+      const service = other.service
+      if (service === null || service.isRecording()) continue
+      if (this.forwards(other.projectId, other.config)) continue
+      void this.serialize(other, async () => {
+        if (this.gone(other) || other.service !== service || service.isRecording()) return
+        if (this.forwards(other.projectId, other.config)) return
+        await this.shut(other, service)
+        if (!this.gone(other)) this.publish(other, { ...RELINQUISHED, failure: null })
+      })
+    }
   }
 
   private wants(projectId: string): boolean {

@@ -1133,7 +1133,7 @@ export class ChorusRuntime {
   private readonly traffic: ProjectTrafficRegistry
   private readonly runner: ProjectRunner
   private readonly leases = new FolderLeases()
-  private repos: Pick<ProjectRepos, 'resolve'> | null = null
+  private repos: Pick<ProjectRepos, 'resolve' | 'knownReposOf'> | null = null
   private browserConsoles: ProjectConsoles | null = null
   /**
    * Partial lines, one per terminal — see `LineCarries`.
@@ -1289,6 +1289,7 @@ export class ChorusRuntime {
       wantsReady: (projectId) => this.ownsLocalSurface(projectId),
       localProject: (projectId) => this.projects.get(projectId)?.host === LOCAL_HOST,
       lease: this.leaseFor('traffic'),
+      folderOf: (projectId, repo) => this.folderKeyOf(projectId, repo),
     })
     this.logcat.subscribe((line) => {
       this.traffic.routeLogcatLine(line)
@@ -1335,7 +1336,7 @@ export class ChorusRuntime {
     })
   }
 
-  useRepos(repos: Pick<ProjectRepos, 'resolve'>): void {
+  useRepos(repos: Pick<ProjectRepos, 'resolve' | 'knownReposOf'>): void {
     this.repos = repos
   }
 
@@ -1361,27 +1362,62 @@ export class ChorusRuntime {
     return { host: project.host, key: resolved.repo.id, root: resolved.repo.root }
   }
 
+  private folderKeyOf(projectId: string, repo: string | undefined): string | null {
+    const project = this.projects.get(projectId)
+    if (project === null) return null
+    const key =
+      repo === undefined
+        ? canonicalKey(project.canonicalRoot, platformCaseSensitivity())
+        : this.repoFolder(projectId, repo)?.key
+    return key === undefined ? null : `${project.host}\u0000${key}`
+  }
+
+  unitsSharing(
+    projectId: string,
+    repo: string | undefined
+  ): readonly { readonly projectId: string; readonly repo?: string }[] {
+    const folder = this.folderKeyOf(projectId, repo)
+    if (folder === null) return [{ projectId, ...(repo === undefined ? {} : { repo }) }]
+    return this.projects.list().flatMap((project) => {
+      if (project.id !== projectId && this.isProjectClosed(project.id)) return []
+      const own = this.folderKeyOf(project.id, undefined)
+      const children = (this.repos?.knownReposOf(project.id) ?? [])
+        .filter((each) => `${project.host}\u0000${each.id}` === folder)
+        .filter((each) => `${project.host}\u0000${each.id}` !== own)
+        .map((each) => ({ projectId: project.id, repo: each.id }))
+      return own === folder ? [{ projectId: project.id }, ...children] : children
+    })
+  }
+
   private leaseFor(holder: 'run' | 'traffic'): {
     readonly acquire: (projectId: string, repo: string | undefined) => boolean
     readonly release: (projectId: string, repo: string | undefined) => void
+    readonly heldElsewhere: (projectId: string, repo: string | undefined) => boolean
+    readonly ownedElsewhere: (projectId: string, repo: string | undefined) => boolean
   } {
     const holderOf = (projectId: string, repo: string | undefined): string =>
       `${holder}\u0000${unitKey(projectId, repo)}`
     return {
       acquire: (projectId, repo) => {
-        const project = this.projects.get(projectId)
-        if (project === null) return false
-        const key =
-          repo === undefined
-            ? canonicalKey(project.canonicalRoot, platformCaseSensitivity())
-            : this.repoFolder(projectId, repo)?.key
-        return (
-          key !== undefined &&
-          this.leases.acquire(`${project.host}\u0000${key}`, projectId, holderOf(projectId, repo))
-        )
+        const folder = this.folderKeyOf(projectId, repo)
+        return folder !== null && this.leases.acquire(folder, projectId, holderOf(projectId, repo))
       },
       release: (projectId, repo) => {
         this.leases.release(projectId, holderOf(projectId, repo))
+      },
+      heldElsewhere: (projectId, repo) => {
+        const folder = this.folderKeyOf(projectId, repo)
+        const lease = folder === null ? null : this.leases.holdersOf(folder)
+        return (
+          lease !== null &&
+          lease.projectId !== projectId &&
+          [...lease.holders].some((each) => each.startsWith('traffic\u0000'))
+        )
+      },
+      ownedElsewhere: (projectId, repo) => {
+        const folder = this.folderKeyOf(projectId, repo)
+        const lease = folder === null ? null : this.leases.holdersOf(folder)
+        return lease !== null && lease.projectId !== projectId
       },
     }
   }
@@ -6294,6 +6330,9 @@ export class ChorusRuntime {
       throw new Error(
         `This project still has ${String(open)} open conversation${open === 1 ? '' : 's'}. Close them before moving it.`
       )
+    }
+    if (this.runner.busy(projectId) || this.traffic.listening(projectId)) {
+      throw new Error(mainT('project.relocateBusy'))
     }
     return { root: this.projects.relocate(projectId, proposed).root }
   }

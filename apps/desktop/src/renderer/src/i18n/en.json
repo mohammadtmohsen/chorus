@@ -1086,6 +1086,7 @@
   },
   "project": {
     "firstRun": "Add a project folder to begin. Chorus opens conversations inside a project, and everything an agent does happens there.",
+    "relocateBusy": "This project still has a run or a Traffic proxy going. Stop the run and close its editor before moving it.",
     "renameTitle": "Rename this project",
     "namePlaceholder": "Name this project",
     "notes": "Notes for this project",
