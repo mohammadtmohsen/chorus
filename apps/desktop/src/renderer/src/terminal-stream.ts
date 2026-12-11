@@ -47,7 +47,7 @@ export function terminalRefFrom(
     case 'project':
       return { scope, projectId: owner, id: 'run', ...(repo === undefined ? {} : { repo }) }
     case 'shell':
-      return { scope, projectId: owner, id }
+      return { scope, projectId: owner, id, ...(repo === undefined ? {} : { repo }) }
   }
 }
 

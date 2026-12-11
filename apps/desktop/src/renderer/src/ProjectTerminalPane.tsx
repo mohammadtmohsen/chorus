@@ -2,17 +2,24 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { terminalRefKey, type TerminalRefShape } from '../../shared/ipc.js'
 import type { RunState } from '../../shared/run-ipc.js'
-import type { TerminalTab } from '../../shared/workspace-layout.js'
+import type { ProjectShellTab } from '../../shared/workspace-layout.js'
 import { ConfirmKillTerminal } from './ConfirmKillTerminal.js'
-import { answerShellClose, requestShellClose, useShellCloses } from './project-shell-closes.js'
+import {
+  answerShellClose,
+  requestShellClose,
+  useShellCloses,
+  type ShellRef,
+} from './project-shell-closes.js'
 import { TerminalView } from './TerminalView.js'
 import { runStatusText } from './TrafficPanel.js'
 
 export function ProjectTerminalPane(props: {
   readonly projectId: string
+  readonly repo?: string | undefined
+  readonly repoNames?: ReadonlyMap<string, string> | undefined
   readonly run: RunState | null
-  readonly shells: readonly TerminalTab[]
-  readonly onAddShell: (projectId: string) => string
+  readonly shells: readonly ProjectShellTab[]
+  readonly onAddShell: (projectId: string, repo?: string) => string
   readonly onRemoveShell: (projectId: string, id: string) => void
   readonly onReveal: (slot: HTMLElement) => void
   readonly collapsed?: boolean | undefined
@@ -23,7 +30,17 @@ export function ProjectTerminalPane(props: {
   const collapsed = props.collapsed === true
   const bodyId = useId()
   const started = props.run !== null && props.run.process.kind !== 'idle'
-  const runRef: TerminalRefShape = { scope: 'project', projectId, id: 'run' }
+  const repo = props.repo
+  const repoName = (of: string | undefined): string | undefined =>
+    of === undefined ? undefined : props.repoNames?.get(of)
+  const runRef: TerminalRefShape = {
+    scope: 'project',
+    projectId,
+    id: 'run',
+    ...(repo === undefined ? {} : { repo }),
+  }
+  const runName = repoName(repo)
+  const runLabel = runName === undefined ? t('runPane.run') : t('runPane.runIn', { repo: runName })
   const [opened, setOpened] = useState<string | null>(null)
   const [focusRunOnOpen, setFocusRunOnOpen] = useState(!collapsed)
   const { question, closingId, moving } = useShellCloses(projectId)
@@ -42,7 +59,7 @@ export function ProjectTerminalPane(props: {
 
   const addShell = (): void => {
     if (moving) return
-    const id = props.onAddShell(projectId)
+    const id = props.onAddShell(projectId, repo)
     revealing.current = id
     setOpened(id)
   }
@@ -100,15 +117,15 @@ export function ProjectTerminalPane(props: {
             <section
               key={terminalRefKey(runRef)}
               className="project-terminal-slot project-terminal-slot--run"
-              aria-label={t('runPane.run')}
+              aria-label={runLabel}
             >
               <div className="project-terminal-slot-head">
-                <span className="project-terminal-slot-title">{t('runPane.run')}</span>
+                <span className="project-terminal-slot-title">{runLabel}</span>
               </div>
               {started ? (
                 <TerminalView
                   terminal={runRef}
-                  label={t('runPane.run')}
+                  label={runLabel}
                   focusOnOpen={focusRunOnOpen && opened === null}
                 />
               ) : (
@@ -118,8 +135,17 @@ export function ProjectTerminalPane(props: {
               )}
             </section>
             {shells.map((shell, index) => {
-              const ref: TerminalRefShape = { scope: 'shell', projectId, id: shell.id }
-              const label = t('runPane.shellLabel', { n: index + 1 })
+              const ref: ShellRef = {
+                scope: 'shell',
+                projectId,
+                id: shell.id,
+                ...(shell.repo === undefined ? {} : { repo: shell.repo }),
+              }
+              const shellName = repoName(shell.repo)
+              const label =
+                shellName === undefined
+                  ? t('runPane.shellLabel', { n: index + 1 })
+                  : t('runPane.shellLabelIn', { n: index + 1, repo: shellName })
               return (
                 <section
                   key={terminalRefKey(ref)}
@@ -137,11 +163,7 @@ export function ProjectTerminalPane(props: {
                         title={t('runPane.closeShell', { name: label })}
                         disabled={closingId !== null || moving}
                         onClick={() => {
-                          requestShellClose(
-                            { scope: 'shell', projectId, id: shell.id },
-                            label,
-                            props.onRemoveShell
-                          )
+                          requestShellClose(ref, label, props.onRemoveShell)
                         }}
                       >
                         <span aria-hidden="true">×</span>

@@ -877,6 +877,15 @@ describe('project shells', () => {
     expect(useWorkspaceStore.getState().projectTerminals['p2']).toBeUndefined()
   })
 
+  it('remembers which repository a new shell opens in', () => {
+    useWorkspaceStore.setState({ projectTerminals: {} })
+    const id = useWorkspaceStore.getState().addProjectShell('p1', '/repo/p1/mobile')
+    expect(useWorkspaceStore.getState().projectTerminals['p1']?.shells).toEqual([
+      { id: 'main' },
+      { id, repo: '/repo/p1/mobile' },
+    ])
+  })
+
   it('keeps a wider pane as it was when a shell is added', () => {
     useWorkspaceStore.setState({ projectTerminals: { p1: { width: 1_500, shells: MAIN } } })
     useWorkspaceStore.getState().addProjectShell('p1')

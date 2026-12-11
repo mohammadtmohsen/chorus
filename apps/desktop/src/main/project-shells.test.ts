@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ChorusRuntime } from './runtime.js'
+import type { ProjectTrafficState } from './project-traffic.js'
 import type { TerminalRef } from './terminal.js'
 
 const { spawnRequested } = vi.hoisted(() => ({
@@ -134,7 +135,7 @@ describe('project shell Traffic preparation', () => {
       return await prepare(id)
     })
     const opening = runtime.attachTerminal(shell(projectId)).catch((error: unknown) => error)
-    expect(preparing).toHaveBeenCalledExactlyOnceWith(projectId)
+    expect(preparing).toHaveBeenCalledExactlyOnceWith(projectId, undefined)
     expect(spawnRequested).not.toHaveBeenCalled()
     release()
     expect(await opening).toEqual(new Error('a native shell was about to spawn'))
@@ -153,5 +154,74 @@ describe('project shell Traffic preparation', () => {
       expect.objectContaining({ projectId, message: 'listener failed' })
     )
     expect(spawnRequested).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('a child repository’s shell', () => {
+  const capturing = (port: number): ProjectTrafficState => ({
+    capturing: true,
+    port,
+    wantedPort: port,
+    address: null,
+    origin: 'http://127.0.0.1:3000',
+    access: 'loopback',
+    envVar: 'API_URL',
+    source: { kind: 'off' },
+    failure: null,
+    forwardedDevices: 0,
+  })
+  const childShell = (projectId: string, repo: string): TerminalRef => ({
+    scope: 'shell',
+    projectId,
+    id: 's2',
+    repo,
+  })
+
+  it('waits for discovery, then opens in the child’s folder with the child’s Traffic', async () => {
+    const projectId = localProject('chorus-shells-child-')
+    const root = runtime.projects.get(projectId)?.canonicalRoot ?? ''
+    const child = { id: 'child-key', root: join(root, 'mobile'), name: 'mobile', worktreeOf: null }
+    const found = { kind: 'repo' as const, repo: child, atRoot: false, projectRoot: root }
+    let discovered: () => void = () => undefined
+    const discovery = new Promise<void>((resolve) => {
+      discovered = resolve
+    })
+    const resolveOpen = vi.fn(async () => {
+      await discovery
+      return found
+    })
+    runtime.useRepos({ resolve: () => found, resolveOpen, knownReposOf: () => [child] })
+    const registry = runtime.trafficRegistry()
+    const preparing = vi.spyOn(registry, 'prepare')
+    vi.spyOn(registry, 'state').mockImplementation((_projectId, repo) =>
+      capturing(repo === child.id ? 30_101 : 30_100)
+    )
+    const ref = childShell(projectId, child.id)
+
+    const opening = runtime.attachTerminal(ref).catch((error: unknown) => error)
+    expect(resolveOpen).toHaveBeenCalledWith(projectId, child.id)
+    expect(preparing).not.toHaveBeenCalled()
+    discovered()
+    expect(await opening).toEqual(new Error('a native shell was about to spawn'))
+    expect(preparing).toHaveBeenCalledWith(projectId, child.id)
+
+    const service = Reflect.get(runtime, 'terminals') as unknown as object
+    const cwdFor = Reflect.get(service, 'cwdFor') as (of: TerminalRef) => string | null
+    const envFor = Reflect.get(service, 'envFor') as (of: TerminalRef) => NodeJS.ProcessEnv
+    expect(cwdFor(ref)).toBe(child.root)
+    expect(cwdFor(shell(projectId))).toBe(root)
+    expect(envFor(ref)['API_URL']).toBe('http://127.0.0.1:30101')
+    expect(envFor(shell(projectId))['API_URL']).toBe('http://127.0.0.1:30100')
+  })
+
+  it('opens none for a repository discovery does not list', async () => {
+    const projectId = localProject('chorus-shells-unknown-')
+    runtime.useRepos({
+      resolve: () => ({ kind: 'unknown-repo' }),
+      resolveOpen: () => Promise.resolve({ kind: 'unknown-repo' }),
+      knownReposOf: () => null,
+    })
+    expect(await runtime.attachTerminal(childShell(projectId, 'gone'))).toBeNull()
+    expect(spawnRequested).not.toHaveBeenCalled()
   })
 })

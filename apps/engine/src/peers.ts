@@ -8,6 +8,7 @@ import {
   EventsPush,
   TERMINAL_PUSH_CHANNEL,
   TerminalRefShape,
+  terminalRefKey,
   type TranscriptEvent,
 } from '../../desktop/src/shared/ipc.js'
 import { PERSON_PACED_HOST_METHODS, type Hello, type ServerMessage } from './protocol.js'
@@ -90,7 +91,7 @@ export class EnginePeer implements ShellClient {
     if (role.kind === 'detached' ? role.projectId === ref.projectId : adopted(ref.projectId)) {
       return true
     }
-    const held = this.terminals.get(JSON.stringify(ref))
+    const held = this.terminals.get(terminalRefKey(ref))
     return RELEASES.has(channel) && held !== undefined && held.epoch === fieldOf(raw, 'epoch')
   }
   private watches(ref: unknown): boolean {

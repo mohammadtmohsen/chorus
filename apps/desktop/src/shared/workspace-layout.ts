@@ -204,9 +204,21 @@ export type GitPanelState = z.infer<typeof GitPanelState>
 
 export const MAIN_PROJECT_SHELL = 'main'
 
+const withoutBadRepo = (value: unknown): unknown => {
+  if (typeof value !== 'object' || value === null || !('repo' in value)) return value
+  const { repo, ...rest } = value as Record<string, unknown>
+  return typeof repo === 'string' && repo !== '' ? value : rest
+}
+
+export const ProjectShellTab = z.preprocess(
+  withoutBadRepo,
+  TerminalTab.extend({ repo: z.string().min(1).optional() })
+)
+export type ProjectShellTab = z.infer<typeof ProjectShellTab>
+
 export const ProjectTerminalPaneState = z.object({
   width: z.number(),
-  shells: z.array(TerminalTab).default(() => [{ id: MAIN_PROJECT_SHELL }]),
+  shells: z.array(ProjectShellTab).default(() => [{ id: MAIN_PROJECT_SHELL }]),
   collapsed: z.boolean().optional(),
 })
 export type ProjectTerminalPaneState = z.infer<typeof ProjectTerminalPaneState>

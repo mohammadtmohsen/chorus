@@ -125,7 +125,8 @@ export function TerminalView(props: TerminalViewProps): React.JSX.Element {
   const scope = terminal.scope
   const owner = terminalOwner(terminal)
   const id = terminal.id
-  const repo = terminal.scope === 'project' ? terminal.repo : undefined
+  const repo =
+    terminal.scope === 'project' || terminal.scope === 'shell' ? terminal.repo : undefined
 
   useEffect(() => {
     const element = host.current

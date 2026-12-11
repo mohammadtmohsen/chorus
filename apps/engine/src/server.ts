@@ -38,7 +38,7 @@ import { BrowserIpc } from '../../desktop/src/main/browser-ipc.js'
 import { BrowserConsoles } from '../../desktop/src/main/browser-console.js'
 import { detectScripts } from '../../desktop/src/main/project-scripts.js'
 import type { IpcRegistrar, ShellRequest } from '../../desktop/src/main/shell-client.js'
-import { IPC_CONTRACT, type IpcChannel } from '../../desktop/src/shared/ipc.js'
+import { IPC_CONTRACT, terminalRefKey, type IpcChannel } from '../../desktop/src/shared/ipc.js'
 import { CONSOLE_CONTRACT } from '../../desktop/src/shared/console-ipc.js'
 import { CONVERSATIONS_PUSH_CHANNEL } from '../../desktop/src/shared/detached-window-ipc.js'
 import { WorkspaceSnapshot } from '../../desktop/src/shared/workspace-layout.js'
@@ -438,11 +438,11 @@ export async function serveEngine(
       const request = IPC_CONTRACT['terminal:attach'].request.parse(raw)
       const attached = IPC_CONTRACT['terminal:attach'].response.parse(result)
       if (attached !== null)
-        peer.terminals.set(JSON.stringify(request.ref), { ref: request.ref, epoch: attached.epoch })
+        peer.terminals.set(terminalRefKey(request.ref), { ref: request.ref, epoch: attached.epoch })
     }
     if (channel === 'terminal:detach' || channel === 'terminal:dispose') {
       const request = IPC_CONTRACT['terminal:detach'].request.parse(raw)
-      const key = JSON.stringify(request.ref)
+      const key = terminalRefKey(request.ref)
       if (peer.terminals.get(key)?.epoch === request.epoch) peer.terminals.delete(key)
     }
     if (channel === 'settings:write' || channel === 'settings:importGitlabToken') {

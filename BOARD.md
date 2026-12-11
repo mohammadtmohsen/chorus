@@ -30,6 +30,22 @@ Nothing here can be finished by me alone.
 
 ## Open
 
+### C-082 · A shell closed while its attach is waiting can start after its tab is gone
+
+**Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3b.2, and confirmed by claude in
+the source; older than that phase. Attaching a project shell first waits — on its project's
+Traffic preparation, and since 3b.2 on discovery for a child's shell
+(`apps/desktop/src/main/runtime.ts` `attachTerminal`) — and checks afterwards only whether
+the project closed. Closing the tab in that wait describes and kills an id that has no
+process yet, then removes the tab; the wait then ends and the shell spawns, and the
+unmounted view only detaches from it.
+
+**Why it matters.** A shell keeps running with no tab to see or stop it, until the project
+closes.
+
+**Done when** an explicit close of a shell cancels a pending launch for that id, so the
+wait ends without spawning — with a test that closes during a held preparation.
+
 ### C-081 · A hello the engine cannot refuse cleanly
 
 **Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3b.1b-iv, and confirmed by

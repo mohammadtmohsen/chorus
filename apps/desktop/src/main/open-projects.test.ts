@@ -117,6 +117,32 @@ describe('open project persistence', () => {
     expect(parsed.workspace?.webTabs).toEqual(webTabs)
   })
 
+  it('keeps every conversation and every shell when a saved shell names a bad repository', () => {
+    const parsed = parseOpenProjects(
+      file({
+        ...paneLayout,
+        projectTerminals: {
+          [PROJECT_ID]: {
+            width: 500,
+            shells: [
+              { id: 'main' },
+              { id: 's2', repo: '/repo/p1/mobile' },
+              { id: 's3', repo: '' },
+              { id: 's4', repo: null },
+            ],
+          },
+        },
+      })
+    )
+    expect(parsed.projects[0]?.conversations).toHaveLength(1)
+    expect(parsed.workspace?.projectTerminals[PROJECT_ID]?.shells).toEqual([
+      { id: 'main' },
+      { id: 's2', repo: '/repo/p1/mobile' },
+      { id: 's3' },
+      { id: 's4' },
+    ])
+  })
+
   it('keeps every conversation when web tabs contain fields from a newer snapshot', () => {
     const conversations = [
       conversation,

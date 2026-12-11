@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   IPC_CONTRACT,
   TERMINAL_PUSH_CHANNEL,
+  terminalRefKey,
   type TerminalRefShape,
 } from '../../desktop/src/shared/ipc.js'
 import { EnginePeer, PeerRegistry } from './peers.js'
@@ -102,7 +103,14 @@ describe('terminals seen from a window', () => {
     expect(peer.mayTouchTerminal('terminal:attach', held, adopted)).toBe(true)
     expect(peer.mayTouchTerminal('terminal:detach', held, gone)).toBe(false)
 
-    peer.terminals.set(JSON.stringify(shellOf('p2')), { ref: shellOf('p2'), epoch: 2 })
+    peer.terminals.set(terminalRefKey(shellOf('p2')), { ref: shellOf('p2'), epoch: 2 })
+    expect(
+      peer.mayTouchTerminal(
+        'terminal:detach',
+        { ...held, ref: { ...shellOf('p2'), repo: 'x' } },
+        gone
+      )
+    ).toBe(true)
     expect(peer.mayTouchTerminal('terminal:detach', held, gone)).toBe(true)
     expect(peer.mayTouchTerminal('terminal:ack', { ...held, seq: 1 }, gone)).toBe(true)
     expect(peer.mayTouchTerminal('terminal:detach', { ...held, epoch: 1 }, gone)).toBe(false)

@@ -422,7 +422,12 @@ export const TerminalRefShape = z.discriminatedUnion('scope', [
     id: z.literal('run'),
     repo: z.string().min(1).optional(),
   }),
-  z.object({ scope: z.literal('shell'), projectId: z.string(), id: z.string() }),
+  z.object({
+    scope: z.literal('shell'),
+    projectId: z.string(),
+    id: z.string(),
+    repo: z.string().min(1).optional(),
+  }),
 ])
 export type TerminalRefShape = z.infer<typeof TerminalRefShape>
 

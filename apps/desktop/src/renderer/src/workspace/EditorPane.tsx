@@ -1,4 +1,13 @@
-import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -291,6 +300,10 @@ export function EditorPane(
   const trafficLive = useTrafficLive(projectId)
   const run = useProjectRun(projectId)
   const repos = useProjectRepos(embeddedEditor ? projectId : null)
+  const repoNames = useMemo(
+    () => new Map((repos?.repos ?? []).map((each) => [each.id, each.name])),
+    [repos]
+  )
   const terminalPane = useProjectTerminalPane(projectId)
   const devtools = useDevtoolsPanel(projectId)
   const git = useGitPanel(projectId)
@@ -457,9 +470,9 @@ export function EditorPane(
     }
     commitLayout()
   }
-  const addShell = (id: string): string => {
+  const addShell = (id: string, repo?: string): string => {
     setProjectTerminalCollapsed(id, false)
-    const shell = addProjectShell(id)
+    const shell = addProjectShell(id, repo)
     commitLayout()
     return shell
   }
@@ -839,6 +852,7 @@ export function EditorPane(
                         key={projectId}
                         projectId={projectId}
                         run={run}
+                        repoNames={repoNames}
                         shells={terminalPane.shells}
                         onAddShell={addShell}
                         onRemoveShell={removeShell}

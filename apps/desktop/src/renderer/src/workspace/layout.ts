@@ -17,10 +17,10 @@ import {
   type DevtoolsPanelState,
   type GitPanelState,
   type ProjectLayoutSlice,
+  type ProjectShellTab,
   type ProjectTerminalPaneState,
   type ReturnSlot,
   type TerminalPanelState,
-  type TerminalTab,
   type TrafficPanelState,
   type WorkspaceLayoutNode,
   type WorkspacePane,
@@ -128,7 +128,7 @@ export function normalizeTerminalPanel(panel: TerminalPanelState): TerminalPanel
   }
 }
 
-export function normalizeProjectShells(shells: readonly TerminalTab[]): TerminalTab[] {
+export function normalizeProjectShells(shells: readonly ProjectShellTab[]): ProjectShellTab[] {
   const seen = new Set<string>()
   const kept = shells.filter((shell) => {
     if (shell.id === '' || seen.has(shell.id)) return false

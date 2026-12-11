@@ -50,7 +50,12 @@ export type TerminalRef =
       readonly id: 'run'
       readonly repo?: string | undefined
     }
-  | { readonly scope: 'shell'; readonly projectId: string; readonly id: string }
+  | {
+      readonly scope: 'shell'
+      readonly projectId: string
+      readonly id: string
+      readonly repo?: string | undefined
+    }
 
 export type ProjectTerminalRef = Extract<TerminalRef, { readonly scope: 'project' }>
 

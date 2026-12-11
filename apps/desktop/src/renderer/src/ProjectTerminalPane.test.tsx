@@ -52,7 +52,10 @@ const { terms, FakeTerminal, FakeFit } = vi.hoisted(() => {
 vi.mock('@xterm/xterm', () => ({ Terminal: FakeTerminal }))
 vi.mock('@xterm/addon-fit', () => ({ FitAddon: FakeFit }))
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({
+    t: (key: string, params?: Record<string, unknown>) =>
+      params === undefined ? key : `${key}(${Object.values(params).map(String).join(',')})`,
+  }),
 }))
 
 class FakeObserver {
@@ -238,7 +241,9 @@ describe('the run slot', () => {
     expect(attachTerminal).toHaveBeenCalledWith({ ref: refOf('p1'), cols: 80, rows: 24 })
     expect(terms[0]?.written).toContain(OUTPUT)
     expect(container.querySelector('.project-terminal-empty')).toBeNull()
-    expect(container.querySelector('.project-terminal-state')?.textContent).toBe('run.exited')
+    expect(container.querySelector('.project-terminal-state')?.textContent).toBe(
+      'run.exited(dev,1)'
+    )
   })
 
   it('keeps the run’s view and output when it exits, beside an untouched shell', async () => {
@@ -254,7 +259,9 @@ describe('the run slot', () => {
     expect(terms.map((term) => term.disposed)).toEqual([false, false])
     expect(terms[0]?.written).toEqual([OUTPUT])
     expect(detachTerminal).not.toHaveBeenCalled()
-    expect(container.querySelector('.project-terminal-state')?.textContent).toBe('run.exited')
+    expect(container.querySelector('.project-terminal-state')?.textContent).toBe(
+      'run.exited(dev,130)'
+    )
   })
 })
 
@@ -280,6 +287,35 @@ describe('project shells', () => {
     expect(floored.map((slot) => slot.getAttribute('data-shell-id'))).toEqual([null])
   })
 
+  it('opens a child repository’s run and shells there, labelled with its folder name', async () => {
+    const mobile = '/repo/p1/mobile'
+    const { container, getByRole } = render(
+      pane({
+        repo: mobile,
+        repoNames: new Map([[mobile, 'mobile']]),
+        run: run({ kind: 'running', token: 1, active: DEV, pgid: 7 }),
+        shells: [{ id: 'main' }, { id: 's2', repo: mobile }],
+      })
+    )
+    await settle()
+    expect(attachedRefs()).toEqual([
+      { ...refOf('p1'), repo: mobile },
+      shellOf('p1', 'main'),
+      { ...shellOf('p1', 's2'), repo: mobile },
+    ])
+    const titles = [...container.querySelectorAll('.project-terminal-slot-title')].map(
+      (title) => title.textContent
+    )
+    expect(titles).toEqual([
+      'runPane.runIn(mobile)',
+      'runPane.shellLabel(1)',
+      'runPane.shellLabelIn(2,mobile)',
+    ])
+
+    fireEvent.click(getByRole('button', { name: 'runPane.split' }))
+    expect(addShell.mock.calls).toEqual([['p1', mobile]])
+  })
+
   it('splits again and again, focusing and revealing only each new shell', async () => {
     addShell.mockReturnValueOnce('s2').mockReturnValueOnce('s3')
     const { getByRole, rerender } = render(pane())
@@ -292,7 +328,10 @@ describe('project shells', () => {
     rerender(pane({ shells: [...TWO, { id: 's3' }] }))
     await settle()
 
-    expect(addShell.mock.calls).toEqual([['p1'], ['p1']])
+    expect(addShell.mock.calls).toEqual([
+      ['p1', undefined],
+      ['p1', undefined],
+    ])
     expect(attachedRefs()).toEqual([
       shellOf('p1', 'main'),
       shellOf('p1', 's2'),

@@ -1132,15 +1132,15 @@ export class ChorusRuntime {
         case 'project':
           return this.projects.get(ref.projectId)?.canonicalRoot ?? homedir()
         case 'shell':
-          return this.shellRoot(ref.projectId)
+          return this.shellRoot(ref.projectId, ref.repo)
       }
     },
-    envFor: (ref) => (ref.scope === 'shell' ? this.shellEnv(ref.projectId) : process.env),
+    envFor: (ref) => (ref.scope === 'shell' ? this.shellEnv(ref.projectId, ref.repo) : process.env),
   })
   private readonly traffic: ProjectTrafficRegistry
   private readonly runner: ProjectRunner
   private readonly leases = new FolderLeases()
-  private repos: Pick<ProjectRepos, 'resolve' | 'knownReposOf'> | null = null
+  private repos: Pick<ProjectRepos, 'resolve' | 'resolveOpen' | 'knownReposOf'> | null = null
   private browserConsoles: ProjectConsoles | null = null
   /**
    * Partial lines, one per terminal — see `LineCarries`.
@@ -1343,7 +1343,7 @@ export class ChorusRuntime {
     })
   }
 
-  useRepos(repos: Pick<ProjectRepos, 'resolve' | 'knownReposOf'>): void {
+  useRepos(repos: Pick<ProjectRepos, 'resolve' | 'resolveOpen' | 'knownReposOf'>): void {
     this.repos = repos
   }
 
@@ -1473,15 +1473,16 @@ export class ChorusRuntime {
     return terminalEnvOf(this.traffic.state(project.id))
   }
 
-  private shellRoot(projectId: string): string | null {
+  private shellRoot(projectId: string, repo: string | undefined): string | null {
     if (readOnlyProfiling()) return null
     const project = this.projects.get(projectId)
     if (project === null || !runAvailable(project, process.platform)) return null
-    return project.canonicalRoot
+    if (repo === undefined) return project.canonicalRoot
+    return this.repoFolder(projectId, repo)?.root ?? null
   }
 
-  private shellEnv(projectId: string): NodeJS.ProcessEnv {
-    const redirect = terminalEnvOf(this.traffic.state(projectId))
+  private shellEnv(projectId: string, repo: string | undefined): NodeJS.ProcessEnv {
+    const redirect = terminalEnvOf(this.traffic.state(projectId, repo))
     return redirect === null ? process.env : { ...process.env, [redirect.name]: redirect.value }
   }
 
@@ -6966,9 +6967,13 @@ export class ChorusRuntime {
       (this.closingProjects.has(ref.projectId) || this.closedProjects.has(ref.projectId))
     )
       return null
-    if (ref.scope === 'shell' && this.shellRoot(ref.projectId) !== null) {
+    if (ref.scope === 'shell' && ref.repo !== undefined) {
+      await this.repos?.resolveOpen(ref.projectId, ref.repo)
+      if (this.projectTerminalClosed(ref.projectId)) return null
+    }
+    if (ref.scope === 'shell' && this.shellRoot(ref.projectId, ref.repo) !== null) {
       try {
-        await this.traffic.prepare(ref.projectId)
+        await this.traffic.prepare(ref.projectId, ref.repo)
       } catch (error) {
         this.log.warn('project shell Traffic could not be prepared', {
           projectId: ref.projectId,

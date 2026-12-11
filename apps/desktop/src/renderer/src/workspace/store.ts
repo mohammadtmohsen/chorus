@@ -366,7 +366,7 @@ export interface WorkspaceActions {
   setProjectTerminalCollapsed: (projectId: string, collapsed: boolean) => void
   setBrowserCollapsed: (projectId: string, collapsed: boolean) => void
   setWebsiteCollapsed: (projectId: string, collapsed: boolean) => void
-  addProjectShell: (projectId: string) => string
+  addProjectShell: (projectId: string, repo?: string) => string
   removeProjectShell: (projectId: string, id: string) => void
   setRowScroll: (projectId: string, left: number) => void
   moveConversationBox: (
@@ -1251,11 +1251,11 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
           collapsedWebsites: { ...state.collapsedWebsites, [projectId]: collapsed },
         }))
       },
-      addProjectShell: (projectId) => {
+      addProjectShell: (projectId, repo) => {
         const id = newTerminalId()
         set((state) => {
           const current = state.projectTerminals[projectId] ?? DEFAULT_PROJECT_TERMINAL
-          const shells = [...current.shells, { id }]
+          const shells = [...current.shells, { id, ...(repo === undefined ? {} : { repo }) }]
           const width = Math.max(
             clampProjectTerminalWidth(current.width),
             projectTerminalMinimum(shells.length)
