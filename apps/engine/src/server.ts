@@ -61,6 +61,7 @@ import {
   ATTENTION_ROOMS_CHANNEL,
   ClientMessage,
   PROTOCOL_VERSION,
+  REPOS_CAPABILITY,
   type EngineDescriptor,
   type ServerMessage,
 } from './protocol.js'
@@ -536,7 +537,9 @@ export async function serveEngine(
           states.set(message.workspaceKey, state)
         }
         peer = new EnginePeer(socket, message, state)
+        const knowsRepos = message.capabilities.includes(REPOS_CAPABILITY)
         if (
+          !knowsRepos ||
           message.protocol !== descriptor.protocol ||
           message.build !== descriptor.build ||
           compareVersions(message.appVersion, descriptor.appVersion) < 0
@@ -545,6 +548,7 @@ export async function serveEngine(
           const activity = runtime.activeWork()
           peer.write({ kind: 'restartRequired', descriptor: publicDescriptor, activity })
           if (
+            !knowsRepos ||
             !activity.busy ||
             message.protocol !== descriptor.protocol ||
             message.appVersion !== descriptor.appVersion
@@ -596,6 +600,11 @@ export async function serveEngine(
       }
       if (message.kind === 'shutdown') {
         answer(current, message.id, () => {
+          const sameEngine =
+            current.hello.protocol === descriptor.protocol &&
+            current.hello.build === descriptor.build &&
+            current.hello.appVersion === descriptor.appVersion
+          if (!current.ready && sameEngine) return Promise.reject(new Error('engine-current'))
           if (runtime.activeWork().busy) return Promise.reject(new Error('engine-busy'))
           shutdownTimer ??= setTimeout(() => {
             shutdownTimer = null

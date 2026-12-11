@@ -4,6 +4,8 @@ import { WorkbenchContext } from '../../desktop/src/shared/workbench-ipc.js'
 import { WindowRole } from '../../desktop/src/shared/detached-window-ipc.js'
 
 export const PROTOCOL_VERSION = 3
+export const REPOS_CAPABILITY = 'repos'
+export const CLIENT_CAPABILITIES: readonly string[] = [REPOS_CAPABILITY]
 export const MAX_FRAME_BYTES = 64 * 1024 * 1024
 export const PERSON_PACED_CHANNELS: ReadonlySet<string> = new Set([
   'project:adopt',
@@ -85,6 +87,7 @@ export const Hello = z.object({
   secrets: z.record(SecretId, OfferedSecret),
   lastSeq: z.number().int().nonnegative().default(0),
   cold: z.boolean().default(false),
+  capabilities: z.array(z.string().max(64)).max(32).default([]),
 })
 export type Hello = z.infer<typeof Hello>
 export const ClientMessage = z.discriminatedUnion('kind', [

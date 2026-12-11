@@ -4,6 +4,7 @@ import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs'
 import { createConnection, type Socket } from 'node:net'
 import { join } from 'node:path'
 import {
+  CLIENT_CAPABILITIES,
   PERSON_PACED_CHANNELS,
   PROTOCOL_VERSION,
   ServerMessage,
@@ -521,6 +522,7 @@ export class EngineClient {
               secrets: this.options.secrets(),
               lastSeq: this.lastSeq,
               cold: !this.everConnected,
+              capabilities: [...CLIENT_CAPABILITIES],
             })
           )
         } catch (error) {

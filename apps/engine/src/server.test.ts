@@ -17,6 +17,7 @@ import { ChromeProcess } from './chrome-process.js'
 import { ClientState } from './state.js'
 import { encodeFrame, FrameReader } from './wire.js'
 import {
+  CLIENT_CAPABILITIES,
   PROTOCOL_VERSION,
   ServerMessage,
   type ClientMessage,
@@ -45,7 +46,8 @@ class Client {
     identity: Pick<Hello, 'client' | 'role'> = {
       client: { kind: 'vscode' },
       role: { kind: 'main' },
-    }
+    },
+    capabilities: readonly string[] | null = CLIENT_CAPABILITIES
   ) {
     this.socket = createConnection(descriptor.socketPath)
     this.welcome = new Promise((resolve, reject) => {
@@ -99,6 +101,7 @@ class Client {
             },
             lastSeq: 0,
             cold,
+            ...(capabilities === null ? {} : { capabilities: [...capabilities] }),
           })
         )
       })
@@ -156,6 +159,24 @@ const connect = async (id?: string, workspace?: string, build?: string): Promise
   clients.push(client)
   await client.welcome
   return client
+}
+const refused = async (): Promise<Client> => {
+  const descriptor = engine.descriptor
+  const older = new Client(
+    descriptor,
+    randomUUID(),
+    'workspace-one',
+    descriptor.build,
+    descriptor.token,
+    false,
+    { client: { kind: 'vscode' }, role: { kind: 'main' } },
+    null
+  )
+  clients.push(older)
+  await vi.waitFor(() => {
+    expect(older.received.some((message) => message.kind === 'restartRequired')).toBe(true)
+  })
+  return older
 }
 const room = async (client: Client, name: string) => {
   const requested = join(directory, name)
@@ -673,6 +694,32 @@ describe('engine socket and runtime', () => {
     ).toHaveLength(1)
     expect(statSync(join(directory, 'engine.json')).mode & 0o777).toBe(0o600)
     expect(statSync(join(directory, 'engine-lock.sqlite')).mode & 0o777).toBe(0o600)
+  })
+
+  it('refuses a window that does not understand repositories, even while busy', async () => {
+    const first = await connect()
+    const started = await room(first, 'project')
+    await first.invoke('conversation:send', {
+      conversationId: started.conversationId,
+      text: '@claude wait',
+    })
+    session(started.conversationId)?.emit({ type: 'turn.started', turnRef: 'busy' })
+    await vi.waitFor(() => {
+      expect(engine.runtime.activeWork().busy).toBe(true)
+    })
+    const older = await refused()
+    await older.request({ kind: 'status', id: randomUUID() })
+    expect(older.received.some((message) => message.kind === 'welcome')).toBe(false)
+    expect((await connect()).received.some((message) => message.kind === 'welcome')).toBe(true)
+  })
+
+  it('does not let a window refused only for lacking repositories shut it down', async () => {
+    const older = await refused()
+    expect(engine.runtime.activeWork().busy).toBe(false)
+    await expect(older.request({ kind: 'shutdown', id: randomUUID() })).rejects.toThrow(
+      'engine-current'
+    )
+    expect((await connect()).received.some((message) => message.kind === 'welcome')).toBe(true)
   })
 
   it('reopens saved rooms after the engine closes without starting providers eagerly', async () => {

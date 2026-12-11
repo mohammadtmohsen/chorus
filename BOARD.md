@@ -30,6 +30,42 @@ Nothing here can be finished by me alone.
 
 ## Open
 
+### C-081 · A hello the engine cannot refuse cleanly
+
+**Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3b.1b-iv, and confirmed by
+claude in the source; older than that phase. Two parts:
+
+- `Hello.secrets` is a record keyed by `SecretId` (`apps/engine/src/protocol.ts`), and on
+  Zod 4 such a record needs every key. A client older than the newest secret key fails
+  the whole hello parse, and the engine closes its socket without `restartRequired`
+  (`apps/engine/src/server.ts:516`); that client then retries every 150 ms for as long as
+  the engine runs.
+- A refused window's workspace state is created and registered before the admission
+  check (`apps/engine/src/server.ts:534`), so engine shutdown saves `open-projects.json`
+  for a workspace that never got a welcome.
+
+**Why it matters.** A client far enough behind spins against the engine instead of being
+told to restart, and refused windows leave client folders behind.
+
+**Done when** the fields needed to refuse a hello are read before the ones only an
+admitted client needs, so a client with an older secret list gets `restartRequired`, and
+workspace state is created only on admission — with a test for each.
+
+### C-080 · An engine replacement closes work its busy check does not count
+
+**Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3b.1b-iv, and confirmed by
+claude in the source; older than that phase. `shutdown` is accepted when
+`activeWork().busy` is false (`apps/engine/src/server.ts:604`), but that check counts
+conversations, approvals, questions, runs and starts — not a manual Traffic capture or a
+command in a global terminal, which the close then ends. New work can also start in the
+50 ms between the check and `close()`.
+
+**Why it matters.** Opening a newer Chorus while the engine looks idle can end a capture
+or a terminal command someone is relying on, with nothing on screen saying why.
+
+**Done when** the busy check counts every kind of work a replacement would end, and an
+engine that has committed to closing refuses new work — with a test for each.
+
 ### C-079 · A reconnected window's terminal attach is replayed without registering
 
 **Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3b.1b-iii, and confirmed by
