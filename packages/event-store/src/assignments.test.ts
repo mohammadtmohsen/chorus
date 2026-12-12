@@ -621,9 +621,17 @@ describe('the marking a forwarded child’s transcript state carries', () => {
 
   it('links an old forward with no details, and never counts the first task as the marking', () => {
     created(CHILD, PARENT)
-    expect(store.transcriptState(CHILD).assignment).toEqual({ linked: true, boundTaskId: null })
+    expect(store.transcriptState(CHILD).assignment).toEqual({
+      linked: true,
+      boundTaskId: null,
+      parent: { conversationId: PARENT, title: PARENT },
+    })
     opened('T1', request('build B'))
-    expect(store.transcriptState(CHILD).assignment).toEqual({ linked: true, boundTaskId: null })
+    expect(store.transcriptState(CHILD).assignment).toEqual({
+      linked: true,
+      boundTaskId: null,
+      parent: { conversationId: PARENT, title: PARENT },
+    })
   })
 
   it('names the latest marking, after a correction', () => {
@@ -632,7 +640,11 @@ describe('the marking a forwarded child’s transcript state carries', () => {
     bound('T1', null)
     opened('T2', request('the real B'))
     bound('T2', 'T1')
-    expect(store.transcriptState(CHILD).assignment).toEqual({ linked: true, boundTaskId: 'T2' })
+    expect(store.transcriptState(CHILD).assignment).toEqual({
+      linked: true,
+      boundTaskId: 'T2',
+      parent: { conversationId: PARENT, title: PARENT },
+    })
   })
 
   it('recovers the link and the marking when both precede the page a pane loads', () => {
@@ -645,6 +657,10 @@ describe('the marking a forwarded child’s transcript state carries', () => {
     const page = store.readPage(CHILD, { limit: 10 })
     expect(page.some((event) => event.id === marking.id)).toBe(false)
     expect(page.some((event) => event.type === 'conversation.created')).toBe(false)
-    expect(store.transcriptState(CHILD).assignment).toEqual({ linked: true, boundTaskId: 'B' })
+    expect(store.transcriptState(CHILD).assignment).toEqual({
+      linked: true,
+      boundTaskId: 'B',
+      parent: { conversationId: PARENT, title: PARENT },
+    })
   })
 })

@@ -80,10 +80,10 @@ export const pathOf = (url: string, hiddenPathPrefix = ''): string => {
   return path.startsWith(`${prefix}/`) ? path.slice(prefix.length) : path
 }
 
-export const filterRows = (
-  rows: readonly TrafficRowShape[],
+export function filterRows<T extends TrafficRowShape>(
+  rows: readonly T[],
   search: string
-): readonly TrafficRowShape[] => {
+): readonly T[] {
   const needle = search.trim().toLowerCase()
   if (needle === '') return rows
 

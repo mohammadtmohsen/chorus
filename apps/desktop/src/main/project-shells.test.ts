@@ -2,9 +2,10 @@ import { testHostPorts } from './test-host-ports.js'
 import type { AgentAdapter } from '@chorus/agent-protocol'
 import { FakeAdapter } from '@chorus/orchestrator'
 import { Logger, type AgentId } from '@chorus/shared'
-import { mkdtempSync } from 'node:fs'
+import { canonicalKey, platformCaseSensitivity } from '@chorus/event-store'
+import { mkdirSync, mkdtempSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ChorusRuntime } from './runtime.js'
 import type { ProjectTrafficState } from './project-traffic.js'
@@ -157,19 +158,20 @@ describe('project shell Traffic preparation', () => {
   })
 })
 
+const capturing = (port: number): ProjectTrafficState => ({
+  capturing: true,
+  port,
+  wantedPort: port,
+  address: null,
+  origin: 'http://127.0.0.1:3000',
+  access: 'loopback',
+  envVar: 'API_URL',
+  source: { kind: 'off' },
+  failure: null,
+  forwardedDevices: 0,
+})
+
 describe('a child repository’s shell', () => {
-  const capturing = (port: number): ProjectTrafficState => ({
-    capturing: true,
-    port,
-    wantedPort: port,
-    address: null,
-    origin: 'http://127.0.0.1:3000',
-    access: 'loopback',
-    envVar: 'API_URL',
-    source: { kind: 'off' },
-    failure: null,
-    forwardedDevices: 0,
-  })
   const childShell = (projectId: string, repo: string): TerminalRef => ({
     scope: 'shell',
     projectId,
@@ -259,5 +261,184 @@ describe('a shell’s dev port', () => {
     const envFor = Reflect.get(service, 'envFor') as (of: TerminalRef) => NodeJS.ProcessEnv
     expect(envFor(shell(projectId))['PORT']).toBe('32000')
     expect(envFor(shell(projectId))['RCT_METRO_PORT']).toBe('32000')
+  })
+})
+
+describe('an editor terminal’s variables', () => {
+  const withChild = (
+    prefix: string
+  ): {
+    readonly projectId: string
+    readonly place: { readonly host: string; readonly root: string }
+    readonly root: string
+    readonly child: { readonly id: string; readonly root: string }
+    readonly resolveOpen: () => Promise<unknown>
+  } => {
+    const projectId = localProject(prefix)
+    const project = runtime.projects.get(projectId)
+    const root = project?.canonicalRoot ?? ''
+    const childRoot = join(root, 'mobile')
+    const child = {
+      id: canonicalKey(childRoot, platformCaseSensitivity()),
+      root: childRoot,
+      name: 'mobile',
+      worktreeOf: null,
+    }
+    const own = {
+      id: canonicalKey(root, platformCaseSensitivity()),
+      root,
+      name: 'own',
+      worktreeOf: null,
+    }
+    const found = { kind: 'repo' as const, repo: child, atRoot: false, projectRoot: root }
+    const resolveOpen = vi.fn(() => Promise.resolve(found))
+    runtime.useRepos({ resolve: () => found, resolveOpen, knownReposOf: () => [own, child] })
+    runtime.projects.setDevPort(projectId, 32_000)
+    runtime.projects.setFolderDevPort(
+      { host: project?.host ?? '', key: child.id, root: child.root },
+      32_001
+    )
+    return { projectId, place: { host: project?.host ?? '', root }, root, child, resolveOpen }
+  }
+
+  it('gives each terminal the variables of the deepest folder it starts in', async () => {
+    const { projectId, place, root, child } = withChild('chorus-editor-terminals-')
+    mkdirSync(child.root)
+    symlinkSync(child.root, join(root, 'link'))
+    const registry = runtime.trafficRegistry()
+    const portOf = (repo: string | undefined): number => (repo === child.id ? 30_101 : 30_100)
+    const preparing = vi
+      .spyOn(registry, 'prepare')
+      .mockImplementation((_projectId, repo) => Promise.resolve(capturing(portOf(repo))))
+    vi.spyOn(registry, 'state').mockImplementation((_projectId, repo) => capturing(portOf(repo)))
+    const theProject = [
+      { name: 'API_URL', value: 'http://127.0.0.1:30100' },
+      { name: 'PORT', value: '32000' },
+      { name: 'RCT_METRO_PORT', value: '32000' },
+    ]
+    const theChild = [
+      { name: 'API_URL', value: 'http://127.0.0.1:30101' },
+      { name: 'PORT', value: '32001' },
+      { name: 'RCT_METRO_PORT', value: '32001' },
+    ]
+
+    const lists = await runtime.terminalEnvAt(place, [
+      null,
+      root,
+      `${child.root}/`,
+      join(child.root, 'src', 'app'),
+      join(root, 'link'),
+      join(root, 'link', 'not-yet'),
+      `${child.root}-old`,
+      '/elsewhere',
+    ])
+
+    expect(lists).toEqual([
+      theProject,
+      theProject,
+      theChild,
+      theChild,
+      theChild,
+      theChild,
+      theProject,
+      [],
+    ])
+    expect(preparing.mock.calls).toEqual([
+      [projectId, undefined],
+      [projectId, child.id],
+    ])
+  })
+
+  it.runIf(sep === '/')(
+    'reads a backslash as part of a name, and follows a link before going up from it',
+    async () => {
+      const { place, root, child } = withChild('chorus-editor-terminals-posix-')
+      mkdirSync(join(child.root, 'sub'), { recursive: true })
+      symlinkSync(join(child.root, 'sub'), join(root, 'deep'))
+      vi.spyOn(runtime.trafficRegistry(), 'prepare').mockResolvedValue(capturing(30_100))
+      const projectVariables = await runtime.terminalEnvAt(place, [null])
+      const childVariables = await runtime.terminalEnvAt(place, [child.root])
+
+      expect(
+        await runtime.terminalEnvAt(place, [`${root}\\archive`, `${root}\\`, `${root}/deep/..`])
+      ).toEqual([[], [], ...childVariables])
+      expect(projectVariables[0]).not.toEqual(childVariables[0])
+    }
+  )
+
+  it('waits for discovery only when a terminal starts below the project’s own folder', async () => {
+    const { place, root, resolveOpen } = withChild('chorus-editor-terminals-own-')
+    vi.spyOn(runtime.trafficRegistry(), 'prepare').mockResolvedValue(capturing(30_100))
+
+    await runtime.terminalEnvAt(place, [])
+    await runtime.terminalEnvAt(place, [null, root, '/elsewhere'])
+    expect(resolveOpen).not.toHaveBeenCalled()
+
+    await runtime.terminalEnvAt(place, [join(root, 'mobile')])
+    expect(resolveOpen).toHaveBeenCalledOnce()
+  })
+
+  it('still answers the dev port when a child’s listener throws, and logs why', async () => {
+    const { projectId, place, child } = withChild('chorus-editor-terminals-failing-')
+    const registry = runtime.trafficRegistry()
+    vi.spyOn(registry, 'prepare').mockImplementation((_projectId, repo) =>
+      repo === undefined
+        ? Promise.resolve(capturing(30_100))
+        : Promise.reject(new Error('listener failed'))
+    )
+    const warn = vi.spyOn(runtime.log, 'warn')
+
+    const [variables] = await runtime.terminalEnvAt(place, [child.root])
+
+    expect(variables).toEqual([
+      { name: 'PORT', value: '32001' },
+      { name: 'RCT_METRO_PORT', value: '32001' },
+    ])
+    expect(warn).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ projectId, repo: child.id, message: 'listener failed' })
+    )
+  })
+
+  it('answers only the dev port when a child’s listener finds its port in use', async () => {
+    const { place, child } = withChild('chorus-editor-terminals-in-use-')
+    const inUse: ProjectTrafficState = {
+      ...capturing(30_101),
+      capturing: false,
+      port: null,
+      failure: 'in-use',
+    }
+    const registry = runtime.trafficRegistry()
+    vi.spyOn(registry, 'prepare').mockImplementation((_projectId, repo) =>
+      Promise.resolve(repo === undefined ? capturing(30_100) : inUse)
+    )
+    vi.spyOn(registry, 'state').mockImplementation((_projectId, repo) =>
+      repo === undefined ? capturing(30_100) : inUse
+    )
+
+    expect(await runtime.terminalEnvAt(place, [child.root])).toEqual([
+      [
+        { name: 'PORT', value: '32001' },
+        { name: 'RCT_METRO_PORT', value: '32001' },
+      ],
+    ])
+  })
+
+  it('gives nothing to a remote project, a place it does not know, or a closing one', async () => {
+    const agentCwd = mkdtempSync(join(tmpdir(), 'chorus-editor-terminals-remote-'))
+    const { project } = runtime.projects.adoptRemote({ host: 'tpa-be', root: 'C:/api', agentCwd })
+    const { projectId, place } = withChild('chorus-editor-terminals-closing-')
+    const preparing = vi.spyOn(runtime.trafficRegistry(), 'prepare')
+
+    expect(
+      await runtime.terminalEnvAt({ host: project.host, root: project.canonicalRoot }, [null])
+    ).toEqual([[]])
+    expect(await runtime.terminalEnvAt({ host: place.host, root: '/missing' }, [null])).toEqual([
+      [],
+    ])
+    const removal = runtime.forgetProject(projectId)
+    expect(await runtime.terminalEnvAt(place, [null, null])).toEqual([[], []])
+    await removal
+    expect(preparing).not.toHaveBeenCalled()
   })
 })

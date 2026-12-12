@@ -261,6 +261,10 @@ export class TrafficIpc {
       throw new Error('That project is not this shell’s to inspect')
     }
     const repo = await this.repoOf(request.projectId, request.repo, true)
+    const still = this.role(event)
+    if (still === null || !this.mayInspect(still, request.projectId)) {
+      throw new Error('That project is not this shell’s to inspect')
+    }
     const journal = this.deps.registry.open(request.projectId, repo)
     const current = this.deps.registry.state(request.projectId, repo)
     if (current === null) {

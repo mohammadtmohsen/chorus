@@ -7,6 +7,8 @@ export const BROWSER_ID_MAX = 128
 export const BROWSER_MISSING_CODE = -201
 export const BROWSER_STOPPED_CODE = -202
 export const BROWSER_PROJECT_ID_MAX = 256
+export const BROWSER_REPO_MAX = 4096
+export const BROWSER_FOLDER_MAX = 4352
 export const BROWSER_URL_MAX = 8192
 export const BROWSER_ADDRESS_MAX = 8192
 export const BROWSER_SEARCH_MAX = 2048
@@ -32,7 +34,10 @@ export const BROWSER_ZOOM_STEPS = [
 
 export const BrowserId = z.string().min(1).max(BROWSER_ID_MAX)
 export const BrowserProjectId = z.string().min(1).max(BROWSER_PROJECT_ID_MAX)
+export const BrowserRepo = z.string().min(1).max(BROWSER_REPO_MAX)
+export const BrowserFolder = z.string().min(1).max(BROWSER_FOLDER_MAX)
 export const BrowserWebTabId = z.string().regex(/^[A-Za-z0-9-]{1,128}$/)
+export const BrowserTabId = z.string().regex(/^[A-Za-z0-9-]{1,128}$/)
 export const BrowserUrl = z.string().min(1).max(BROWSER_URL_MAX)
 export const BrowserOrigin = z.string().min(1).max(BROWSER_ORIGIN_MAX)
 export const BrowserTitle = z.string().max(BROWSER_TITLE_MAX)
@@ -210,7 +215,9 @@ export const BrowserPasswords = z
   .strict()
 export type BrowserPasswords = z.infer<typeof BrowserPasswords>
 
-export const BrowserProject = z.object({ projectId: BrowserProjectId }).strict()
+export const BrowserProject = z
+  .object({ projectId: BrowserProjectId, tab: BrowserTabId.optional() })
+  .strict()
 export type BrowserProject = z.infer<typeof BrowserProject>
 
 export const BrowserScope = z.union([
@@ -415,6 +422,10 @@ export const BROWSER_CONTRACT = {
   },
   'browser:detach': {
     request: BrowserTarget,
+    response: z.object({ ok: z.literal(true) }).strict(),
+  },
+  'browser:closeTab': {
+    request: z.object({ projectId: BrowserProjectId, tab: BrowserTabId }).strict(),
     response: z.object({ ok: z.literal(true) }).strict(),
   },
   'browser:restore': {
@@ -745,6 +756,9 @@ export interface BrowserApi {
   readonly detachBrowser: (
     request: BrowserRequest<'browser:detach'>
   ) => Promise<BrowserResponse<'browser:detach'>>
+  readonly closeBrowserTab: (
+    request: BrowserRequest<'browser:closeTab'>
+  ) => Promise<BrowserResponse<'browser:closeTab'>>
   readonly restoreBrowser: (
     request: BrowserRequest<'browser:restore'>
   ) => Promise<BrowserResponse<'browser:restore'>>

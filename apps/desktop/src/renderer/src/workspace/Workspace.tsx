@@ -90,6 +90,7 @@ interface WorkspaceProps {
    * calls and which names what it does.
    */
   readonly onOpenProject: (projectId: string) => void
+  readonly onOpenDecision: (projectId: string, conversationId: string) => void
   readonly home: string
   readonly onChooseProfile: (conversationId: string, profileId: string) => Promise<void>
   readonly renderSession: (
@@ -516,6 +517,7 @@ export function Workspace(props: WorkspaceProps): React.JSX.Element {
       onNewSession={props.onNewSession}
       projects={props.projects}
       onOpenProject={props.onOpenProject}
+      onOpenDecision={props.onOpenDecision}
       onProjectPointerDown={onProjectPointerDown}
       onReorderSessions={props.onReorderSessions}
       draggingId={drag.drag?.fromRail === true ? drag.drag.conversationId : null}

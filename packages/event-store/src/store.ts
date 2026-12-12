@@ -1,4 +1,4 @@
-import { AgentIdSchema, redactPayload, uuidv7 } from '@chorus/shared'
+import { AgentIdSchema, redactPayload, redactText, uuidv7 } from '@chorus/shared'
 import { z } from 'zod'
 import {
   ChorusEventPayload,
@@ -8,6 +8,13 @@ import {
   type StoredEvent,
 } from './events.js'
 import { migrate, type MigrationResult } from './migrations.js'
+import {
+  PASSAGE_MAX_LENGTH,
+  PASSAGES_MESSAGE_BUDGET,
+  PASSAGES_PER_MESSAGE,
+  type AttributedPassage,
+  type PassageHead,
+} from './passages.js'
 import type { Database } from './port.js'
 import { applyToProjections, PROJECTION_NAMES, PROJECTION_TABLES } from './projections.js'
 
@@ -49,6 +56,7 @@ export interface TranscriptState {
 }
 
 export interface TranscriptAssignment {
+  readonly parent?: { readonly conversationId: string; readonly title: string | null }
   readonly linked: boolean
   readonly boundTaskId: string | null
 }
@@ -493,6 +501,25 @@ export interface ConversationSummary {
   readonly messages: number
 }
 
+export interface PassageRow {
+  readonly id: string
+  readonly conversationId: string
+  readonly sourceConversationId: string
+  readonly sourceProjectId: string
+  readonly sourceTitle: string
+  readonly sourceEventIds: readonly string[]
+  readonly verified: boolean
+  readonly text: string
+  readonly createdAt: number
+}
+
+interface ConversationLocation {
+  conversationId: string
+  projectId: string
+  title: string
+  kind: string | null
+}
+
 export interface ConversationTitleState {
   readonly titlePinned: boolean
   readonly suggestedTitle: string | null
@@ -578,12 +605,12 @@ export class EventStore {
       this.droppedAfterClose += 1
       return null
     }
-    const stored = this.appendInTransaction(input, now)
+    const stored = this.db.transaction(() => this.insertEvent(input, now))()
     this.notify([stored])
     return stored
   }
 
-  private appendInTransaction(input: AppendInput, now: number): StoredEvent {
+  private insertEvent(input: AppendInput, now: number): StoredEvent {
     /*
      * Redact before validate, and before anything touches disk.
      *
@@ -602,29 +629,17 @@ export class EventStore {
       schemaVersion: SCHEMA_VERSION,
     }
 
-    const run = this.db.transaction(() => {
-      const info = this.db
-        .prepare(
-          `INSERT INTO events (id, conversation_id, actor, type, payload, created_at, schema_ver)
-           VALUES (@id, @conversationId, @actor, @type, @payload, @createdAt, @schemaVersion)`
-        )
-        .run({
-          id: event.id,
-          conversationId: event.conversationId,
-          actor: event.actor,
-          type: event.type,
-          payload: JSON.stringify(event.payload),
-          createdAt: event.createdAt,
-          schemaVersion: event.schemaVersion,
-        })
+    const info = this.db
+      .prepare(
+        `INSERT INTO events (id, conversation_id, actor, type, payload, created_at, schema_ver)
+         VALUES (@id, @conversationId, @actor, @type, @payload, @createdAt, @schemaVersion)`
+      )
+      .run({ ...event, payload: JSON.stringify(event.payload) })
 
-      const stored: StoredEvent = { ...event, seq: Number(info.lastInsertRowid) }
-      applyToProjections(this.db, stored)
-      this.bumpProjectionState(stored.seq)
-      return stored
-    })
-
-    return run()
+    const stored: StoredEvent = { ...event, seq: Number(info.lastInsertRowid) }
+    applyToProjections(this.db, stored)
+    this.bumpProjectionState(stored.seq)
+    return stored
   }
 
   /** One transaction for the whole batch — used by the delta buffer's flush. */
@@ -633,7 +648,7 @@ export class EventStore {
       this.droppedAfterClose += inputs.length
       return []
     }
-    const run = this.db.transaction(() => inputs.map((i) => this.appendInTransaction(i, now)))
+    const run = this.db.transaction(() => inputs.map((i) => this.insertEvent(i, now)))
     const stored = run()
     this.notify(stored)
     return stored
@@ -832,11 +847,13 @@ export class EventStore {
   private transcriptAssignment(conversationId: string): TranscriptAssignment {
     const created = this.db
       .prepare(
-        `SELECT json_extract(payload, '$.continuedFrom') AS parent FROM events
-          WHERE conversation_id = @conversationId AND type = 'conversation.created'
-          ORDER BY seq LIMIT 1`
+        `SELECT json_extract(e.payload, '$.continuedFrom') AS parent, c.title AS title
+           FROM events e
+           LEFT JOIN conversations c ON c.id = json_extract(e.payload, '$.continuedFrom')
+          WHERE e.conversation_id = @conversationId AND e.type = 'conversation.created'
+          ORDER BY e.seq LIMIT 1`
       )
-      .get({ conversationId }) as { parent: unknown } | undefined
+      .get({ conversationId }) as { parent: unknown; title: string | null } | undefined
     const parent = typeof created?.parent === 'string' ? created.parent : null
     const linked =
       parent !== null &&
@@ -851,6 +868,7 @@ export class EventStore {
       .get({ conversationId }) as { task_id: unknown } | undefined
     return {
       linked: true,
+      parent: { conversationId: parent, title: created?.title ?? null },
       boundTaskId: typeof bound?.task_id === 'string' ? bound.task_id : null,
     }
   }
@@ -1808,7 +1826,7 @@ export class EventStore {
     }
   }
 
-  private eventIn(conversationId: string, eventId: string): StoredEvent | null {
+  eventIn(conversationId: string, eventId: string): StoredEvent | null {
     const row = this.db
       .prepare(
         `SELECT seq, id, conversation_id, actor, type, payload, created_at, schema_ver
@@ -1928,6 +1946,163 @@ export class EventStore {
       updatedAt: row.updatedAt,
       messages: row.messages,
     }))
+  }
+
+  conversationById(id: string): ConversationLocation | null {
+    const row = this.db
+      .prepare(
+        `SELECT id AS conversationId, project_id AS projectId, title, kind
+           FROM conversations WHERE id = @id`
+      )
+      .get({ id })
+    return (row as ConversationLocation | undefined) ?? null
+  }
+
+  conversationAgents(id: string): string[] {
+    const rows = this.db
+      .prepare(
+        'SELECT DISTINCT agent_id AS agentId FROM agent_sessions WHERE conversation_id = @id'
+      )
+      .all({ id })
+    return (rows as { agentId: string }[]).map((row) => row.agentId)
+  }
+
+  findConversations(
+    query: string,
+    page: number,
+    excludeConversationId?: string,
+    projectId?: string
+  ) {
+    const limit = 20
+    const rows = this.db
+      .prepare(
+        `SELECT id AS conversationId, title, project_id AS projectId, updated_at AS updatedAt
+           FROM conversations
+          WHERE kind IS NULL AND id != @excluded AND instr(lower(title), lower(@query)) > 0
+            AND (@project IS NULL OR project_id = @project)
+          ORDER BY updated_at DESC, id LIMIT @fetch OFFSET @offset`
+      )
+      .all({
+        excluded: excludeConversationId ?? '',
+        project: projectId ?? null,
+        query,
+        fetch: limit + 1,
+        offset: page * limit,
+      })
+    const found = rows as (Pick<ConversationLocation, 'conversationId' | 'title' | 'projectId'> & {
+      updatedAt: number
+    })[]
+    return { conversations: found.slice(0, limit), more: found.length > limit }
+  }
+
+  addPassage(passage: PassageRow): boolean {
+    const text = redactText(passage.text).text
+    if (text.length === 0 || text.length > PASSAGE_MAX_LENGTH) throw new Error('passage-size')
+    const params = {
+      ...passage,
+      text,
+      length: text.length,
+      sourceEventIds: JSON.stringify(passage.sourceEventIds),
+      verified: Number(passage.verified),
+    }
+    const result = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO conversation_passage
+           (id, conversation_id, source_conversation_id, source_project_id, source_title,
+            source_event_ids, verified, text, text_length, created_at)
+         VALUES (@id, @conversationId, @sourceConversationId, @sourceProjectId, @sourceTitle,
+                 @sourceEventIds, @verified, @text, @length, @createdAt)`
+      )
+      .run(params)
+    if (result.changes > 0) return true
+    const prior = this.db
+      .prepare(
+        `SELECT 1 FROM conversation_passage WHERE id = @id AND conversation_id = @conversationId
+            AND source_conversation_id = @sourceConversationId
+            AND source_event_ids = @sourceEventIds
+            AND text = @text AND verified = @verified`
+      )
+      .get(params)
+    if (prior === undefined) throw new Error('passage-id-conflict')
+    return false
+  }
+
+  pendingPassageHeads(conversationId: string): PassageHead[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id AS passageId, source_title AS sourceTitle, source_project_id AS sourceProjectId,
+                verified, text_length AS length, created_at AS createdAt
+           FROM conversation_passage WHERE conversation_id = @conversationId AND state = 'pending'
+          ORDER BY created_at, id LIMIT 50`
+      )
+      .all({ conversationId })
+    return (rows as (Omit<PassageHead, 'verified'> & { verified: number })[]).map((row) => ({
+      ...row,
+      verified: row.verified === 1,
+    }))
+  }
+
+  pendingPassage(conversationId: string, id: string): AttributedPassage | null {
+    const row = this.db
+      .prepare(
+        `SELECT source_conversation_id AS sourceConversationId, source_title AS sourceTitle,
+                verified, text, created_at AS passedAt
+           FROM conversation_passage
+          WHERE id = @id AND conversation_id = @conversationId AND state = 'pending'`
+      )
+      .get({ id, conversationId }) as
+      (Omit<AttributedPassage, 'verified'> & { verified: number }) | undefined
+    return row === undefined ? null : { ...row, verified: row.verified === 1 }
+  }
+
+  dismissPassage(conversationId: string, id: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `UPDATE conversation_passage SET state = 'dismissed'
+          WHERE id = @id AND conversation_id = @conversationId AND state = 'pending'`
+        )
+        .run({ conversationId, id }).changes === 1
+    )
+  }
+
+  appendUserMessageWithPassages(
+    conversationId: string,
+    text: string,
+    passageIds: readonly string[],
+    options: Pick<Extract<ChorusEventPayload, { type: 'user.message' }>, 'mode' | 'live'> = {}
+  ): StoredEvent | 'stale' | null {
+    const input = {
+      conversationId,
+      actor: 'user',
+      payload: { type: 'user.message', text, ...options },
+    } as const
+    if (passageIds.length === 0 || this.closed) return this.append(input)
+    if (passageIds.length > PASSAGES_PER_MESSAGE) throw new Error('passage-budget')
+    if (new Set(passageIds).size !== passageIds.length) return 'stale'
+    const result = this.db.transaction(() => {
+      const passages: AttributedPassage[] = []
+      let length = 0
+      for (const id of passageIds) {
+        const passage = this.pendingPassage(conversationId, id)
+        if (passage === null) return 'stale' as const
+        length += passage.text.length
+        if (length > PASSAGES_MESSAGE_BUDGET) throw new Error('passage-budget')
+        passages.push(passage)
+      }
+      const stored = this.insertEvent(
+        { ...input, payload: { ...input.payload, passages } },
+        Date.now()
+      )
+      const markUsed = this.db.prepare(
+        `UPDATE conversation_passage SET state = 'used', used_event_id = @eventId
+          WHERE id = @id AND conversation_id = @conversationId AND state = 'pending'`
+      )
+      for (const id of passageIds) markUsed.run({ conversationId, id, eventId: stored.id })
+      return stored
+    })()
+    if (result !== 'stale') this.notify([result])
+    return result
   }
 
   conversationTitle(conversationId: string): ConversationTitleState {

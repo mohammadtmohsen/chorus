@@ -23,6 +23,8 @@ import {
   sliceOf,
 } from './layout.js'
 import {
+  movedRepo,
+  relocatedSlice,
   reducePulse,
   pulseWorking,
   sameWorkspaceSnapshot,
@@ -1286,5 +1288,133 @@ describe('web tab initial pages and commands', () => {
     const before = useWorkspaceStore.getState().webTabs
     runWebCommand('move-tab-left')
     expect(useWorkspaceStore.getState().webTabs).toBe(before)
+  })
+})
+
+describe('the selected repository', () => {
+  afterEach(() => {
+    useWorkspaceStore.setState({ selectedRepos: {}, projectTerminals: {} })
+  })
+
+  it('is kept per project, saved with the workspace, and cleared by choosing none', () => {
+    const { selectRepo } = useWorkspaceStore.getState()
+    selectRepo('p1', '/code/tpa/mobile')
+    selectRepo('p2', '/code/other/web')
+    expect(workspaceSnapshot(useWorkspaceStore.getState()).selectedRepos).toEqual({
+      p1: '/code/tpa/mobile',
+      p2: '/code/other/web',
+    })
+    selectRepo('p1', null)
+    expect(useWorkspaceStore.getState().selectedRepos).toEqual({ p2: '/code/other/web' })
+  })
+
+  it('restores a saved repo and tab for an adopted project with no conversations', () => {
+    const before = useWorkspaceStore.getState()
+    try {
+      before.hydrate(null, [], [])
+      before.openProject('tpa')
+      before.selectRepo('tpa', '/code/tpa/web')
+      before.selectRepo('closed', '/code/closed/mobile')
+      before.selectRepo('forgotten', '/code/forgotten/api')
+      const saved = WorkspaceSnapshot.parse(workspaceSnapshot(useWorkspaceStore.getState()))
+      const adopted = ['tpa', 'closed']
+
+      before.hydrate(saved, [], [], {}, {}, {}, adopted)
+      const restored = useWorkspaceStore.getState()
+      expect(restored.selectedRepos).toEqual({
+        tpa: '/code/tpa/web',
+        closed: '/code/closed/mobile',
+      })
+      expect(Object.values(restored.panes).flatMap((pane) => pane.tabs)).toEqual(['tpa'])
+
+      before.hydrate(null, [], [], {}, {}, {}, adopted)
+      expect(
+        Object.values(useWorkspaceStore.getState().panes).flatMap((pane) => pane.tabs)
+      ).toEqual([])
+    } finally {
+      useWorkspaceStore.setState(before, true)
+    }
+  })
+
+  it('follows its project to a new folder, with the project’s child shells', () => {
+    const moved = movedRepo('local\u0000/old/tpa', 'local\u0000/new/tpa')
+    expect(moved('/old/tpa/mobile')).toBe('/new/tpa/mobile')
+    expect(moved('/old/tpa')).toBe('/new/tpa')
+    expect(moved('/old/tpa-two/mobile')).toBe('/old/tpa-two/mobile')
+    const inward = movedRepo('local\u0000/repo', 'local\u0000/repo/new')
+    expect(inward('/repo/mobile')).toBe('/repo/new/mobile')
+    expect(inward('/repo/new/mobile')).toBe('/repo/new/mobile')
+    const outward = movedRepo('local\u0000/repo/new', 'local\u0000/repo')
+    expect(outward('/repo/new/mobile')).toBe('/repo/mobile')
+    useWorkspaceStore.setState({
+      selectedRepos: { p1: '/old/tpa/mobile' },
+      projectTerminals: {
+        p1: {
+          collapsed: false,
+          width: 480,
+          shells: [{ id: 's1', repo: '/old/tpa/web' }, { id: 's2' }],
+        },
+      },
+    })
+    useWorkspaceStore.getState().relocateRepos('p1', 'local\u0000/old/tpa', 'local\u0000/new/tpa')
+    const state = useWorkspaceStore.getState()
+    expect(state.selectedRepos).toEqual({ p1: '/new/tpa/mobile' })
+    expect(state.projectTerminals['p1']?.shells).toEqual([
+      { id: 's1', repo: '/new/tpa/web' },
+      { id: 's2' },
+    ])
+  })
+
+  it('follows its project when a slice remembered while it was closed comes back', () => {
+    const slice = relocatedSlice(
+      {
+        selectedRepo: '/old/tpa/mobile',
+        projectTerminal: { width: 480, shells: [{ id: 's1', repo: '/old/tpa/web' }] },
+      },
+      'local\u0000/old/tpa',
+      'local\u0000/new/tpa'
+    )
+    expect(slice.selectedRepo).toBe('/new/tpa/mobile')
+    expect(slice.projectTerminal?.shells).toEqual([{ id: 's1', repo: '/new/tpa/web' }])
+    expect(relocatedSlice({}, 'local\u0000/old/tpa', 'local\u0000/new/tpa')).toEqual({})
+  })
+})
+
+describe('project browser tabs', () => {
+  afterEach(() => {
+    useWorkspaceStore.setState({ browserTabs: {} })
+  })
+
+  it('moves focus right when the focused tab closes, then left, and replaces the last tab', () => {
+    const store = useWorkspaceStore.getState()
+    const a = store.openBrowserTab('p1') ?? ''
+    const b = store.openBrowserTab('p1') ?? ''
+    const c = store.openBrowserTab('p1') ?? ''
+    const tabs = () => useWorkspaceStore.getState().browserTabs['p1']
+    expect(tabs()?.activeId).toBe(c)
+    store.focusBrowserTab('p1', a)
+    store.closeBrowserTab('p1', a)
+    expect(tabs()?.activeId).toBe(b)
+    store.focusBrowserTab('p1', c)
+    store.closeBrowserTab('p1', c)
+    expect(tabs()?.activeId).toBe(b)
+    store.closeBrowserTab('p1', b)
+    const fresh = tabs()?.tabs.map((tab) => tab.id) ?? []
+    expect(fresh).toHaveLength(1)
+    expect(fresh[0]).not.toBe(b)
+    expect(tabs()?.activeId).toBe(fresh[0])
+  })
+
+  it('opens no more than the cap and keeps a reported title', () => {
+    const store = useWorkspaceStore.getState()
+    const opened = Array.from({ length: 13 }, () => store.openBrowserTab('p1'))
+    expect(opened.filter((id) => id !== null)).toHaveLength(12)
+    expect(opened.at(-1)).toBeNull()
+    const first = opened[0] ?? ''
+    store.setBrowserTabTitle('p1', first, 'Dashboard')
+    expect(useWorkspaceStore.getState().browserTabs['p1']?.tabs[0]).toEqual({
+      id: first,
+      title: 'Dashboard',
+    })
   })
 })

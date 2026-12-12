@@ -20,6 +20,7 @@ import {
   detachedAccess,
   detachedWindowOf,
   handOffExpired,
+  raise,
   registerDetachedWindowHandlers,
   type DetachedWindowDeps,
 } from './detached-windows.js'
@@ -42,6 +43,7 @@ import {
   EVENTS_PUSH_CHANNEL,
   EventsPush,
   IPC_CONTRACT,
+  REVEAL_PUSH_CHANNEL,
   SHELL_PRESENCE_CHANNEL,
   ShellPresence,
 } from '../shared/ipc.js'
@@ -61,8 +63,13 @@ import { BrowserIpc } from './browser-ipc.js'
 import { BrowserConsoles } from './browser-console.js'
 import { ConsoleIpc } from './console-ipc.js'
 import { BrowserDownloads } from './browser-downloads.js'
-import { BrowserSettingsStore } from './browser-settings.js'
-import { BROWSER_PARTITION, BrowserSurfaces, isBrowserPage } from './browser-surface.js'
+import { BrowserSettingsStore, containsFolder } from './browser-settings.js'
+import {
+  BROWSER_PARTITION,
+  BrowserSurfaces,
+  isBrowserPage,
+  type BrowserPlace,
+} from './browser-surface.js'
 import { BrowserVault } from './browser-vault.js'
 import { isShellSender, registerShellWindow } from './shell-windows.js'
 import { registerToastWindow, registerToastWindowHandlers } from './toast-windows.js'
@@ -80,6 +87,7 @@ import { applyContentSecurityPolicy, lockDownNavigation } from './security.js'
 import { reapedOrphanedServers, setWorkbenchHostLog, stopWorkbenchHost } from './workbench-host.js'
 import { setCompletionLog } from './completion-client.js'
 import {
+  askEngineTerminalEnv,
   closeAllSurfaces,
   deliverUrl,
   registerWorkbenchHandlers,
@@ -103,10 +111,10 @@ let browserConsoles: BrowserConsoles | null = null
 let consoleIpc: ConsoleIpc | null = null
 let browserDownloads: BrowserDownloads | null = null
 let browserSettings: BrowserSettingsStore | null = null
+let browserRecords: BrowserSurfaces | null = null
 const adoptedProjectIds = new Set<string>()
+const projectFolders = new Map<string, string | null>()
 const engineWindows = new Map<WebContents, EngineWindow>()
-const terminalPlaces = new Map<string, WorkbenchPlace>()
-const terminalEnvironment = new Map<string, WorkbenchTerminalEnv | null>()
 let projectRefresh: Promise<void> | null = null
 let projectRefreshRequested = false
 const projectRefreshPending = (): boolean => projectRefreshRequested
@@ -187,8 +195,37 @@ function refreshProjects(): Promise<void> {
       const answer = IPC_CONTRACT['project:list'].response.parse(
         await activeClient().invoke('project:list', {})
       )
+      const previous = new Map(projectFolders)
+      const moves = answer.projects.flatMap((project) => {
+        const before = previous.get(project.id)
+        return before === undefined ||
+          before === null ||
+          project.folder === undefined ||
+          before === project.folder
+          ? []
+          : [{ projectId: project.id, from: before, to: project.folder }]
+      })
+      const unmoved = new Map<string, string>()
+      for (const move of moves) {
+        const others = answer.projects.flatMap((project) =>
+          project.id === move.projectId || project.folder === undefined ? [] : [project.folder]
+        )
+        const moved = await browserSettings?.relocate(move.from, move.to, (folder) =>
+          others.some((own) => containsFolder(own, folder))
+        )
+        if (moved !== undefined && moved !== null) {
+          mainLog?.warn('browser settings were not moved with their project', { failure: moved })
+          unmoved.set(move.projectId, move.from)
+          continue
+        }
+        browserRecords?.relocate(move.projectId, move.from, move.to)
+      }
       adoptedProjectIds.clear()
-      for (const project of answer.projects) adoptedProjectIds.add(project.id)
+      projectFolders.clear()
+      for (const project of answer.projects) {
+        adoptedProjectIds.add(project.id)
+        projectFolders.set(project.id, unmoved.get(project.id) ?? project.folder ?? null)
+      }
       const workspace = readOpenProjects(desktopClientDirectory(app.getPath('userData'))).workspace
       const webTabIds = new Set((workspace?.webTabs.tabs ?? []).map((tab) => tab.id))
       const failure = await browserSettings?.prune(adoptedProjectIds, webTabIds)
@@ -201,28 +238,34 @@ function refreshProjects(): Promise<void> {
   return projectRefresh
 }
 
-async function environmentFor(
-  place: WorkbenchPlace,
-  ensure: boolean
-): Promise<WorkbenchTerminalEnv | null> {
-  terminalPlaces.set(placeKey(place), place)
-  const value = IPC_CONTRACT['workbench:terminalEnvFor'].response.parse(
-    await activeClient().invoke('workbench:terminalEnvFor', { place, ensure })
+async function browserPlace(projectId: string): Promise<BrowserPlace> {
+  if (!projectFolders.has(projectId)) await refreshProjects()
+  const own = projectFolders.get(projectId)
+  if (own === undefined) throw new Error('This window may not open a browser for that project')
+  const others = [...projectFolders].flatMap(([id, folder]) =>
+    id === projectId || folder === null ? [] : [folder]
   )
-  terminalEnvironment.set(placeKey(place), value)
-  return value
+  return { folder: own, others }
 }
 
-async function refreshTerminalEnv(): Promise<void> {
-  await Promise.all([...terminalPlaces.values()].map((place) => environmentFor(place, false)))
+function terminalEnvAt(
+  place: WorkbenchPlace,
+  cwds: readonly (string | null)[],
+  deadline: number
+): Promise<readonly (readonly WorkbenchTerminalEnv[])[]> {
+  const client = activeClient()
+  return askEngineTerminalEnv(
+    (channel, request, timeoutMs) => client.invoke(channel, request, undefined, timeoutMs),
+    place,
+    cwds,
+    deadline
+  )
 }
 
 async function resolvePlace(projectId: string): Promise<WorkbenchPlace> {
-  const place = IPC_CONTRACT['workbench:target'].response.parse(
+  return IPC_CONTRACT['workbench:target'].response.parse(
     await activeClient().invoke('workbench:target', { projectId })
   )
-  terminalPlaces.set(placeKey(place), place)
-  return place
 }
 
 function connectWindow(window: BrowserWindow, role: WindowRole): EngineWindow {
@@ -684,7 +727,14 @@ void app.whenReady().then(async () => {
     resolve: async (request) =>
       (await activeClient().invoke(DRIVE_RESOLVE_CHANNEL, request)) as DriveResolveResult,
   })
-  registerIpcHandlers(clientFor)
+  registerIpcHandlers(clientFor, (room) => {
+    const detached = detachedWindowOf(room.projectId)
+    const owner = detached !== null && !detached.isDestroyed() ? detached : mainWindow
+    if (owner === null || owner.isDestroyed()) return false
+    raise(owner)
+    owner.webContents.send(REVEAL_PUSH_CHANNEL, room)
+    return true
+  })
   ipcMain.on(SHELL_PRESENCE_CHANNEL, (event, raw: unknown) => {
     if (!isShellSender(event)) return
     const entry = engineWindows.get(event.sender)
@@ -710,10 +760,7 @@ void app.whenReady().then(async () => {
   registerWorkbenchHandlers(devServerUrl, resolvePlace, async (projectId) => {
     await activeClient().invoke('workbench:projectOpened', { projectId })
   })
-  setWorkbenchTerminalEnvSource({
-    current: (place) => terminalEnvironment.get(placeKey(place)) ?? null,
-    ensure: (place) => environmentFor(place, true),
-  })
+  setWorkbenchTerminalEnvSource({ at: terminalEnvAt })
   setWorkbenchReviewSource({
     reviewFile: (owner, request) => invokeReview(owner, 'git:reviewFile', request),
     comment: (owner, request) => invokeReview(owner, 'git:comment', request),
@@ -805,6 +852,7 @@ void app.whenReady().then(async () => {
   browserConsoles = consoles
   const browserSurfaces = new BrowserSurfaces({
     settings,
+    place: browserPlace,
     vault: new BrowserVault(userData),
     preloadPath: join(__dirname, '../preload/browser.js'),
     devtoolsPreloadPath: join(__dirname, '../preload/devtools.js'),
@@ -826,6 +874,7 @@ void app.whenReady().then(async () => {
       },
     },
   })
+  browserRecords = browserSurfaces
   const downloads = new BrowserDownloads({
     session: session.fromPartition(BROWSER_PARTITION),
     ownerOf: (contents) => browserSurfaces.ownerOf(contents),
@@ -886,7 +935,7 @@ void app.whenReady().then(async () => {
             (entry.role.kind === 'detached' && entry.role.projectId === role.projectId))
       )?.window ?? null,
     consoles: () => browserConsoles,
-    refreshTerminalEnv,
+    focusedTab: (projectId) => browserSurfaces.focusedTab(projectId),
   })
 
   /*

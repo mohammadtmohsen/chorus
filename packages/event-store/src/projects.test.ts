@@ -1268,3 +1268,82 @@ describe('dev ports', () => {
     expect(store.nextFreePort(32_000)).toBe(32_001)
   })
 })
+
+describe('a worktree set up from its main checkout', () => {
+  const main = { host: LOCAL_HOST, key: '/code/web', root: '/code/web' }
+  const worktree = { host: LOCAL_HOST, key: '/code/web/.wt/x', root: '/code/web/.wt/x' }
+
+  it('copies the main checkout’s settings once, with its own Traffic and dev ports', () => {
+    const store = sensitive()
+    const web = add(store, '/code/web')
+    store.setTrafficConfig(web.id, {
+      trafficOrigin: 'http://127.0.0.1:8080',
+      trafficPort: 30_140,
+      trafficEnvVar: 'API_URL',
+    })
+    store.setDevPort(web.id, 32_000)
+    expect(store.worktreeSetup(worktree)?.seededAt).toBeNull()
+
+    expect(store.seedWorktree(main, worktree, 1_000, 32_000)).toBe(true)
+    const seeded = store.folderSettings(worktree)
+    expect(seeded.trafficOrigin).toBe('http://127.0.0.1:8080')
+    expect(seeded.trafficEnvVar).toBe('API_URL')
+    expect(seeded.trafficPort).toBe(30_141)
+    expect(seeded.devPort).toBe(32_001)
+    expect(store.worktreeSetup(worktree)?.seededAt).toBe(1_000)
+
+    store.setFolderDevPort(worktree, 32_005)
+    expect(store.seedWorktree(main, worktree, 2_000, 32_000)).toBe(false)
+    expect(store.folderSettings(worktree).devPort).toBe(32_005)
+  })
+
+  it('keeps settings the worktree already has', () => {
+    const store = sensitive()
+    const web = add(store, '/code/web')
+    store.setTrafficConfig(web.id, { trafficOrigin: 'http://127.0.0.1:8080', trafficPort: 30_140 })
+    store.setFolderTrafficConfig(worktree, { trafficOrigin: 'http://127.0.0.1:9090' })
+    store.seedWorktree(main, worktree, 1_000, 32_000)
+    expect(store.folderSettings(worktree).trafficOrigin).toBe('http://127.0.0.1:9090')
+  })
+
+  it('moves a nested worktree’s settings and setup with its project, and forgets them with it', () => {
+    const store = sensitive()
+    const web = add(store, '/code/web')
+    store.seedWorktree(main, worktree, 1_000, 32_000)
+    store.setFolderRunCommands(worktree, {
+      version: 1,
+      defaultId: 'dev',
+      commands: [{ id: 'dev', label: 'dev', command: 'npm run dev' }],
+    })
+    store.relocate(web.id, {
+      root: '/moved/web',
+      canonicalRoot: '/moved/web',
+      workspaceFile: null,
+    })
+    const moved = { host: LOCAL_HOST, key: '/moved/web/.wt/x' }
+    expect(store.folderSettings(moved).runCommands).not.toBeNull()
+    expect(store.folderSettings(moved).devPort).toBe(32_000)
+    expect(store.worktreeSetup(moved)?.seededAt).toBe(1_000)
+    expect(store.worktreeSetup(worktree)?.seededAt).toBeNull()
+    store.remove(web.id)
+    expect(store.folderSettings(moved).devPort).toBeNull()
+    expect(store.worktreeSetup(moved)?.seededAt).toBeNull()
+  })
+
+  it('leaves a worktree inside another project where it is', () => {
+    const store = sensitive()
+    const code = add(store, '/code')
+    add(store, '/code/web')
+    store.seedWorktree(main, worktree, 1_000, 32_000)
+    store.remove(code.id)
+    expect(store.folderSettings(worktree).devPort).toBe(32_000)
+    expect(store.worktreeSetup(worktree)?.seededAt).toBe(1_000)
+  })
+
+  it('starts the install once', () => {
+    const store = sensitive()
+    expect(store.startWorktreeInstall(worktree, 1_000)).toBe(true)
+    expect(store.startWorktreeInstall(worktree, 2_000)).toBe(false)
+    expect(store.worktreeSetup(worktree)?.installStartedAt).toBe(1_000)
+  })
+})

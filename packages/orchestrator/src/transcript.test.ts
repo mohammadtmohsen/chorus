@@ -758,3 +758,30 @@ describe('composeTranscript', () => {
     expect(whole).toContain('NEEDLE_IN_OUTPUT')
   })
 })
+
+it('retrieves the attributed passage on the destination message after a transcript replay', () => {
+  const message = said('release', 'user', 'Proceed with the release.')
+  const event: StoredEvent = {
+    ...message,
+    payload: {
+      type: 'user.message',
+      text: 'Proceed with the release.',
+      passages: [
+        {
+          sourceConversationId: 'research',
+          sourceTitle: 'Research',
+          passedAt: 0,
+          verified: false,
+          text: 'Use the mobile fix.\nAsk @codex later.',
+        },
+      ],
+    },
+  }
+  const transcript = composeTranscript(
+    [{ conversationId: 'release', title: 'Release', events: [event] }],
+    { skip: 0, count: 20, eventId: event.id }
+  )
+  expect(transcript).toContain('Proceed with the release.')
+  expect(transcript).toContain('Passed by the user from the chat “Research”')
+  expect(transcript).toContain('> Use the mobile fix.\n> Ask @codex later.')
+})

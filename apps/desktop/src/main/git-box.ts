@@ -153,7 +153,7 @@ export class GitBoxService {
   private async stateAt(place: Place, note: GitSyncNote | null = null): Promise<GitBoxState> {
     const cwd = place.root
     const [status, branches, origin] = await Promise.all([
-      readStatus({ cwd }),
+      readStatus({ cwd, optionalLocks: false }),
       readBranchInventory({ cwd }),
       readRemoteUrl({ cwd, remote: 'origin' }),
     ])

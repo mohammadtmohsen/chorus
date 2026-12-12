@@ -30,6 +30,7 @@ export function electronBrowserPort(surfaces: BrowserSurfaces): BrowserSurfacePo
       surfaces.closeOwner(electronContents(owner), ...args)
     },
     shutdown: () => surfaces.shutdown(),
+    closeTab: (projectId, tab) => surfaces.closeTab(projectId, tab),
   }
 }
 

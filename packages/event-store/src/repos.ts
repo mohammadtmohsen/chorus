@@ -8,6 +8,15 @@ export interface RepoFolder {
 
 export type RepoPortRole = 'traffic' | 'dev'
 
+export interface WorktreeSetup {
+  readonly seededAt: number | null
+  readonly filesCopiedAt: number | null
+  readonly installStartedAt: number | null
+  readonly installExit: number | null
+}
+
+export type WorktreeStep = 'seeded_at' | 'files_copied_at' | 'install_started_at'
+
 export interface RepoTrafficSettings {
   readonly origin: string | null
   readonly access: 'loopback' | 'lan'
@@ -152,11 +161,16 @@ export class RepoSettingsStore {
   }
 
   keysOn(host: string): string[] {
+    const setup = this.setupReady()
+      ? `UNION
+         SELECT canonical_key FROM repo_setup WHERE host = @host`
+      : ''
     const rows = this.db
       .prepare(
         `SELECT canonical_key FROM repos WHERE host = @host
          UNION
-         SELECT canonical_key FROM repo_ports WHERE host = @host`
+         SELECT canonical_key FROM repo_ports WHERE host = @host
+         ${setup}`
       )
       .all({ host }) as { canonical_key: string }[]
     return rows.map((row) => row.canonical_key)
@@ -175,6 +189,14 @@ export class RepoSettingsStore {
   }
 
   move(host: string, fromKey: string, to: { readonly key: string; readonly root: string }): void {
+    if (fromKey !== to.key && this.setupReady()) {
+      this.db
+        .prepare(
+          `UPDATE OR IGNORE repo_setup SET canonical_key = @toKey
+            WHERE host = @host AND canonical_key = @fromKey`
+        )
+        .run({ host, fromKey, toKey: to.key })
+    }
     if (fromKey !== to.key) {
       if (!this.holdsSettings(host, fromKey)) return
       if (this.holdsSettings(host, to.key)) throw new FolderSettingsConflictError(to.root)
@@ -207,7 +229,73 @@ export class RepoSettingsStore {
       .run({ host, fromKey, toKey: to.key, root: to.root })
   }
 
+  setupReady(): boolean {
+    const found = this.db
+      .prepare(
+        `SELECT COUNT(*) AS tables FROM sqlite_master WHERE type = 'table' AND name = 'repo_setup'`
+      )
+      .get() as { tables: number }
+    return found.tables === 1
+  }
+
+  setupOf(host: string, key: string): WorktreeSetup {
+    const row = this.db
+      .prepare(
+        `SELECT seeded_at, files_copied_at, install_started_at, install_exit
+           FROM repo_setup WHERE host = @host AND canonical_key = @key`
+      )
+      .get({ host, key }) as
+      | {
+          seeded_at: number | null
+          files_copied_at: number | null
+          install_started_at: number | null
+          install_exit: number | null
+        }
+      | undefined
+    return {
+      seededAt: row?.seeded_at ?? null,
+      filesCopiedAt: row?.files_copied_at ?? null,
+      installStartedAt: row?.install_started_at ?? null,
+      installExit: row?.install_exit ?? null,
+    }
+  }
+
+  markSetup(host: string, key: string, step: WorktreeStep, now: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO repo_setup (host, canonical_key, ${step}) VALUES (@host, @key, @now)
+         ON CONFLICT (host, canonical_key) DO UPDATE SET ${step} = excluded.${step}`
+      )
+      .run({ host, key, now })
+  }
+
+  seed(host: string, fromKey: string, to: { readonly key: string; readonly root: string }): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO repos (host, canonical_key, canonical_root, traffic_origin,
+                                      traffic_access, traffic_env_var, run_commands)
+         SELECT host, @toKey, @root, traffic_origin, traffic_access, traffic_env_var, run_commands
+           FROM repos
+          WHERE host = @host AND canonical_key = @fromKey`
+      )
+      .run({ host, fromKey, toKey: to.key, root: to.root })
+  }
+
+  portOf(host: string, key: string, role: RepoPortRole): number | null {
+    const row = this.db
+      .prepare(
+        `SELECT port FROM repo_ports WHERE host = @host AND canonical_key = @key AND role = @role`
+      )
+      .get({ host, key, role }) as { port: number } | undefined
+    return row?.port ?? null
+  }
+
   forget(host: string, key: string): void {
+    if (this.setupReady()) {
+      this.db
+        .prepare(`DELETE FROM repo_setup WHERE host = @host AND canonical_key = @key`)
+        .run({ host, key })
+    }
     this.db
       .prepare(`DELETE FROM repo_ports WHERE host = @host AND canonical_key = @key`)
       .run({ host, key })

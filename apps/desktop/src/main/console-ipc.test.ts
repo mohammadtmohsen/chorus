@@ -80,6 +80,7 @@ async function subscribed(shell: FakeShell): Promise<string> {
 const state = (): ConsoleServiceEvent => ({
   kind: 'state',
   projectId: PROJECT,
+  tab: null,
   sources: [],
   dropped: 0,
 })
@@ -118,7 +119,7 @@ describe('Console IPC delivery', () => {
     emit(state())
     expect(sentKinds(shell)).toEqual(['state'])
     await invoke('console:snapshot', shell, { subscriptionId })
-    emit({ kind: 'cleared', projectId: PROJECT, epoch: 9 })
+    emit({ kind: 'cleared', projectId: PROJECT, tab: null, epoch: 9 })
     expect(sentKinds(shell)).toEqual(['state'])
     await invoke('console:ack', shell, { subscriptionId })
     expect(sentKinds(shell)).toEqual(['state', 'cleared'])

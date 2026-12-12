@@ -66,6 +66,8 @@ import {
   WORKBENCH_STORAGE_FLUSH_RESULT_CHANNEL,
   WORKBENCH_STORAGE_READ_CHANNEL,
   WORKBENCH_STORAGE_WRITE_CHANNEL,
+  TERMINAL_ENV_CWDS_MAX,
+  TERMINAL_ENV_DEADLINE_MS,
   WORKBENCH_TERMINAL_ENV_CHANNEL,
   WORKBENCH_URL_CHANNEL,
   WORKBENCH_USER_SETTINGS_READ_CHANNEL,
@@ -178,6 +180,8 @@ import { readWorkbenchUserSettings, writeWorkbenchUserSettings } from './workben
 export const WORKBENCH_PARTITION = 'chorus-workbench'
 
 import { approveProjectRoot, type WorkbenchPlace } from './project-root.js'
+import { z } from 'zod'
+import { IPC_CONTRACT } from '../shared/ipc.js'
 export { approveProjectRoot, type WorkbenchPlace } from './project-root.js'
 
 interface Surface {
@@ -1861,7 +1865,11 @@ export function publishWorkbenchReview(owner: WebContents, state: GitReviewEnvel
   if (place === null) return
   for (const surface of byId.values()) {
     if (surface.owner !== owner || surface.projectId !== state.projectId) continue
-    if ((reviewPlaces.get(surface.id) ?? '') !== place) continue
+    if ((reviewPlaces.get(surface.id) ?? '') !== place) {
+      if (state.review === null) continue
+      if (place === '') reviewPlaces.delete(surface.id)
+      else reviewPlaces.set(surface.id, place)
+    }
     const contents = liveContents(surface)
     contents?.send(WORKBENCH_REVIEW_CHANGED_CHANNEL, {
       revision: state.revision,
@@ -1887,8 +1895,11 @@ export function setDetachedAccessPredicate(
 }
 
 export interface WorkbenchTerminalEnvSource {
-  readonly current: (place: WorkbenchPlace) => WorkbenchTerminalEnv | null
-  readonly ensure: (place: WorkbenchPlace) => Promise<WorkbenchTerminalEnv | null>
+  readonly at: (
+    place: WorkbenchPlace,
+    cwds: readonly (string | null)[],
+    deadline: number
+  ) => Promise<readonly (readonly WorkbenchTerminalEnv[])[]>
 }
 
 let terminalEnvSource: WorkbenchTerminalEnvSource | null = null
@@ -1897,20 +1908,56 @@ export function setWorkbenchTerminalEnvSource(source: WorkbenchTerminalEnvSource
   terminalEnvSource = source
 }
 
-function terminalEnvForSurface(surface: Surface): WorkbenchTerminalEnv | null {
-  return terminalEnvSource?.current({ host: surface.host, root: surface.projectRoot }) ?? null
+const LegacyTerminalEnv = z.object({ name: z.string(), value: z.string() }).nullable()
+
+const timeLeft = (deadline: number): number => {
+  const left = deadline - Date.now()
+  if (left <= 0) throw new Error('terminal-env-expired')
+  return left
 }
 
-async function ensuredTerminalEnvForSurface(
-  surface: Surface
-): Promise<WorkbenchTerminalEnv | null> {
-  const source = terminalEnvSource
-  if (source === null) return null
+export async function askEngineTerminalEnv(
+  invoke: (channel: string, request: unknown, timeoutMs: number) => Promise<unknown>,
+  place: WorkbenchPlace,
+  cwds: readonly (string | null)[],
+  deadline: number
+): Promise<readonly (readonly WorkbenchTerminalEnv[])[]> {
+  let answer: unknown
   try {
-    return await source.ensure({ host: surface.host, root: surface.projectRoot })
-  } catch {
-    return null
+    answer = await invoke('workbench:terminalEnvAt', { place, cwds: [...cwds] }, timeLeft(deadline))
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== 'channel-refused') throw error
+    const legacy = LegacyTerminalEnv.parse(
+      await invoke('workbench:terminalEnvFor', { place, ensure: true }, timeLeft(deadline))
+    )
+    return cwds.map(() => (legacy === null ? [] : [legacy]))
   }
+  return IPC_CONTRACT['workbench:terminalEnvAt'].response.parse(answer)
+}
+
+function terminalRequest(
+  value: unknown
+): { readonly cwds: readonly (string | null)[]; readonly deadline: number } | null {
+  if (typeof value !== 'object' || value === null) return null
+  const { cwds, deadline } = value as { cwds?: unknown; deadline?: unknown }
+  if (!Array.isArray(cwds) || cwds.length > TERMINAL_ENV_CWDS_MAX) return null
+  if (typeof deadline !== 'number' || !Number.isFinite(deadline)) return null
+  const folders: (string | null)[] = []
+  for (const cwd of cwds as readonly unknown[]) {
+    if (cwd !== null && (typeof cwd !== 'string' || cwd === '')) return null
+    folders.push(cwd)
+  }
+  return { cwds: folders, deadline: Math.min(deadline, Date.now() + TERMINAL_ENV_DEADLINE_MS) }
+}
+
+function terminalEnvForSurface(
+  surface: Surface,
+  cwds: readonly (string | null)[],
+  deadline: number
+): Promise<readonly (readonly WorkbenchTerminalEnv[])[]> {
+  const source = terminalEnvSource
+  if (source === null) return Promise.reject(new Error('terminal environment unavailable'))
+  return source.at({ host: surface.host, root: surface.projectRoot }, cwds, deadline)
 }
 
 export function hasWorkbenchSurface(place: WorkbenchPlace): boolean {
@@ -1918,13 +1965,6 @@ export function hasWorkbenchSurface(place: WorkbenchPlace): boolean {
     if (surface.host === place.host && surface.projectRoot === place.root) return true
   }
   return false
-}
-
-export function refreshWorkbenchTerminalEnv(): void {
-  for (const surface of byId.values()) {
-    if (surface.view.webContents.isDestroyed()) continue
-    surface.view.webContents.send(WORKBENCH_TERMINAL_ENV_CHANNEL, terminalEnvForSurface(surface))
-  }
 }
 
 function fromMainFrame(event: Pick<IpcMainInvokeEvent, 'sender' | 'senderFrame'>): boolean {
@@ -2238,10 +2278,12 @@ export function registerWorkbenchHandlers(
     return windowHasFocus(surface)
   })
 
-  ipcMain.handle(WORKBENCH_TERMINAL_ENV_CHANNEL, (event) => {
+  ipcMain.handle(WORKBENCH_TERMINAL_ENV_CHANNEL, (event, value: unknown) => {
     const surface = byContents.get(event.sender)
     if (surface === undefined || !fromMainFrame(event)) throw new Error('unknown workbench surface')
-    return ensuredTerminalEnvForSurface(surface)
+    const request = terminalRequest(value)
+    if (request === null) throw new Error('malformed terminal folders')
+    return terminalEnvForSurface(surface, request.cwds, request.deadline)
   })
 
   /*

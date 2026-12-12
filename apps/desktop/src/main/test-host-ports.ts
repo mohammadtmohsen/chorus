@@ -5,7 +5,6 @@ export function testHostPorts(userDataPath: string): HostPorts {
     userDataPath,
     editor: {
       hasSurface: () => false,
-      refreshTerminalEnv: () => undefined,
       reopenProject: () => undefined,
       askDiff: () => Promise.resolve({ requestId: 'test', ok: false }),
       openReviewDiff: () => Promise.resolve({ requestId: 'test', ok: false, failure: 'no-editor' }),

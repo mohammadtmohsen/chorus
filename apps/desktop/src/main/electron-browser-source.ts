@@ -5,6 +5,7 @@ import { electronShellClient } from './electron-shell-client.js'
 interface ElectronBrowserSourceInput {
   readonly browserId: string
   readonly projectId: string
+  readonly tab: string | null
   readonly owner: WebContents
   readonly contents: WebContents
 }
@@ -13,12 +14,19 @@ const sources = new WeakMap<WebContents, BrowserSource>()
 
 export function electronBrowserSource(input: ElectronBrowserSourceInput): BrowserSource {
   const previous = sources.get(input.contents)
-  if (previous?.id === input.browserId && previous.projectId === input.projectId) return previous
+  if (
+    previous?.id === input.browserId &&
+    previous.projectId === input.projectId &&
+    (previous.tab ?? null) === input.tab
+  ) {
+    return previous
+  }
   const { contents } = input
   const debuggee = contents.debugger
   const source: BrowserSource = {
     id: input.browserId,
     projectId: input.projectId,
+    tab: input.tab,
     owner: electronShellClient(input.owner),
     transport: {
       attach: (version) => {

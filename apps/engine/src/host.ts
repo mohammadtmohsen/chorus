@@ -152,10 +152,6 @@ export class EngineHost implements IpcHost {
           this.registry.clients().some((peer) => peer.projectIds.has(project.id))
         )
       },
-      refreshTerminalEnv: () => {
-        for (const peer of this.desktopPeers())
-          void peer.requestHost('editor.refreshTerminalEnv', {}).catch(() => undefined)
-      },
       reopenProject: (place) => {
         for (const peer of this.desktopPeers(place))
           void peer.requestHost('editor.reopenProject', { place }).catch(() => undefined)
@@ -506,7 +502,10 @@ export class EngineHost implements IpcHost {
     const peer = this.registry.context.getStore()
     const client = peer?.client
     return {
-      capabilities: client?.kind === 'desktop' ? DESKTOP_CAPABILITIES : EXTENSION_CAPABILITIES,
+      capabilities: {
+        ...(client?.kind === 'desktop' ? DESKTOP_CAPABILITIES : EXTENSION_CAPABILITIES),
+        passages: true,
+      },
       appVersion: peer?.hello.appVersion ?? ENGINE_VERSION,
       electronVersion: client?.kind === 'desktop' ? client.electronVersion : '',
       chromeVersion: client?.kind === 'desktop' ? client.chromeVersion : '',

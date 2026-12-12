@@ -22,6 +22,9 @@ const SUBSCRIPTIONS_PER_DOCUMENT = 16
 
 const bytesOf = (push: ConsolePush): number => Buffer.byteLength(JSON.stringify(push), 'utf8')
 
+const unitOf = (projectId: string, tab: string | null): string =>
+  tab === null ? projectId : `${projectId}\u0000${tab}`
+
 interface Deps {
   readonly consoles: BrowserConsoles
   readonly isAdopted: (projectId: string) => boolean
@@ -36,6 +39,7 @@ interface Subscription {
   readonly id: string
   readonly webContents: ShellClient
   readonly projectId: string
+  readonly tab: string | null
   pending: ConsolePush[]
   pendingBytes: number
   outstanding: boolean
@@ -56,7 +60,7 @@ export class ConsoleIpc {
     this.deps = deps
     const contract = CONSOLE_CONTRACT
     this.handle('console:subscribe', contract['console:subscribe'], (event, request, role) =>
-      this.subscribe(event, role, request.projectId)
+      this.subscribe(event, role, request.projectId, request.tab ?? null)
     )
     this.handle('console:unsubscribe', contract['console:unsubscribe'], (event, request) =>
       this.unsubscribe(event, request.subscriptionId)
@@ -71,6 +75,7 @@ export class ConsoleIpc {
       this.authorize(role, request.projectId)
       const launch = this.deps.consoles.evaluate({
         projectId: request.projectId,
+        tab: request.tab ?? null,
         browserId: request.browserId,
         owner: event.sender,
         expression: request.expression,
@@ -81,11 +86,11 @@ export class ConsoleIpc {
     })
     this.handle('console:expand', contract['console:expand'], (_event, request, role) => {
       this.authorize(role, request.projectId)
-      return this.deps.consoles.expand(request.projectId, request.handle)
+      return this.deps.consoles.expand(request.projectId, request.handle, request.tab ?? null)
     })
     this.handle('console:clear', contract['console:clear'], (_event, request, role) => {
       this.authorize(role, request.projectId)
-      this.deps.consoles.clear(request.projectId)
+      this.deps.consoles.clear(request.projectId, request.tab ?? null)
       return { ok: true as const }
     })
     this.stop = deps.consoles.subscribe((event) => {
@@ -143,27 +148,30 @@ export class ConsoleIpc {
   private subscribe(
     event: ShellRequest,
     role: ShellRole,
-    projectId: string
+    projectId: string,
+    tab: string | null
   ): ConsoleResponse<'console:subscribe'> {
     this.authorize(role, projectId)
     const document = event.sender.id
+    const unit = unitOf(projectId, tab)
     const projects = this.byDocument.get(document) ?? new Map<string, string>()
-    const previous = projects.get(projectId)
+    const previous = projects.get(unit)
     if (previous === undefined && projects.size >= SUBSCRIPTIONS_PER_DOCUMENT) {
       throw new Error('Too many consoles are open in this window')
     }
     if (previous !== undefined) this.subscriptions.delete(previous)
-    const snapshot = this.deps.consoles.snapshot(projectId)
+    const snapshot = this.deps.consoles.snapshot(projectId, tab)
     const id = randomUUID()
     this.subscriptions.set(id, {
       id,
       webContents: event.sender,
       projectId,
+      tab,
       pending: [],
       pendingBytes: 0,
       outstanding: true,
     })
-    projects.set(projectId, id)
+    projects.set(unit, id)
     this.byDocument.set(document, projects)
     return { subscriptionId: id, snapshot }
   }
@@ -194,7 +202,7 @@ export class ConsoleIpc {
     if (subscription === null) throw new Error('That console subscription is not open')
     this.authorize(role, subscription.projectId)
     subscription.outstanding = true
-    const snapshot = this.deps.consoles.snapshot(subscription.projectId)
+    const snapshot = this.deps.consoles.snapshot(subscription.projectId, subscription.tab)
     subscription.pending = []
     subscription.pendingBytes = 0
     return { snapshot }
@@ -202,7 +210,7 @@ export class ConsoleIpc {
 
   private deliver(event: ConsoleServiceEvent): void {
     for (const subscription of [...this.subscriptions.values()]) {
-      if (subscription.projectId !== event.projectId) continue
+      if (subscription.projectId !== event.projectId || subscription.tab !== event.tab) continue
       this.enqueue(subscription, this.toPush(event, subscription))
     }
   }
@@ -278,9 +286,8 @@ export class ConsoleIpc {
     this.subscriptions.delete(subscription.id)
     const document = subscription.webContents.id
     const projects = this.byDocument.get(document)
-    if (projects?.get(subscription.projectId) === subscription.id) {
-      projects.delete(subscription.projectId)
-    }
+    const unit = unitOf(subscription.projectId, subscription.tab)
+    if (projects?.get(unit) === subscription.id) projects.delete(unit)
     if (projects?.size === 0) this.byDocument.delete(document)
   }
 

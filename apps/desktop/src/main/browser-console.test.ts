@@ -150,6 +150,7 @@ async function setup(): Promise<{
     electronBrowserSource({
       browserId: 'browser-1',
       projectId: PROJECT,
+      tab: null,
       owner,
       contents: asContents(contents),
     })
@@ -238,6 +239,43 @@ describe('BrowserConsoles capture', () => {
     expect(snapshot.entries).toHaveLength(CONSOLE_PAGE_RATE)
     expect(snapshot.dropped).toBe(10)
   })
+
+  it('keeps one tab’s page apart from the project’s own', async () => {
+    const { consoles, contents, owner, events } = await setup()
+    const child = new FakeContents()
+    consoles.mount(
+      electronBrowserSource({
+        browserId: 'browser-2',
+        projectId: PROJECT,
+        tab: 'mobile',
+        owner,
+        contents: asContents(child),
+      })
+    )
+    await drain()
+    context(child, 2, ROOT_FRAME)
+    await drain()
+    log(contents, 'own page', 1_000)
+    log(child, 'child page', 1_001)
+    expect(consoles.snapshot(PROJECT).entries.map((entry) => entry.text)).toEqual(['own page'])
+    expect(consoles.snapshot(PROJECT, 'mobile').entries.map((entry) => entry.text)).toEqual([
+      'child page',
+    ])
+    expect(consoles.snapshot(PROJECT).sources.map((source) => source.browserId)).toEqual([
+      'browser-1',
+    ])
+    expect(consoles.page(PROJECT, 'mobile')?.state).toBe('ready')
+    consoles.clear(PROJECT, 'mobile')
+    expect(consoles.snapshot(PROJECT, 'mobile').entries).toEqual([])
+    expect(consoles.snapshot(PROJECT).entries).toHaveLength(1)
+    events.length = 0
+    consoles.dispose(PROJECT)
+    expect(events.filter((event) => event.kind === 'cleared').map((event) => event.tab)).toEqual([
+      null,
+      'mobile',
+    ])
+    expect(consoles.snapshot(PROJECT, 'mobile').entries).toEqual([])
+  })
 })
 
 describe('BrowserConsoles evaluation', () => {
@@ -252,6 +290,7 @@ describe('BrowserConsoles evaluation', () => {
       electronBrowserSource({
         browserId: 'browser-1',
         projectId: PROJECT,
+        tab: null,
         owner,
         contents: asContents(contents),
       })
@@ -362,6 +401,7 @@ describe('BrowserConsoles evaluation', () => {
       electronBrowserSource({
         browserId: 'browser-2',
         projectId: PROJECT,
+        tab: null,
         owner: detachedOwner,
         contents: asContents(detached),
       })
@@ -426,6 +466,7 @@ describe('BrowserConsoles lifecycle', () => {
       electronBrowserSource({
         browserId: 'browser-3',
         projectId: PROJECT,
+        tab: null,
         owner,
         contents: asContents(next),
       })
@@ -585,6 +626,7 @@ describe('BrowserConsoles protocol requests', () => {
       electronBrowserSource({
         browserId: 'browser-1',
         projectId: PROJECT,
+        tab: null,
         owner,
         contents: asContents(contents),
       })

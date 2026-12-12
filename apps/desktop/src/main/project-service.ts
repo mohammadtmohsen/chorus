@@ -15,6 +15,7 @@ import {
   type TrafficConfigInput,
   type TrafficLegacyImport,
   UnresolvedLegacyTrafficError,
+  type WorktreeSetup,
 } from '@chorus/event-store'
 import { remoteProjectRoot } from '@chorus/workspace'
 import { DEFAULT_DEV_PORT, DEFAULT_TRAFFIC_PORT } from '../shared/ipc.js'
@@ -411,6 +412,22 @@ export class ProjectService {
 
   suggestDevPort(): number | null {
     return this.projects.nextFreePort(DEFAULT_DEV_PORT)
+  }
+
+  worktreeSetup(folder: Pick<RepoFolder, 'host' | 'key'>): WorktreeSetup | null {
+    return this.projects.worktreeSetup(folder)
+  }
+
+  seedWorktree(main: RepoFolder, worktree: RepoFolder): boolean {
+    return this.projects.seedWorktree(main, worktree, Date.now(), DEFAULT_DEV_PORT)
+  }
+
+  markWorktreeFiles(worktree: Pick<RepoFolder, 'host' | 'key'>): void {
+    this.projects.markWorktreeFiles(worktree, Date.now())
+  }
+
+  startWorktreeInstall(worktree: Pick<RepoFolder, 'host' | 'key'>): boolean {
+    return this.projects.startWorktreeInstall(worktree, Date.now())
   }
 
   setFolderTrafficConfig(folder: RepoFolder, input: TrafficConfigInput): FolderSettings {

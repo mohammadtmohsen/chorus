@@ -67,6 +67,8 @@ export function GitPanel(props: {
   readonly projectId: string
   readonly repo?: string
   readonly collapsed: boolean
+  readonly canChooseRepo?: boolean
+  readonly overviewRevision?: number
   readonly tab: 'requests' | 'branches' | undefined
   readonly onTab: (tab: 'requests' | 'branches') => void
   readonly onOpenProject: (projectId: string) => void
@@ -102,7 +104,7 @@ export function GitPanel(props: {
   const pending = useRef(false)
   const gitlab = state?.provider.kind === 'gitlab'
   const connected = state?.provider.kind === 'gitlab' && state.provider.connected
-  const defaultTab = connected ? 'requests' : 'branches'
+  const defaultTab = connected && props.canChooseRepo !== true ? 'requests' : 'branches'
   const tab = gitlab ? (props.tab ?? defaultTab) : 'branches'
 
   useEffect(() => {
@@ -266,7 +268,7 @@ export function GitPanel(props: {
     return () => {
       if (request.current === current) request.current++
     }
-  }, [scope, props.collapsed, revision])
+  }, [scope, props.collapsed, revision, props.overviewRevision])
 
   useEffect(() => {
     if (props.collapsed || !gitlab) return undefined
@@ -368,9 +370,14 @@ export function GitPanel(props: {
   }
 
   if (!state.available) {
+    const reason = failure ?? state.failure ?? 'not-a-repository'
+    const message =
+      reason === 'repo-required' && props.canChooseRepo === true
+        ? 'git.chooseRepository'
+        : gitFailureKey(reason)
     return (
       <div className="git-panel git-empty">
-        <p className="muted">{t(gitFailureKey(failure ?? state.failure ?? 'not-a-repository'))}</p>
+        <p className="muted">{t(message)}</p>
         {state.error !== null && <pre className="git-error">{state.error}</pre>}
         <button
           type="button"

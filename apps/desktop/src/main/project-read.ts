@@ -27,8 +27,27 @@ export const FIELD_BYTES = 256
 
 export const PROJECT_GONE = 'This conversation’s project is no longer a local project in Chorus.'
 
+export interface ReadSource {
+  readonly projectId: string
+  readonly repo: string | undefined
+}
+
+export interface ReadUnit {
+  readonly repo: string | undefined
+  readonly name: string
+  readonly root: string
+  readonly source?: ReadSource
+}
+
+export interface ReadPlace {
+  readonly repo: string | undefined
+  readonly name: string | null
+  readonly source?: ReadSource
+}
+
 export interface ProjectReadDeps {
   readonly local: (projectId: string) => boolean
+  readonly units?: (projectId: string) => Promise<readonly ReadUnit[]>
   readonly runner: Pick<ProjectRunner, 'snapshot'>
   readonly terminals: Pick<TerminalService, 'readText'>
   readonly traffic: Pick<
@@ -138,11 +157,6 @@ const within = (value: number, bounds: { readonly min: number; readonly max: num
     ? Math.min(bounds.max, Math.max(bounds.min, Math.floor(value)))
     : bounds.min
 
-const later = <T>(read: () => T): Promise<T> =>
-  new Promise((resolve) => {
-    resolve(read())
-  })
-
 const ensure = (deps: ProjectReadDeps, projectId: string): void => {
   if (!deps.local(projectId)) throw new Error(PROJECT_GONE)
 }
@@ -172,19 +186,114 @@ const stateOf = (
   }
 }
 
-const readTerminal = (deps: ProjectReadDeps, projectId: string, asked: number): string => {
+const withoutTrailing = (path: string): string => path.replace(/[/\\]+$/, '') || path
+
+const namesOf = (units: readonly ReadUnit[]): string =>
+  units.map((unit) => fit(unit.name, FIELD_BYTES)).join(', ')
+
+export function chooseUnit(
+  units: readonly ReadUnit[],
+  asked: string | undefined,
+  live: (unit: ReadUnit) => boolean,
+  what: string
+): ReadPlace {
+  const placed = (unit: ReadUnit, name: string | null): ReadPlace => ({
+    repo: unit.repo,
+    name,
+    ...(unit.source === undefined ? {} : { source: unit.source }),
+  })
+  if (asked !== undefined) {
+    const path = withoutTrailing(asked)
+    const exact = units.filter((each) => each.repo === asked || withoutTrailing(each.root) === path)
+    const found = exact.length > 0 ? exact : units.filter((each) => each.name === asked)
+    if (found.length > 1) {
+      throw new Error(
+        `Several repositories in this project are named ${fit(asked, FIELD_BYTES)}: ${found
+          .map((unit) => fit(unit.root, URL_BYTES))
+          .join(', ')}. Pass the path of the one you mean.`
+      )
+    }
+    const unit = found[0]
+    if (unit === undefined) {
+      throw new Error(
+        `No repository ${fit(asked, FIELD_BYTES)} in this project. Its repositories: ${namesOf(units)}.`
+      )
+    }
+    return placed(unit, units.length > 1 ? unit.name : null)
+  }
+  const own = units.find((each) => each.repo === undefined) ?? units[0]
+  if (units.length <= 1) {
+    return own === undefined ? { repo: undefined, name: null } : placed(own, null)
+  }
+  const busy = units.filter(live)
+  if (busy.length > 1) {
+    throw new Error(`Several repositories ${what}: ${namesOf(busy)}. Pass repo to choose one.`)
+  }
+  const unit = busy[0] ?? own
+  return unit === undefined ? { repo: undefined, name: null } : placed(unit, unit.name)
+}
+
+const sourceOf = (projectId: string, unit: ReadUnit | ReadPlace): ReadSource =>
+  unit.source ?? { projectId, repo: unit.repo }
+
+const placeOf = async (
+  deps: ProjectReadDeps,
+  projectId: string,
+  asked: string | undefined,
+  live: (source: ReadSource) => boolean,
+  what: string
+): Promise<ReadPlace> =>
+  chooseUnit(
+    (await deps.units?.(projectId)) ?? [],
+    asked,
+    (unit) => live(sourceOf(projectId, unit)),
+    what
+  )
+
+const running = (deps: ProjectReadDeps, source: ReadSource): boolean => {
+  const kind = deps.runner.snapshot(source.projectId, source.repo).process.kind
+  return kind === 'starting' || kind === 'running' || kind === 'stopping'
+}
+
+const trafficSourceOf = (
+  deps: ProjectReadDeps,
+  projectId: string,
+  unit: ReadUnit | ReadPlace
+): ReadSource => {
+  const owner = sourceOf(projectId, unit)
+  if (owner.projectId === projectId && owner.repo === unit.repo) return owner
+  if (deps.traffic.state(owner.projectId, owner.repo)?.capturing === true) return owner
+  const kept = deps.traffic.journal(projectId, unit.repo)
+  return (kept?.rows.length ?? 0) > 0 ? { projectId, repo: unit.repo } : owner
+}
+
+const capturedHttp = (deps: ProjectReadDeps, source: ReadSource): boolean =>
+  deps.traffic.journal(source.projectId, source.repo)?.rows.some((row) => row.source === 'http') ??
+  false
+
+const named = (place: ReadPlace): { readonly repo?: string } =>
+  place.name === null ? {} : { repo: fit(place.name, FIELD_BYTES) }
+
+const readTerminal = (
+  deps: ProjectReadDeps,
+  projectId: string,
+  asked: number,
+  place: ReadPlace
+): string => {
   ensure(deps, projectId)
   const lines = within(asked, PROJECT_TERMINAL_LINES)
-  const snapshot = deps.runner.snapshot(projectId)
+  const source = sourceOf(projectId, place)
+  const snapshot = deps.runner.snapshot(source.projectId, source.repo)
   const header = (shown: number, cut: boolean): string =>
     JSON.stringify({
+      ...named(place),
       ...stateOf(snapshot.process),
       cleanupPending: snapshot.cleanupPending,
       lines: shown,
       cut,
     })
   const room = TERMINAL_BYTES - Buffer.byteLength(header(lines, false), 'utf8') - 1
-  const raw = deps.terminals.readText(runRef(projectId), lines, room + 4) ?? ''
+  const raw = deps.terminals.readText(runRef(source.projectId, source.repo), lines, room + 4) ?? ''
   const bytes = Buffer.from(raw, 'utf8')
   let text = raw
   let cut = false
@@ -235,18 +344,21 @@ const readTraffic = (
   deps: ProjectReadDeps,
   projectId: string,
   askedCount: number,
-  askedSkip: number
+  askedSkip: number,
+  place: ReadPlace
 ): string => {
   ensure(deps, projectId)
   const count = within(askedCount, PROJECT_TRAFFIC_COUNT)
   const skip = within(askedSkip, PROJECT_TRAFFIC_SKIP)
-  const journal = deps.traffic.journal(projectId)
+  const source = trafficSourceOf(deps, projectId, place)
+  const journal = deps.traffic.journal(source.projectId, source.repo)
   const http = (journal?.rows ?? []).filter((row): row is TrafficHttpRow => row.source === 'http')
   const newest = [...http].reverse().slice(skip, skip + count)
   const rows: TrafficRead[] = []
   const doc = {
+    ...named(place),
     captureId: journal?.captureId ?? null,
-    recording: deps.traffic.state(projectId)?.capturing ?? false,
+    recording: deps.traffic.state(source.projectId, source.repo)?.capturing ?? false,
     total: http.length,
     skip,
     rows,
@@ -393,7 +505,8 @@ const readRequest = async (
   deps: ProjectReadDeps,
   projectId: string,
   captureId: string,
-  requestId: string
+  requestId: string,
+  asked: string | undefined
 ): Promise<string> => {
   ensure(deps, projectId)
   const missing = (state: 'cleared' | 'evicted' | 'not-found' | 'unsupported'): string =>
@@ -402,26 +515,88 @@ const readRequest = async (
       captureId: fit(captureId, FIELD_BYTES),
       requestId: fit(requestId, FIELD_BYTES),
     })
-  const journal = deps.traffic.journal(projectId)
+  const units = (await deps.units?.(projectId)) ?? []
+  ensure(deps, projectId)
+  const holderOf = (unit: ReadUnit | ReadPlace): ReadSource => {
+    const owner = sourceOf(projectId, unit)
+    const candidates =
+      owner.projectId === projectId && owner.repo === unit.repo
+        ? [owner]
+        : [{ projectId, repo: unit.repo }, owner]
+    return (
+      candidates.find(
+        (each) => deps.traffic.journal(each.projectId, each.repo)?.captureId === captureId
+      ) ?? trafficSourceOf(deps, projectId, unit)
+    )
+  }
+  const journalOf = (unit: ReadUnit) => {
+    const source = holderOf(unit)
+    return deps.traffic.journal(source.projectId, source.repo)
+  }
+  if (
+    asked === undefined &&
+    units.length > 1 &&
+    !units.some((unit) => journalOf(unit)?.captureId === captureId)
+  ) {
+    return missing(units.some((unit) => journalOf(unit) !== null) ? 'cleared' : 'not-found')
+  }
+  const place = chooseUnit(
+    units,
+    asked,
+    (unit) => journalOf(unit)?.captureId === captureId,
+    'hold that capture'
+  )
+  const { projectId: owner, repo } = holderOf(place)
+  const journal = deps.traffic.journal(owner, repo)
   if (journal === null) return missing('not-found')
   if (journal.captureId !== captureId) return missing('cleared')
-  await deps.traffic.decodedReady(projectId, captureId, requestId, 'request')
-  await deps.traffic.decodedReady(projectId, captureId, requestId, 'response')
+  await deps.traffic.decodedReady(owner, captureId, requestId, 'request', repo)
+  await deps.traffic.decodedReady(owner, captureId, requestId, 'response', repo)
   ensure(deps, projectId)
-  const detail = deps.traffic.detail(projectId, captureId, requestId)
+  const detail = deps.traffic.detail(owner, captureId, requestId, repo)
   if (detail === null) {
-    const probe = deps.traffic.bodyPage(projectId, captureId, requestId, 'request', 'encoded', 0, 1)
+    const probe = deps.traffic.bodyPage(
+      owner,
+      captureId,
+      requestId,
+      'request',
+      'encoded',
+      0,
+      1,
+      repo
+    )
     return missing(probe.kind === 'page' ? 'not-found' : probe.kind)
   }
   const page = (side: 'request' | 'response'): TrafficReadResult =>
-    deps.traffic.bodyPage(projectId, captureId, requestId, side, 'decoded', 0, BODY_BYTES + 1)
+    deps.traffic.bodyPage(owner, captureId, requestId, side, 'decoded', 0, BODY_BYTES + 1, repo)
   return composeRequest(detail, { request: page('request'), response: page('response') })
 }
 
 export function projectReader(projectId: string, deps: ProjectReadDeps): ProjectReader {
   return {
-    terminal: ({ lines }) => later(() => readTerminal(deps, projectId, lines)),
-    traffic: ({ count, skip }) => later(() => readTraffic(deps, projectId, count, skip)),
-    request: ({ captureId, requestId }) => readRequest(deps, projectId, captureId, requestId),
+    terminal: async ({ lines, repo }) => {
+      ensure(deps, projectId)
+      const place = await placeOf(
+        deps,
+        projectId,
+        repo,
+        (source) => running(deps, source),
+        'have a run'
+      )
+      return readTerminal(deps, projectId, lines, place)
+    },
+    traffic: async ({ count, skip, repo }) => {
+      ensure(deps, projectId)
+      const units = (await deps.units?.(projectId)) ?? []
+      const place = chooseUnit(
+        units,
+        repo,
+        (unit) => capturedHttp(deps, trafficSourceOf(deps, projectId, unit)),
+        'have captured requests'
+      )
+      return readTraffic(deps, projectId, count, skip, place)
+    },
+    request: ({ captureId, requestId, repo }) =>
+      readRequest(deps, projectId, captureId, requestId, repo),
   }
 }

@@ -219,6 +219,25 @@ export function asTerminalEnv(value: unknown): WorkbenchTerminalEnv | null {
   return { name, value: url }
 }
 
+export function asTerminalEnvLists(
+  value: unknown,
+  count: number
+): readonly (readonly WorkbenchTerminalEnv[])[] | null {
+  if (!Array.isArray(value) || value.length !== count) return null
+  const lists: WorkbenchTerminalEnv[][] = []
+  for (const list of value as readonly unknown[]) {
+    if (!Array.isArray(list)) return null
+    const variables: WorkbenchTerminalEnv[] = []
+    for (const item of list as readonly unknown[]) {
+      const variable = asTerminalEnv(item)
+      if (variable === null) return null
+      variables.push(variable)
+    }
+    lists.push(variables)
+  }
+  return lists
+}
+
 export function asLayoutWidth(value: unknown): number | null {
   return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null
 }
@@ -352,12 +371,13 @@ const api: ChorusWorkbenchApi = {
     })
   },
 
-  terminalEnv: async () => asTerminalEnv(await ipcRenderer.invoke(TERMINAL_ENV_CHANNEL)),
-
-  onTerminalEnvChanged: (handler: (env: WorkbenchTerminalEnv | null) => void) => {
-    ipcRenderer.on(TERMINAL_ENV_CHANNEL, (_event, env: unknown) => {
-      handler(asTerminalEnv(env))
-    })
+  terminalEnv: async (cwds: readonly (string | null)[], deadline: number) => {
+    const lists = asTerminalEnvLists(
+      await ipcRenderer.invoke(TERMINAL_ENV_CHANNEL, { cwds: [...cwds], deadline }),
+      cwds.length
+    )
+    if (lists === null) throw new Error('malformed terminal environment')
+    return lists
   },
 
   /*

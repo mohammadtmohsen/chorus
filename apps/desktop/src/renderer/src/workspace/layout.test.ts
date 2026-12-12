@@ -943,6 +943,20 @@ describe('editor width', () => {
     expect(mergeSlice(EMPTY_WORKSPACE, 'p1', slice).editorWidthFractions).toEqual({ p1: 0.9 })
   })
 
+  it('carries a selected repository through detach and return, and drops it with its project', () => {
+    const saved = {
+      ...EMPTY_WORKSPACE,
+      selectedRepos: { p1: '/code/tpa/mobile', p2: '/code/other/web' },
+    }
+    const slice = sliceOf(saved, 'p1')
+    expect(slice.selectedRepo).toBe('/code/tpa/mobile')
+    expect(detachedSnapshot('p1', slice).selectedRepos).toEqual({ p1: '/code/tpa/mobile' })
+    expect(mergeSlice(saved, 'p1', {}).selectedRepos).toEqual({ p2: '/code/other/web' })
+    expect(reconcileWorkspace(saved, [], ['p1']).selectedRepos).toEqual({ p1: '/code/tpa/mobile' })
+    const { selectedRepos: _omitted, ...older } = EMPTY_WORKSPACE
+    expect(WorkspaceSnapshot.parse(older).selectedRepos).toEqual({})
+  })
+
   it('ignores saved editor overrides without losing the rest of an old snapshot', () => {
     const saved = { ...EMPTY_WORKSPACE, editorWidths: { p1: 1_900 } }
     expect(WorkspaceSnapshot.parse(saved)).toEqual(EMPTY_WORKSPACE)

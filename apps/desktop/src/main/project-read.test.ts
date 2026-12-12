@@ -12,8 +12,10 @@ import {
   REQUEST_BYTES,
   TERMINAL_BYTES,
   TRAFFIC_BYTES,
+  chooseUnit,
   projectReader,
   type ProjectReadDeps,
+  type ReadUnit,
 } from './project-read.js'
 import type { RunSnapshot } from './project-run.js'
 import type { ProjectTrafficState } from './project-traffic.js'
@@ -283,7 +285,7 @@ describe('capture identity', () => {
       captureId: 'cap-1',
       requestId: 'req-1',
     })
-    expect(world.calls.map((call) => call.method)).toEqual(['journal'])
+    expect(world.calls.filter((call) => call.method !== 'journal')).toEqual([])
   })
 
   it('answers cleared when the capture is replaced while the bodies decode', async () => {
@@ -592,5 +594,155 @@ describe('read_request', () => {
     expect(response.total).toBe(120)
     expect(response.shown).toHaveLength(HEADERS_PER_LIST)
     expect(doc['cut']).toEqual(['responseHeaders'])
+  })
+})
+
+describe('choosing a repository for an agent’s read', () => {
+  const units: readonly ReadUnit[] = [
+    { repo: undefined, name: 'tpa', root: '/code/tpa' },
+    { repo: '/code/tpa/tpa-mobile', name: 'tpa-mobile', root: '/code/tpa/tpa-mobile' },
+    { repo: '/code/tpa/tpa-web', name: 'tpa-web', root: '/code/tpa/tpa-web' },
+  ]
+  const none = (): boolean => false
+
+  it('takes a repository by its name, its path or its id', () => {
+    const mobile = { repo: '/code/tpa/tpa-mobile', name: 'tpa-mobile' }
+    expect(chooseUnit(units, 'tpa-mobile', none, 'have a run')).toEqual(mobile)
+    expect(chooseUnit(units, '/code/tpa/tpa-mobile/', none, 'have a run')).toEqual(mobile)
+    expect(chooseUnit(units, 'tpa', none, 'have a run')).toEqual({ repo: undefined, name: 'tpa' })
+  })
+
+  it('refuses a repository the project does not hold, naming the ones it does', () => {
+    expect(() => chooseUnit(units, 'tpa-online', none, 'have a run')).toThrow(
+      'No repository tpa-online in this project. Its repositories: tpa, tpa-mobile, tpa-web.'
+    )
+  })
+
+  it('reads a project with one folder as before, without naming it', () => {
+    expect(chooseUnit(units.slice(0, 1), undefined, () => true, 'have a run')).toEqual({
+      repo: undefined,
+      name: null,
+    })
+  })
+
+  it('picks the only live repository, the project’s own folder when none is, and refuses several', () => {
+    const live = (repos: readonly (string | undefined)[]) => (unit: ReadUnit) =>
+      repos.includes(unit.repo)
+    expect(chooseUnit(units, undefined, live(['/code/tpa/tpa-web']), 'have a run')).toEqual({
+      repo: '/code/tpa/tpa-web',
+      name: 'tpa-web',
+    })
+    expect(chooseUnit(units, undefined, none, 'have a run')).toEqual({
+      repo: undefined,
+      name: 'tpa',
+    })
+    expect(() =>
+      chooseUnit(
+        units,
+        undefined,
+        live(['/code/tpa/tpa-web', '/code/tpa/tpa-mobile']),
+        'have a run'
+      )
+    ).toThrow('Several repositories have a run: tpa-mobile, tpa-web. Pass repo to choose one.')
+  })
+
+  it('takes an exact path before a name, and refuses a name two repositories share', () => {
+    const shared: readonly ReadUnit[] = [
+      { repo: undefined, name: 'tpa', root: '/code/tpa' },
+      { repo: '/code/tpa/tpa', name: 'tpa', root: '/code/tpa/tpa' },
+    ]
+    expect(chooseUnit(shared, '/code/tpa/tpa', none, 'have a run')).toEqual({
+      repo: '/code/tpa/tpa',
+      name: 'tpa',
+    })
+    expect(() => chooseUnit(shared, 'tpa', none, 'have a run')).toThrow(
+      'Several repositories in this project are named tpa: /code/tpa, /code/tpa/tpa. Pass the path of the one you mean.'
+    )
+  })
+
+  it('reads a folder’s run where the project that owns it runs it, and not an exited one as live', async () => {
+    const world = new FakeWorld()
+    const base = world.deps()
+    const asked: [string, string | undefined][] = []
+    const owned: readonly ReadUnit[] = [
+      { repo: undefined, name: 'tpa', root: '/code/tpa' },
+      {
+        repo: '/code/tpa/tpa-mobile',
+        name: 'tpa-mobile',
+        root: '/code/tpa/tpa-mobile',
+        source: { projectId: 'p2', repo: undefined },
+      },
+    ]
+    const deps: ProjectReadDeps = {
+      ...base,
+      units: () => Promise.resolve(owned),
+      runner: {
+        snapshot: (projectId, repo) => {
+          asked.push([projectId, repo])
+          return projectId === 'p2'
+            ? {
+                process: {
+                  kind: 'running',
+                  token: 1,
+                  active: { id: 'dev', label: 'dev', command: 'npm run dev' },
+                  pgid: 7,
+                },
+                cleanupPending: false,
+              }
+            : {
+                process: {
+                  kind: 'exited',
+                  token: 1,
+                  active: { id: 'dev', label: 'dev', command: 'npm run dev' },
+                  code: 0,
+                },
+                cleanupPending: false,
+              }
+        },
+      },
+    }
+    const answer = await projectReader('p1', deps).terminal({ lines: 5 })
+    expect(JSON.parse(answer.split('\n')[0] ?? '{}')).toMatchObject({
+      repo: 'tpa-mobile',
+      run: 'running',
+    })
+    expect(asked.at(-1)).toEqual(['p2', undefined])
+  })
+
+  it('answers cleared for a capture no repository holds any more', async () => {
+    const world = new FakeWorld()
+    const deps: ProjectReadDeps = { ...world.deps(), units: () => Promise.resolve(units) }
+    const answer = await projectReader('p1', deps).request({
+      captureId: 'cap-gone',
+      requestId: 'req-1',
+    })
+    expect(JSON.parse(answer)).toMatchObject({ state: 'cleared' })
+  })
+
+  it('reads the named repository’s run and says which one it read', async () => {
+    const world = new FakeWorld()
+    const snapshots: (string | undefined)[] = []
+    const texts: (string | undefined)[] = []
+    const base = world.deps()
+    const deps: ProjectReadDeps = {
+      ...base,
+      units: () => Promise.resolve(units),
+      runner: {
+        snapshot: (projectId, repo) => {
+          snapshots.push(repo)
+          return base.runner.snapshot(projectId, repo)
+        },
+      },
+      terminals: {
+        readText: (ref, lines, bytes) => {
+          texts.push(ref.repo)
+          return base.terminals.readText(ref, lines, bytes)
+        },
+      },
+    }
+    const answer = await projectReader('p1', deps).terminal({ lines: 5, repo: 'tpa-mobile' })
+    expect(JSON.parse(answer.split('\n')[0] ?? '{}')).toMatchObject({ repo: 'tpa-mobile' })
+    expect(snapshots.at(-1)).toBe('/code/tpa/tpa-mobile')
+    expect(texts).toEqual(['/code/tpa/tpa-mobile'])
   })
 })

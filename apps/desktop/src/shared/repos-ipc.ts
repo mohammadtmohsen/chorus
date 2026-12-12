@@ -5,6 +5,9 @@ export const RepoInfoShape = z.object({
   name: z.string().min(1),
   branch: z.string().nullable(),
   changed: z.number().int().min(0).nullable(),
+  ahead: z.number().int().min(0).nullable().optional(),
+  behind: z.number().int().min(0).nullable().optional(),
+  worktreeOf: z.string().min(1).nullable().optional(),
 })
 export type RepoInfo = z.infer<typeof RepoInfoShape>
 

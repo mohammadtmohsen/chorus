@@ -703,6 +703,10 @@ export class TerminalService {
     this.shellsRemoved.add(projectId)
   }
 
+  shellsRefused(projectId: string): boolean {
+    return this.shellsClosed || this.shellsRemoved.has(projectId)
+  }
+
   disposeShells(projectId: string): void {
     this.refuseShells(projectId)
     this.killShells([projectId])

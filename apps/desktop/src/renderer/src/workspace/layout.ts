@@ -3,6 +3,10 @@ import { BrowserWebTabId } from '../../../shared/browser-ipc.js'
 import {
   BOX_WIDTH,
   CONSOLE_WIDTH,
+  REPOSITORY_WIDTH,
+  BROWSER_TABS_MAX,
+  BROWSER_TAB_TITLE_MAX,
+  type BrowserTabsState,
   DEVTOOLS_WIDTH,
   EDITOR_WIDTH,
   GIT_WIDTH,
@@ -51,6 +55,30 @@ export function clampSidebarWidth(width: number): number {
  */
 export function newTerminalId(): string {
   return crypto.randomUUID()
+}
+
+export function normalizeBrowserTabs(browserTabs: BrowserTabsState): BrowserTabsState {
+  const seen = new Set<string>()
+  const tabs = browserTabs.tabs.flatMap((tab) => {
+    if (
+      seen.size >= BROWSER_TABS_MAX ||
+      seen.has(tab.id) ||
+      !BrowserWebTabId.safeParse(tab.id).success
+    ) {
+      return []
+    }
+    seen.add(tab.id)
+    return [
+      tab.title === undefined || tab.title.length <= BROWSER_TAB_TITLE_MAX
+        ? tab
+        : { ...tab, title: tab.title.slice(0, BROWSER_TAB_TITLE_MAX) },
+    ]
+  })
+  const activeId =
+    browserTabs.activeId !== null && seen.has(browserTabs.activeId)
+      ? browserTabs.activeId
+      : (tabs[0]?.id ?? null)
+  return { tabs, activeId }
 }
 
 export function normalizeWebTabs(webTabs: WebTabsState): WebTabsState {
@@ -171,10 +199,17 @@ export const EMPTY_WORKSPACE: WorkspaceSnapshot = {
   rowScroll: {},
   editorWidthFractions: {},
   consoleWidths: {},
+  repositoryWidths: {},
+  browserTabs: {},
+  selectedRepos: {},
   webTabs: NO_WEB_TABS,
 }
 
 export const DETACHED_PANE_ID = 'detached'
+
+export function browserUnit(projectId: string, repo: string | undefined): string {
+  return repo === undefined ? projectId : `${projectId}\u0000${repo}`
+}
 
 function withEntry<T>(
   record: Record<string, T>,
@@ -197,6 +232,9 @@ export function sliceOf(workspace: WorkspaceSnapshot, projectId: string): Projec
     rowScroll: workspace.rowScroll[projectId],
     editorWidthFraction: workspace.editorWidthFractions[projectId],
     consoleWidth: workspace.consoleWidths[projectId],
+    repositoryWidth: workspace.repositoryWidths[projectId],
+    browserTabs: workspace.browserTabs[projectId],
+    selectedRepo: workspace.selectedRepos[projectId],
   }
 }
 
@@ -237,6 +275,9 @@ export function mergeSlice(
       slice.editorWidthFraction
     ),
     consoleWidths: withEntry(workspace.consoleWidths, projectId, slice.consoleWidth),
+    repositoryWidths: withEntry(workspace.repositoryWidths, projectId, slice.repositoryWidth),
+    browserTabs: withEntry(workspace.browserTabs, projectId, slice.browserTabs),
+    selectedRepos: withEntry(workspace.selectedRepos, projectId, slice.selectedRepo),
   }
 }
 
@@ -445,6 +486,18 @@ export function normalizeWorkspace(workspace: WorkspaceSnapshot): WorkspaceSnaps
       Object.entries(workspace.consoleWidths).map(([projectId, width]) => [
         projectId,
         clampConsoleWidth(width),
+      ])
+    ),
+    repositoryWidths: Object.fromEntries(
+      Object.entries(workspace.repositoryWidths).map(([projectId, width]) => [
+        projectId,
+        clampRepositoryWidth(width),
+      ])
+    ),
+    browserTabs: Object.fromEntries(
+      Object.entries(workspace.browserTabs).map(([projectId, tabs]) => [
+        projectId,
+        normalizeBrowserTabs(tabs),
       ])
     ),
     /*
@@ -1041,6 +1094,11 @@ export function clampConsoleWidth(width: number): number {
   return Math.round(Math.max(CONSOLE_WIDTH.min, width))
 }
 
+export function clampRepositoryWidth(width: number): number {
+  if (!Number.isFinite(width)) return REPOSITORY_WIDTH.default
+  return Math.round(Math.max(REPOSITORY_WIDTH.min, width))
+}
+
 export function normalizeTrafficPanel(panel: TrafficPanelState): TrafficPanelState {
   return {
     ...panel,
@@ -1392,6 +1450,14 @@ export function reconcileWorkspace(
         allowedProjects.has(projectId)
       )
     ),
+    repositoryWidths: Object.fromEntries(
+      Object.entries(workspace.repositoryWidths).filter(([projectId]) =>
+        allowedProjects.has(projectId)
+      )
+    ),
+    browserTabs: Object.fromEntries(
+      Object.entries(workspace.browserTabs).filter(([projectId]) => allowedProjects.has(projectId))
+    ),
     devtoolsPanels: Object.fromEntries(
       Object.entries(workspace.devtoolsPanels).filter(([projectId]) =>
         allowedProjects.has(projectId)
@@ -1399,6 +1465,11 @@ export function reconcileWorkspace(
     ),
     gitPanels: Object.fromEntries(
       Object.entries(workspace.gitPanels).filter(([projectId]) => allowedProjects.has(projectId))
+    ),
+    selectedRepos: Object.fromEntries(
+      Object.entries(workspace.selectedRepos).filter(([projectId]) =>
+        allowedProjects.has(projectId)
+      )
     ),
   }
   /*

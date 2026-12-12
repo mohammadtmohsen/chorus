@@ -1,6 +1,6 @@
 import { readdir, realpath, stat } from 'node:fs/promises'
-import { basename, dirname, join } from 'node:path'
-import { readTopLevel } from './git.js'
+import { basename, dirname, join, sep } from 'node:path'
+import { readTopLevel, readWorktrees } from './git.js'
 
 export interface Repo {
   readonly id: string
@@ -14,6 +14,7 @@ export interface DiscoveredRepos {
   readonly rootInWorkTree: boolean
   readonly root: Repo | null
   readonly checkouts: readonly Repo[]
+  readonly worktrees: readonly Repo[]
   readonly repos: readonly Repo[]
 }
 
@@ -70,6 +71,59 @@ async function directChildren(realRoot: string): Promise<readonly string[]> {
   return [...new Set(inside)]
 }
 
+function inside(realRoot: string, real: string): boolean {
+  return real.startsWith(realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`)
+}
+
+async function worktreesOf(
+  checkout: string,
+  realRoot: string,
+  keyOf: (path: string) => string
+): Promise<readonly Repo[]> {
+  const listed = await readWorktrees({ cwd: checkout })
+  if (listed === null || listed.length === 0) return []
+  const [main, ...linked] = listed
+  const mainReal = main === undefined || main.bare ? null : await realOrNull(main.path)
+  const reals = await mapLimit(
+    linked.filter((entry) => !entry.bare && !entry.prunable),
+    DISCOVERY_CONCURRENCY,
+    (entry) => realOrNull(entry.path)
+  )
+  return reals.flatMap((real) =>
+    real === null || real === mainReal || !inside(realRoot, real)
+      ? []
+      : [
+          {
+            id: keyOf(real),
+            root: real,
+            name: basename(real),
+            worktreeOf: mainReal === null ? null : keyOf(mainReal),
+          },
+        ]
+  )
+}
+
+export function arrangeRepos(mains: readonly Repo[], worktrees: readonly Repo[]): readonly Repo[] {
+  const linked = new Map(worktrees.map((repo) => [repo.id, repo]))
+  const all = new Map<string, Repo>()
+  for (const repo of mains) {
+    const worktree = linked.get(repo.id)
+    all.set(repo.id, worktree === undefined ? repo : { ...repo, worktreeOf: worktree.worktreeOf })
+  }
+  for (const repo of worktrees) if (!all.has(repo.id)) all.set(repo.id, repo)
+  const groupOf = (repo: Repo): string => {
+    const main = repo.worktreeOf === null ? undefined : all.get(repo.worktreeOf)
+    return main?.name ?? repo.name
+  }
+  return [...all.values()].sort(
+    (a, b) =>
+      groupOf(a).localeCompare(groupOf(b)) ||
+      Number(a.worktreeOf !== null && all.has(a.worktreeOf)) -
+        Number(b.worktreeOf !== null && all.has(b.worktreeOf)) ||
+      a.name.localeCompare(b.name)
+  )
+}
+
 async function isOwnCheckout(real: string): Promise<boolean> {
   if (!(await exists(join(real, '.git')))) return false
   const top = await readTopLevel({ cwd: real })
@@ -82,7 +136,14 @@ export async function discoverRepos(
 ): Promise<DiscoveredRepos> {
   const realRoot = await realOrNull(root)
   if (realRoot === null) {
-    return { shape: 'single', rootInWorkTree: false, root: null, checkouts: [], repos: [] }
+    return {
+      shape: 'single',
+      rootInWorkTree: false,
+      root: null,
+      checkouts: [],
+      worktrees: [],
+      repos: [],
+    }
   }
   const repoAt = (real: string): Repo => ({
     id: keyOf(real),
@@ -92,12 +153,14 @@ export async function discoverRepos(
   })
   const rootRepo = repoAt(realRoot)
   if ((await readTopLevel({ cwd: realRoot })) !== null) {
+    const worktrees = await worktreesOf(realRoot, realRoot, keyOf)
     return {
       shape: 'single',
       rootInWorkTree: true,
       root: rootRepo,
       checkouts: [],
-      repos: [rootRepo],
+      worktrees,
+      repos: arrangeRepos([rootRepo], worktrees),
     }
   }
 
@@ -113,11 +176,16 @@ export async function discoverRepos(
   }
   const checkouts = [...found.values()].sort((a, b) => a.name.localeCompare(b.name))
   const shape = checkouts.length >= 2 ? 'multi' : 'single'
+  const listed = await mapLimit(checkouts, DISCOVERY_CONCURRENCY, (checkout) =>
+    worktreesOf(checkout.root, realRoot, keyOf)
+  )
+  const worktrees = [...new Map(listed.flat().map((repo) => [repo.id, repo])).values()]
   return {
     shape,
     rootInWorkTree: false,
     root: rootRepo,
     checkouts,
-    repos: shape === 'multi' ? checkouts : [rootRepo],
+    worktrees,
+    repos: shape === 'multi' ? arrangeRepos(checkouts, worktrees) : [rootRepo],
   }
 }

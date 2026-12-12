@@ -1,4 +1,6 @@
 import {
+  getService,
+  IConfigurationService,
   type IEditorOverrideServices,
   type IWorkbenchConstructionOptions,
   LogLevel,
@@ -105,6 +107,20 @@ import getMultiDiffEditorServiceOverride from '@codingame/monaco-vscode-multi-di
  * is the per-session panel.
  */
 import getTerminalServiceOverride from '@codingame/monaco-vscode-terminal-service-override'
+import { BrowserTerminalProfileResolverService } from '@codingame/monaco-vscode-terminal-service-override/vscode/vs/workbench/contrib/terminal/browser/terminalProfileResolverService'
+import { ITerminalProfileResolverService } from '@codingame/monaco-vscode-api/vscode/vs/workbench/contrib/terminal/common/terminal.service'
+import type { IShellLaunchConfig } from '@codingame/monaco-vscode-api/vscode/vs/platform/terminal/common/terminal'
+import type { IShellLaunchConfigResolveOptions } from '@codingame/monaco-vscode-api/vscode/vs/workbench/contrib/terminal/common/terminal'
+import { IWorkspaceContextService } from '@codingame/monaco-vscode-api/vscode/vs/platform/workspace/common/workspace.service'
+import { OperatingSystem } from '@codingame/monaco-vscode-api/vscode/vs/base/common/platform'
+import {
+  configuredCwd,
+  cwdPath,
+  inheritedTerminalEnv,
+  launchVariables,
+  type TerminalEnvironment,
+  withTerminalVariables,
+} from './terminal-env.js'
 /*
  * Debugging — Phase 4 slice 4f, and the workbench told us it was missing.
  *
@@ -329,6 +345,44 @@ function assertClientMatchesServer(connection: WorkbenchConnection): void {
     throw new Error(
       `This workbench client is ${String(identity.quality)}-${String(identity.commit)}, and the server was prepared for ${connection.quality}-${connection.commit}. Refusing to connect.`
     )
+  }
+}
+
+const TERMINAL_ENV_SETTING: Readonly<Record<OperatingSystem, string>> = {
+  [OperatingSystem.Windows]: 'terminal.integrated.env.windows',
+  [OperatingSystem.Macintosh]: 'terminal.integrated.env.osx',
+  [OperatingSystem.Linux]: 'terminal.integrated.env.linux',
+}
+
+async function terminalSettings(
+  os: OperatingSystem
+): Promise<{ readonly cwd: string | null; readonly env: TerminalEnvironment | undefined } | null> {
+  try {
+    const configuration = await getService(IConfigurationService)
+    const workspace = await getService(IWorkspaceContextService)
+    return {
+      cwd: configuredCwd(
+        configuration.getValue<unknown>('terminal.integrated.cwd'),
+        workspace.getWorkspace().folders[0]?.uri.path
+      ),
+      env: inheritedTerminalEnv(configuration.getValue<unknown>(TERMINAL_ENV_SETTING[os])),
+    }
+  } catch {
+    return null
+  }
+}
+
+class ChorusTerminalProfileResolverService extends BrowserTerminalProfileResolverService {
+  override async resolveShellLaunchConfig(
+    shellLaunchConfig: IShellLaunchConfig,
+    options: IShellLaunchConfigResolveOptions
+  ): Promise<void> {
+    await super.resolveShellLaunchConfig(shellLaunchConfig, options)
+    const settings = await terminalSettings(options.os)
+    const cwd = cwdPath(shellLaunchConfig.cwd) ?? settings?.cwd
+    const variables = cwd === undefined ? [] : await launchVariables(cwd)
+    const next = withTerminalVariables(shellLaunchConfig.env, variables, settings?.env)
+    if (next !== undefined) shellLaunchConfig.env = next
   }
 }
 
@@ -559,6 +613,11 @@ export function prepareWorkbench(connection: WorkbenchConnection): WorkbenchSetu
      * did the first `IStorageService`.
      */
     [IClipboardService.toString()]: new SyncDescriptor(ChorusClipboardService, [], true),
+    [ITerminalProfileResolverService.toString()]: new SyncDescriptor(
+      ChorusTerminalProfileResolverService,
+      [],
+      true
+    ),
   }
 
   const options: IWorkbenchConstructionOptions = {

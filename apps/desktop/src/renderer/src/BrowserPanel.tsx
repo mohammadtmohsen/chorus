@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { BROWSER_RECT_MAX } from '../../shared/browser-ipc.js'
+import { BROWSER_TABS_MAX } from '../../shared/workspace-layout.js'
 import { useHostCapabilities } from './host-context.js'
 import { onHostReconnected } from './host-actions.js'
+import { rowWheelDistance } from './host-resources.js'
 import type {
   BrowserFailure,
   BrowserFavorite,
@@ -17,7 +19,7 @@ import type {
 import { BrowserPasswords as PasswordControls } from './BrowserPasswords.js'
 import { ConsolePanel } from './ConsolePanel.js'
 import { BrowserToolbar } from './BrowserToolbar.js'
-import { browserViewport } from './workspace/layout.js'
+import { browserUnit, browserViewport } from './workspace/layout.js'
 import { useWorkbenchStill } from './workspace/overlay.js'
 import { horizontalRowWheel } from './workspace/viewport.js'
 
@@ -58,13 +60,22 @@ function rowNeighbor(item: Element | null, direction: -1 | 1): Element | null {
 
 export function BrowserPanel(props: {
   readonly projectId: string
+  readonly tab?: string
+  readonly tabs?: readonly { readonly id: string; readonly title?: string | undefined }[]
+  readonly fresh?: boolean
+  readonly pendingAddress?: string | undefined
+  readonly onPendingAddressUsed?: () => void
+  readonly onFocusTab?: (tab: string) => void
+  readonly onCloseTab?: (tab: string) => void
+  readonly onNewTab?: () => void
+  readonly onTitle?: (tab: string, title: string) => void
   readonly active: boolean
   readonly collapsed: boolean
   readonly scroller: React.RefObject<HTMLDivElement | null>
   readonly markTouched: (projectId: string) => void
   readonly onReveal: (box: Element | null) => void
   readonly onBrowserAttached?: (
-    projectId: string,
+    unit: string,
     attachment: BrowserResponse<'browser:attach'> | null
   ) => void
   readonly onRevealWebsite?: (projectId: string) => void
@@ -72,6 +83,8 @@ export function BrowserPanel(props: {
 }): React.JSX.Element {
   const {
     projectId,
+    tab,
+    tabs,
     active,
     collapsed,
     scroller,
@@ -109,6 +122,25 @@ export function BrowserPanel(props: {
   const [passwordButtonHost, setPasswordButtonHost] = useState<HTMLSpanElement | null>(null)
   const [consoleOpen, setConsoleOpen] = useState(!native)
   const overlayStill = useWorkbenchStill(browserId)
+  const selectedTab = useRef<HTMLButtonElement>(null)
+  const pendingAddress = useRef(props.pendingAddress)
+  const pendingUsed = useRef(props.onPendingAddressUsed)
+  useLayoutEffect(() => {
+    pendingAddress.current = props.pendingAddress
+    pendingUsed.current = props.onPendingAddressUsed
+  })
+  const onTitle = props.onTitle
+  const title = state?.title ?? ''
+
+  useEffect(() => {
+    if (tab !== undefined && title !== '') onTitle?.(tab, title)
+  }, [tab, title, onTitle])
+
+  useLayoutEffect(() => {
+    if (!active || tabs === undefined) return
+    if (document.activeElement?.closest('.browser-panel[hidden] [role="tab"]') == null) return
+    selectedTab.current?.focus()
+  }, [active, tabs])
 
   useLayoutEffect(() => {
     rowTarget.current = { active: visible, scroller, projectId, markTouched, onRevealWebsite }
@@ -145,7 +177,7 @@ export function BrowserPanel(props: {
           const delta = horizontalRowWheel(push.wheel, row.clientWidth)
           if (delta === 0) break
           target.markTouched(target.projectId)
-          row.scrollLeft += delta
+          row.scrollLeft += rowWheelDistance(delta)
           break
         }
         case 'command':
@@ -162,8 +194,9 @@ export function BrowserPanel(props: {
           break
       }
     })
+    const unit = browserUnit(projectId, tab)
     window.chorus
-      .attachBrowser({ projectId })
+      .attachBrowser({ projectId, ...(tab === undefined ? {} : { tab }) })
       .then((reply) => {
         if (!current) {
           window.chorus.detachBrowser({ browserId: reply.browserId }).catch(() => undefined)
@@ -174,11 +207,22 @@ export function BrowserPanel(props: {
         revision.current = 0
         lastSent.current = null
         setBrowserId(reply.browserId)
-        onBrowserAttached?.(projectId, reply)
+        onBrowserAttached?.(unit, reply)
         admitState(reply.state)
         setFavorites(reply.favorites)
         setSettings(reply.settings)
         setAttachFailed(false)
+        const address = pendingAddress.current
+        if (address !== undefined) {
+          pendingAddress.current = undefined
+          pendingUsed.current?.()
+          window.chorus
+            .navigateBrowser({ browserId: reply.browserId, address })
+            .then((navigated) => {
+              if (current && idRef.current === reply.browserId) admitState(navigated.state)
+            })
+            .catch(() => undefined)
+        }
       })
       .catch(() => {
         if (current) setAttachFailed(true)
@@ -186,12 +230,12 @@ export function BrowserPanel(props: {
     return () => {
       current = false
       unsubscribe()
-      onBrowserAttached?.(projectId, null)
+      onBrowserAttached?.(unit, null)
       if (attached === null) return
       if (idRef.current === attached) idRef.current = null
       window.chorus.detachBrowser({ browserId: attached }).catch(() => undefined)
     }
-  }, [projectId, attempt, admitState, onBrowserAttached])
+  }, [projectId, tab, attempt, admitState, onBrowserAttached])
 
   const send = useCallback((geometry: Geometry) => {
     const id = idRef.current
@@ -383,22 +427,97 @@ export function BrowserPanel(props: {
       hidden={!active}
     >
       <div className="conversation-dock">
-        <div className="conversation-dock-tabs">
-          <div className="conversation-dock-tab" data-active="true">
-            <span
-              className="conversation-dock-tab-main"
-              style={{ paddingRight: collapsed ? 0 : undefined }}
-            >
-              <span className="conversation-dock-tab-title">
-                {streamed
-                  ? t('console.title')
-                  : state !== null && state.title !== ''
-                    ? state.title
-                    : t('browser.tabTitle')}
+        {tabs === undefined ? (
+          <div className="conversation-dock-tabs">
+            <div className="conversation-dock-tab" data-active="true">
+              <span
+                className="conversation-dock-tab-main"
+                style={{ paddingRight: collapsed ? 0 : undefined }}
+              >
+                <span className="conversation-dock-tab-title">
+                  {streamed
+                    ? t('console.title')
+                    : state !== null && state.title !== ''
+                      ? state.title
+                      : t('browser.tabTitle')}
+                </span>
               </span>
-            </span>
+            </div>
           </div>
-        </div>
+        ) : (
+          <>
+            <div
+              className="conversation-dock-tabs browser-tabs"
+              role="tablist"
+              aria-label={t('browser.tabs')}
+              onKeyDown={(event) => {
+                if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+                const at = tabs.findIndex((each) => each.id === tab)
+                const next = tabs[at + (event.key === 'ArrowRight' ? 1 : -1)]
+                if (next === undefined) return
+                event.preventDefault()
+                props.onFocusTab?.(next.id)
+              }}
+            >
+              {tabs.map((each) => {
+                const selected = each.id === tab
+                const label =
+                  selected && title !== ''
+                    ? title
+                    : each.title !== undefined && each.title !== ''
+                      ? each.title
+                      : t('browser.newTab')
+                return (
+                  <div
+                    key={each.id}
+                    role="presentation"
+                    className="conversation-dock-tab browser-tab"
+                    data-active={selected}
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      ref={selected ? selectedTab : undefined}
+                      className="conversation-dock-tab-main browser-tab-main"
+                      aria-selected={selected}
+                      tabIndex={selected ? 0 : -1}
+                      title={label}
+                      onClick={() => {
+                        if (!selected) props.onFocusTab?.(each.id)
+                      }}
+                    >
+                      <span className="conversation-dock-tab-title">{label}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="browser-tab-close"
+                      tabIndex={selected ? 0 : -1}
+                      aria-label={t('browser.closeTab', { title: label })}
+                      title={t('browser.closeTab', { title: label })}
+                      onClick={() => {
+                        props.onCloseTab?.(each.id)
+                      }}
+                    >
+                      <span aria-hidden="true">×</span>
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+            <button
+              type="button"
+              className="conversation-dock-add browser-tab-add"
+              aria-label={t('browser.newTab')}
+              title={t('browser.newTab')}
+              disabled={tabs.length >= BROWSER_TABS_MAX}
+              onClick={() => {
+                props.onNewTab?.()
+              }}
+            >
+              <span aria-hidden="true">+</span>
+            </button>
+          </>
+        )}
         <button
           type="button"
           className="conversation-dock-toggle"
@@ -451,6 +570,7 @@ export function BrowserPanel(props: {
               onToggleConsole={() => {
                 setConsoleOpen((open) => !open)
               }}
+              focusAddress={props.fresh === true}
             />
             {native && (
               <PasswordControls
@@ -496,7 +616,12 @@ export function BrowserPanel(props: {
           </>
         )}
         {(streamed || consoleOpen) && (
-          <ConsolePanel projectId={projectId} browserId={browserId} active={visible} />
+          <ConsolePanel
+            projectId={projectId}
+            {...(tab === undefined ? {} : { tab })}
+            browserId={browserId}
+            active={visible}
+          />
         )}
       </div>
     </div>

@@ -1,10 +1,14 @@
-import { describe, expect, it, vi } from 'vitest'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { DiscoveredRepos, Repo } from '@chorus/workspace'
 import type { ReposState } from '../shared/repos-ipc.js'
 import type { FolderHold } from '../shared/traffic-ipc.js'
 import {
   FolderLeases,
   ProjectRepos,
+  gitDirOf,
   unitKey,
   type HoldCheck,
   type ProjectReposDeps,
@@ -25,6 +29,7 @@ const multi = (...names: string[]): DiscoveredRepos => ({
   rootInWorkTree: false,
   root: rootRepo,
   checkouts: names.map(repo),
+  worktrees: [],
   repos: names.map(repo),
 })
 
@@ -33,6 +38,7 @@ const singleWith = (...names: string[]): DiscoveredRepos => ({
   rootInWorkTree: false,
   root: rootRepo,
   checkouts: names.map(repo),
+  worktrees: [],
   repos: [rootRepo],
 })
 
@@ -41,6 +47,7 @@ const missing: DiscoveredRepos = {
   rootInWorkTree: false,
   root: null,
   checkouts: [],
+  worktrees: [],
   repos: [],
 }
 
@@ -48,6 +55,9 @@ interface Harness {
   readonly repos: ProjectRepos
   readonly discover: ReturnType<typeof vi.fn>
   readonly stop: ReturnType<typeof vi.fn>
+  readonly gitListeners: Map<string, () => void>
+  readonly gitAttempts: readonly string[]
+  readonly gitStop: ReturnType<typeof vi.fn>
   readonly fire: () => void
   readonly closed: Set<string>
   readonly pushes: ReposState[]
@@ -58,11 +68,17 @@ function harness(
   options: {
     readonly host?: string
     readonly status?: (root: string) => Promise<RepoStatus | null>
+    readonly setUp?: ProjectReposDeps['setUp']
+    readonly gitOpens?: boolean
+    readonly pollMs?: number
   } = {}
 ): Harness {
   const queue = [...scans]
   let onChange: (() => void) | null = null
   const stop = vi.fn()
+  const gitListeners = new Map<string, () => void>()
+  const gitAttempts: string[] = []
+  const gitStop = vi.fn()
   const closed = new Set<string>()
   const pushes: ReposState[] = []
   const discover = vi.fn(() =>
@@ -74,18 +90,44 @@ function harness(
     keyOf: (path) => path.replace(/\\/g, '/'),
     discover,
     status:
-      options.status ?? ((root) => Promise.resolve({ branch: `branch-of-${root}`, changed: 2 })),
+      options.status ??
+      ((root) =>
+        Promise.resolve({ branch: `branch-of-${root}`, changed: 2, ahead: null, behind: null })),
     watch: (_root, listener) => {
       onChange = listener
       return stop
     },
+    watchGit: (root, listener) => {
+      gitAttempts.push(root)
+      if (options.gitOpens === false) return null
+      gitListeners.set(root, listener)
+      return () => {
+        gitListeners.delete(root)
+        gitStop(root)
+      }
+    },
     refreshDelayMs: 0,
+    pollMs: options.pollMs ?? 60_000,
+    ...(options.setUp === undefined ? {} : { setUp: options.setUp }),
   }
   const repos = new ProjectRepos(deps)
+  onTestFinished(() => {
+    repos.close()
+  })
   repos.subscribe((_projectId, state) => {
     pushes.push(state)
   })
-  return { repos, discover, stop, fire: () => onChange?.(), closed, pushes }
+  return {
+    repos,
+    discover,
+    stop,
+    gitListeners,
+    gitAttempts,
+    gitStop,
+    fire: () => onChange?.(),
+    closed,
+    pushes,
+  }
 }
 
 function deferred<T>(): { readonly promise: Promise<T>; readonly resolve: (value: T) => void } {
@@ -105,8 +147,24 @@ describe('ProjectRepos', () => {
       shape: 'multi',
       reshaped: false,
       repos: [
-        { id: '/tpa/mobile', name: 'mobile', branch: 'branch-of-/tpa/mobile', changed: 2 },
-        { id: '/tpa/web', name: 'web', branch: 'branch-of-/tpa/web', changed: 2 },
+        {
+          id: '/tpa/mobile',
+          name: 'mobile',
+          branch: 'branch-of-/tpa/mobile',
+          changed: 2,
+          ahead: null,
+          behind: null,
+          worktreeOf: null,
+        },
+        {
+          id: '/tpa/web',
+          name: 'web',
+          branch: 'branch-of-/tpa/web',
+          changed: 2,
+          ahead: null,
+          behind: null,
+          worktreeOf: null,
+        },
       ],
     })
   })
@@ -114,7 +172,9 @@ describe('ProjectRepos', () => {
   it('marks a repo whose status cannot be read as unknown, not clean', async () => {
     const { repos } = harness([multi('mobile', 'web')], {
       status: (root) =>
-        Promise.resolve(root === '/tpa/web' ? null : { branch: 'main', changed: 0 }),
+        Promise.resolve(
+          root === '/tpa/web' ? null : { branch: 'main', changed: 0, ahead: null, behind: null }
+        ),
     })
     const state = await repos.state('tpa')
     expect(state.repos.find((each) => each.name === 'web')).toEqual({
@@ -122,7 +182,41 @@ describe('ProjectRepos', () => {
       name: 'web',
       branch: null,
       changed: null,
+      ahead: null,
+      behind: null,
+      worktreeOf: null,
     })
+  })
+
+  it('lists a single checkout with its worktree, still answering an omitted repo with the checkout', async () => {
+    const feature: Repo = {
+      id: '/tpa/.wt/feature',
+      root: '/tpa/.wt/feature',
+      name: 'feature',
+      worktreeOf: '/tpa',
+    }
+    const setUp = vi.fn<NonNullable<ProjectReposDeps['setUp']>>()
+    const { repos } = harness(
+      [
+        {
+          shape: 'single',
+          rootInWorkTree: true,
+          root: rootRepo,
+          checkouts: [],
+          worktrees: [feature],
+          repos: [rootRepo, feature],
+        },
+      ],
+      { setUp }
+    )
+    const state = await repos.state('tpa')
+    expect(state.repos.map((each) => [each.name, each.worktreeOf])).toEqual([
+      ['tpa', null],
+      ['feature', '/tpa'],
+    ])
+    expect(repos.resolve('tpa', undefined)).toMatchObject({ kind: 'repo', atRoot: true })
+    expect(repos.resolve('tpa', feature.id)).toMatchObject({ kind: 'repo', atRoot: false })
+    expect(setUp).toHaveBeenCalledWith('tpa', feature, rootRepo)
   })
 
   it('lists no chips for a single-repo project and answers an unknown project empty', async () => {
@@ -196,7 +290,7 @@ describe('ProjectRepos', () => {
   })
 
   it('adds and removes repos within a multi-repo project, and a removed one stops resolving', async () => {
-    const { repos } = harness([
+    const { repos, gitListeners, gitStop } = harness([
       multi('mobile', 'web'),
       multi('mobile', 'online', 'web'),
       multi('online', 'web'),
@@ -212,6 +306,8 @@ describe('ProjectRepos', () => {
       'web',
     ])
     expect(repos.resolve('tpa', '/tpa/mobile')).toEqual({ kind: 'unknown-repo' })
+    expect(gitStop).toHaveBeenCalledExactlyOnceWith('/tpa/mobile')
+    expect([...gitListeners.keys()].sort()).toEqual(['/tpa/online', '/tpa/web'])
   })
 
   it('keeps the shape when a multi-repo project drops below two, lists only what remains', async () => {
@@ -248,6 +344,105 @@ describe('ProjectRepos', () => {
     await settle()
     expect(pushes).toHaveLength(1)
     expect(pushes[0]?.repos.map((each) => each.name)).toEqual(['mobile', 'online', 'web'])
+  })
+
+  it('publishes a commit seen in a repository’s Git folder', async () => {
+    const changed = [7, 0]
+    const { repos, gitListeners, pushes } = harness([multi('mobile', 'web')], {
+      status: (root) =>
+        Promise.resolve({
+          branch: 'main',
+          changed: root === '/tpa/web' ? (changed.shift() ?? 0) : 0,
+          ahead: 0,
+          behind: 0,
+        }),
+    })
+    const before = await repos.state('tpa')
+    expect(before.repos.find((each) => each.name === 'web')?.changed).toBe(7)
+    expect([...gitListeners.keys()]).toEqual(['/tpa/mobile', '/tpa/web'])
+    gitListeners.get('/tpa/web')?.()
+    await settle()
+    expect(pushes).toHaveLength(1)
+    expect(pushes[0]?.repos.find((each) => each.name === 'web')?.changed).toBe(0)
+  })
+
+  it('publishes a push that moved only the ahead count', async () => {
+    const ahead = [1, 0]
+    const { repos, gitListeners, pushes } = harness([multi('mobile', 'web')], {
+      status: (root) =>
+        Promise.resolve({
+          branch: 'main',
+          changed: 0,
+          ahead: root === '/tpa/web' ? (ahead.shift() ?? 0) : 0,
+          behind: 0,
+        }),
+    })
+    const before = await repos.state('tpa')
+    expect(before.repos.find((each) => each.name === 'web')?.ahead).toBe(1)
+    gitListeners.get('/tpa/web')?.()
+    await settle()
+    expect(pushes).toHaveLength(1)
+    expect(pushes[0]?.repos.find((each) => each.name === 'web')?.ahead).toBe(0)
+  })
+
+  it('re-reads on the 30-second tick and stops watching once released', async () => {
+    vi.useFakeTimers()
+    try {
+      const { repos, discover, gitListeners, gitStop } = harness([multi('mobile', 'web')], {
+        pollMs: 30_000,
+      })
+      await repos.state('tpa')
+      const before = discover.mock.calls.length
+      await vi.advanceTimersByTimeAsync(30_000)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(discover).toHaveBeenCalledTimes(before + 1)
+      repos.release('tpa')
+      expect(gitStop).toHaveBeenCalledTimes(2)
+      expect(gitListeners.size).toBe(0)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(discover).toHaveBeenCalledTimes(before + 1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the 30-second re-read and retries a Git watcher that failed to open', async () => {
+    const { repos, discover, gitAttempts } = harness([multi('mobile', 'web')], {
+      pollMs: 30_000,
+      gitOpens: false,
+    })
+    const roots = ['/tpa/mobile', '/tpa/web']
+    vi.useFakeTimers()
+    try {
+      await repos.state('tpa')
+      expect(gitAttempts).toEqual(roots)
+      const before = discover.mock.calls.length
+      await vi.advanceTimersByTimeAsync(30_000)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(discover).toHaveBeenCalledTimes(before + 1)
+      expect(gitAttempts).toEqual([...roots, ...roots])
+    } finally {
+      repos.release('tpa')
+      vi.useRealTimers()
+    }
+  })
+
+  it('finds the shared Git folder of a worktree', () => {
+    const base = mkdtempSync(join(tmpdir(), 'chorus-gitdir-'))
+    onTestFinished(() => {
+      rmSync(base, { recursive: true, force: true })
+    })
+    const main = join(base, 'web', '.git')
+    const own = join(main, 'worktrees', 'oilco')
+    const worktree = join(base, 'oilco')
+    mkdirSync(own, { recursive: true })
+    mkdirSync(worktree)
+    writeFileSync(join(worktree, '.git'), `gitdir: ${own}\n`)
+    expect(gitDirOf(worktree)).toBe(own)
+    writeFileSync(join(own, 'commondir'), '../..\n')
+    expect(gitDirOf(join(base, 'web'))).toBe(main)
+    expect(gitDirOf(worktree)).toBe(main)
+    expect(gitDirOf(base)).toBeNull()
   })
 
   it('does not publish a refresh that changed nothing', async () => {

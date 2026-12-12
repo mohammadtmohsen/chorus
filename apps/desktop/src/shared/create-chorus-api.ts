@@ -42,6 +42,8 @@ import {
   CONTEXT_PUSH_CHANNEL,
   ContextUsagePush,
   CONVERSATION_NOTE_PUSH_CHANNEL,
+  CONVERSATION_PASSAGES_PUSH_CHANNEL,
+  PassagesChanged,
   CONVERSATION_NOTE_JOURNAL_PUSH_CHANNEL,
   ConversationNoteJournalPush,
   ConversationNoteJournalRequest,
@@ -289,6 +291,16 @@ export function createChorusApi(transport: ShellTransport): ChorusApi {
     beginConversation: invoke('conversation:begin'),
     awaitStart: invoke('conversation:awaitStart'),
     sendMessage: invoke('conversation:send'),
+    passPassage: invoke('conversation:passPassage'),
+    readPassages: invoke('conversation:passages'),
+    dismissPassage: invoke('conversation:dismissPassage'),
+    findConversations: invoke('conversation:find'),
+    revealPassage: invoke('conversation:revealPassage'),
+    onPassagesChanged: (listener) =>
+      transport.on(CONVERSATION_PASSAGES_PUSH_CHANNEL, (raw) => {
+        const parsed = PassagesChanged.safeParse(raw)
+        if (parsed.success) listener(parsed.data)
+      }),
     interrupt: invoke('conversation:interrupt'),
     closeProject: invoke('project:close'),
     reopenProject: invoke('project:reopen'),
@@ -360,6 +372,7 @@ export function createChorusApi(transport: ShellTransport): ChorusApi {
     announceWebReady: () => invokeBrowser('browser:webReady')({}),
     attachBrowser: invokeBrowser('browser:attach'),
     detachBrowser: invokeBrowser('browser:detach'),
+    closeBrowserTab: invokeBrowser('browser:closeTab'),
     restoreBrowser: invokeBrowser('browser:restore'),
     navigateBrowser: invokeBrowser('browser:navigate'),
     actOnBrowser: invokeBrowser('browser:action'),

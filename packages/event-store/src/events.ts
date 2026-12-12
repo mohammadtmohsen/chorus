@@ -1,5 +1,6 @@
 import { ActorSchema, AgentIdSchema } from '@chorus/shared'
 import { z } from 'zod'
+import { AttributedPassage, PASSAGES_PER_MESSAGE } from './passages.js'
 
 /**
  * The domain event log. This is the source of truth for a conversation —
@@ -198,6 +199,7 @@ export const ChorusEventPayload = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('user.message'),
     text: z.string(),
+    passages: z.array(AttributedPassage).max(PASSAGES_PER_MESSAGE).optional(),
     live: z.boolean().optional(),
     mode: z.enum(['discussion', 'work']).optional(),
   }),

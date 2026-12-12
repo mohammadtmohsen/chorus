@@ -24,6 +24,7 @@ import {
   WORKBENCH_STORAGE_FLUSH_CHANNEL,
   WORKBENCH_STORAGE_FLUSH_RESULT_CHANNEL,
   WORKBENCH_TERMINAL_ENV_CHANNEL,
+  TERMINAL_ENV_DEADLINE_MS,
   WorkbenchConnection,
 } from '../shared/workbench-ipc.js'
 import type { WorkbenchTerminalEnvSource } from './workbench-surface.js'
@@ -1483,25 +1484,36 @@ describe('a zoomed shell and a surface rectangle', () => {
   })
 })
 
-describe('the capture terminal env a surface is told', () => {
+describe('the terminal variables a surface is told', () => {
   const ENV = { name: 'EXPO_PUBLIC_API_BASE_URL', value: 'http://127.0.0.1:30100' }
-  const pull = (sender: FakeWebContents, frame: unknown = sender.mainFrame): unknown =>
-    handlers.get(WORKBENCH_TERMINAL_ENV_CHANNEL)?.({ sender, senderFrame: frame })
+  const pull = (
+    sender: FakeWebContents,
+    cwds: unknown = [],
+    frame: unknown = sender.mainFrame
+  ): unknown =>
+    handlers.get(WORKBENCH_TERMINAL_ENV_CHANNEL)?.(
+      { sender, senderFrame: frame },
+      { cwds, deadline: Date.now() + TERMINAL_ENV_DEADLINE_MS }
+    )
 
   const answering = (
     answer: (place: { readonly host: string; readonly root: string }) => typeof ENV | null
   ): WorkbenchTerminalEnvSource => ({
-    current: answer,
-    ensure: (place) => Promise.resolve(answer(place)),
+    at: (place, cwds) =>
+      Promise.resolve(
+        cwds.map(() => {
+          const env = answer(place)
+          return env === null ? [] : [env]
+        })
+      ),
   })
 
-  it('answers each surface about its own project, decided by the sender', async () => {
+  it('answers each surface about its own project, decided by the sender, folder by folder', async () => {
     const asked: unknown[] = []
     surface.setWorkbenchTerminalEnvSource({
-      current: () => null,
-      ensure: (place) => {
-        asked.push(place)
-        return Promise.resolve(place.root === ROOT_A ? ENV : null)
+      at: (place, cwds) => {
+        asked.push({ place, cwds })
+        return Promise.resolve(cwds.map(() => (place.root === ROOT_A ? [ENV] : [])))
       },
     })
     await openAt(shell, ROOT_A)
@@ -1509,20 +1521,19 @@ describe('the capture terminal env a surface is told', () => {
     await openAt(shell, ROOT_B)
     const b = lastView()
 
-    expect(await pull(a.webContents)).toEqual(ENV)
-    expect(await pull(b.webContents)).toBeNull()
+    expect(await pull(a.webContents, [`${ROOT_A}/mobile`, null])).toEqual([[ENV], [ENV]])
+    expect(await pull(b.webContents)).toEqual([])
     expect(asked).toEqual([
-      { host: LOCAL_HOST, root: ROOT_A },
-      { host: LOCAL_HOST, root: ROOT_B },
+      { place: { host: LOCAL_HOST, root: ROOT_A }, cwds: [`${ROOT_A}/mobile`, null] },
+      { place: { host: LOCAL_HOST, root: ROOT_B }, cwds: [] },
     ])
   })
 
-  it('waits for the listener before answering, and answers null when it cannot be had', async () => {
-    let ready: (env: typeof ENV | null) => void = () => undefined
+  it('waits for the answer, and passes a failure on rather than answering nothing', async () => {
+    let ready: (lists: readonly (readonly (typeof ENV)[])[]) => void = () => undefined
     let failing = false
     surface.setWorkbenchTerminalEnvSource({
-      current: () => null,
-      ensure: () =>
+      at: () =>
         failing
           ? Promise.reject(new Error('port in use'))
           : new Promise((resolve) => {
@@ -1533,17 +1544,64 @@ describe('the capture terminal env a surface is told', () => {
     const view = lastView()
 
     let answered: unknown = 'pending'
-    const pulled = Promise.resolve(pull(view.webContents)).then((env) => {
-      answered = env
+    const pulled = Promise.resolve(pull(view.webContents, [null])).then((lists) => {
+      answered = lists
     })
     await Promise.resolve()
     expect(answered).toBe('pending')
-    ready(ENV)
+    ready([[ENV]])
     await pulled
-    expect(answered).toEqual(ENV)
+    expect(answered).toEqual([[ENV]])
 
     failing = true
-    expect(await pull(view.webContents)).toBeNull()
+    await expect(pull(view.webContents, [null])).rejects.toThrow('port in use')
+  })
+
+  it('refuses folders that are not a short list of paths', async () => {
+    const asked = vi.fn(() => Promise.resolve([]))
+    surface.setWorkbenchTerminalEnvSource({ at: asked })
+    await openAt(shell, ROOT_A)
+    const view = lastView()
+    const send = (request: unknown): unknown =>
+      handlers.get(WORKBENCH_TERMINAL_ENV_CHANNEL)?.(
+        { sender: view.webContents, senderFrame: view.webContents.mainFrame },
+        request
+      )
+    const soon = Date.now() + TERMINAL_ENV_DEADLINE_MS
+    const requests = [
+      undefined,
+      [],
+      { cwds: [] },
+      { cwds: [], deadline: 'soon' },
+      { cwds: [], deadline: Number.POSITIVE_INFINITY },
+      ...[undefined, '/repo', [''], [7], [{ path: '/repo' }], Array(257).fill(null)].map(
+        (cwds) => ({ cwds, deadline: soon })
+      ),
+    ]
+
+    for (const request of requests) {
+      expect(() => send(request)).toThrow(/malformed terminal folders/)
+    }
+    expect(asked).not.toHaveBeenCalled()
+  })
+
+  it('holds a surface to the deadline main allows, however far off it asks', async () => {
+    const deadlines: number[] = []
+    surface.setWorkbenchTerminalEnvSource({
+      at: (_place, cwds, deadline) => {
+        deadlines.push(deadline)
+        return Promise.resolve(cwds.map(() => []))
+      },
+    })
+    await openAt(shell, ROOT_A)
+    const view = lastView()
+
+    await handlers.get(WORKBENCH_TERMINAL_ENV_CHANNEL)?.(
+      { sender: view.webContents, senderFrame: view.webContents.mainFrame },
+      { cwds: [null], deadline: Date.now() + 10 * TERMINAL_ENV_DEADLINE_MS }
+    )
+
+    expect(deadlines[0]).toBeLessThanOrEqual(Date.now() + TERMINAL_ENV_DEADLINE_MS)
   })
 
   it('knows which local roots have an editor open', async () => {
@@ -1560,44 +1618,86 @@ describe('the capture terminal env a surface is told', () => {
     const view = lastView()
 
     expect(() => pull(shell)).toThrow(/unknown workbench surface/)
-    expect(() => pull(view.webContents, { processId: 1, frameToken: randomUUID() })).toThrow(
+    expect(() => pull(view.webContents, [], { processId: 1, frameToken: randomUUID() })).toThrow(
       /unknown workbench surface/
     )
-    expect(() => pull(view.webContents, null)).toThrow(/unknown workbench surface/)
+    expect(() => pull(view.webContents, [], null)).toThrow(/unknown workbench surface/)
   })
 
-  it('pushes every open surface its own current answer, without preparing anything', async () => {
-    let capturing = false
-    let ensured = 0
-    surface.setWorkbenchTerminalEnvSource({
-      current: (place) => (capturing && place.root === ROOT_A ? ENV : null),
-      ensure: () => {
-        ensured += 1
-        return Promise.resolve(null)
-      },
-    })
-    await openAt(shell, ROOT_A)
-    const a = lastView()
-    await openAt(shell, ROOT_B)
-    const b = lastView()
-
-    capturing = true
-    surface.refreshWorkbenchTerminalEnv()
-    capturing = false
-    surface.refreshWorkbenchTerminalEnv()
-
-    expect(a.webContents.sent).toEqual([ENV, null])
-    expect(b.webContents.sent).toEqual([null, null])
-    expect(ensured).toBe(0)
-  })
-
-  it('answers null, never a stale value, when no source is installed', async () => {
+  it('fails, never answers a stale value, when no source is installed', async () => {
     await openAt(shell, ROOT_A)
     const view = lastView()
 
-    surface.refreshWorkbenchTerminalEnv()
-    expect(view.webContents.sent).toEqual([null])
-    expect(await pull(view.webContents)).toBeNull()
+    await expect(pull(view.webContents, [null])).rejects.toThrow(/unavailable/)
+  })
+})
+
+describe('asking the engine for terminal variables', () => {
+  const ENV = { name: 'EXPO_PUBLIC_API_BASE_URL', value: 'http://127.0.0.1:30100' }
+  const PLACE = { host: LOCAL_HOST, root: ROOT_A }
+
+  const soon = (): number => Date.now() + TERMINAL_ENV_DEADLINE_MS
+  const ask = (
+    invoke: (channel: string, request: unknown, timeoutMs: number) => Promise<unknown>,
+    cwds: readonly (string | null)[],
+    deadline = soon()
+  ): Promise<readonly (readonly (typeof ENV)[])[]> =>
+    surface.askEngineTerminalEnv(invoke, PLACE, cwds, deadline)
+
+  it('asks by folder within the time left and checks the answer', async () => {
+    const invoke = vi.fn<
+      (channel: string, request: unknown, timeoutMs: number) => Promise<unknown>
+    >(() => Promise.resolve([[ENV], []]))
+
+    expect(await ask(invoke, [null, `${ROOT_A}/mobile`])).toEqual([[ENV], []])
+    expect(invoke).toHaveBeenCalledExactlyOnceWith(
+      'workbench:terminalEnvAt',
+      { place: PLACE, cwds: [null, `${ROOT_A}/mobile`] },
+      expect.any(Number)
+    )
+    expect(invoke.mock.calls[0]?.[2]).toBeLessThanOrEqual(TERMINAL_ENV_DEADLINE_MS)
+
+    invoke.mockResolvedValueOnce({ name: ENV.name })
+    await expect(ask(invoke, [null])).rejects.toThrow()
+  })
+
+  it('sends nothing once the deadline has passed', async () => {
+    const invoke = vi.fn((): Promise<unknown> => Promise.resolve([[ENV]]))
+
+    await expect(ask(invoke, [null], Date.now() - 1)).rejects.toThrow('terminal-env-expired')
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('falls back to an older engine’s one variable for every terminal, and only for that refusal', async () => {
+    const invoke = vi.fn<
+      (channel: string, request: unknown, timeoutMs: number) => Promise<unknown>
+    >((channel) =>
+      channel === 'workbench:terminalEnvAt'
+        ? Promise.reject(new Error('channel-refused'))
+        : Promise.resolve(ENV)
+    )
+
+    expect(await ask(invoke, [null, `${ROOT_A}/mobile`])).toEqual([[ENV], [ENV]])
+    expect(invoke).toHaveBeenLastCalledWith(
+      'workbench:terminalEnvFor',
+      { place: PLACE, ensure: true },
+      expect.any(Number)
+    )
+    const remaining = invoke.mock.calls.at(-1)?.[2] ?? Infinity
+    expect(remaining).toBeGreaterThan(0)
+    expect(remaining).toBeLessThanOrEqual(TERMINAL_ENV_DEADLINE_MS)
+
+    invoke.mockImplementation((channel: string) =>
+      channel === 'workbench:terminalEnvAt'
+        ? Promise.reject(new Error('channel-refused'))
+        : Promise.resolve(null)
+    )
+    expect(await ask(invoke, [null])).toEqual([[]])
+
+    invoke.mockClear()
+    invoke.mockImplementation(() => Promise.reject(new Error('engine-client-closed')))
+    await expect(ask(invoke, [null])).rejects.toThrow('engine-client-closed')
+    expect(invoke).toHaveBeenCalledOnce()
   })
 })
 
@@ -1926,6 +2026,29 @@ describe('which repository the editor’s merge request section follows', () => 
       await Promise.all([succeeded, failed])
       expect(view.webContents.sentOn(WORKBENCH_REVIEW_CHANGED_CHANNEL)).toEqual([])
       expect(shown(view)).toEqual([''])
+    } finally {
+      surface.registerWorkbenchHandlers(undefined)
+    }
+  })
+
+  it('follows a review started in another repository before any of its files opens', async () => {
+    try {
+      const view = await openProject()
+      expect(shown(view)).toEqual([''])
+      surface.publishWorkbenchReview(shell as never, {
+        projectId: 'tpa',
+        repo: null,
+        atRoot: false,
+        repoPath: 'mobile',
+        revision: 2,
+        review: { mr: { iid: 7 } } as never,
+      })
+      const pushed = view.webContents.sentOn(WORKBENCH_REVIEW_CHANGED_CHANNEL).at(-1) as {
+        repoPath: string
+        revision: number
+      }
+      expect(pushed).toMatchObject({ repoPath: 'mobile', revision: 2 })
+      expect(shown(view)).toEqual(['mobile'])
     } finally {
       surface.registerWorkbenchHandlers(undefined)
     }

@@ -1,11 +1,19 @@
 /** @vitest-environment jsdom */
-import { act, cleanup, fireEvent, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, within } from '@testing-library/react'
 import type { ComponentProps } from 'react'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Composer } from './Composer.js'
+import { Session } from './Session.js'
+import { EMPTY_CONVERSATION_NOTE } from '@chorus/shared'
+import { EMPTY_VIEW } from './transcript.js'
+import { usePassages } from './usePassages.js'
+import type { IpcRequest, IpcResponse, PassageHead } from '../../shared/ipc.js'
 
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({
+    t: (key: string, values?: { length?: string }) =>
+      key === 'conversation.passageCount' && values?.length !== undefined ? values.length : key,
+  }),
 }))
 
 class FakeObserver {
@@ -18,8 +26,9 @@ class FakeObserver {
   }
 }
 
-const sendMessage = vi.fn((_request: { conversationId: string; text: string }) =>
-  Promise.resolve({ targets: [] })
+const sendMessage = vi.fn(
+  (_request: IpcRequest<'conversation:send'>): Promise<IpcResponse<'conversation:send'>> =>
+    Promise.resolve({ targets: [] })
 )
 const setAnswerStyle = vi.fn((_request: { conversationId: string; on?: boolean }) =>
   Promise.resolve({ styleOn: false })
@@ -27,6 +36,7 @@ const setAnswerStyle = vi.fn((_request: { conversationId: string; on?: boolean }
 
 beforeAll(() => {
   vi.stubGlobal('ResizeObserver', FakeObserver)
+  vi.stubGlobal('matchMedia', () => ({ matches: true }))
   const dom = globalThis as typeof globalThis & { jsdom: { window: Window } }
   vi.stubGlobal('localStorage', dom.jsdom.window.localStorage)
 })
@@ -261,4 +271,293 @@ describe('a composer waiting for a restart', () => {
     expect(view.queryByText('conversation.readyToSend')).toBeNull()
     expect(view.queryByText('conversation.restartingHint')).toBeNull()
   })
+})
+
+describe('pending passages', () => {
+  const head = (passageId: string, length: number): PassageHead => ({
+    passageId,
+    length,
+    createdAt: 1,
+    sourceTitle: passageId,
+    sourceProjectId: 'mobile',
+    verified: true,
+  })
+  const failRead = (reason: unknown): never => {
+    throw reason
+  }
+
+  function source(heads: PassageHead[]) {
+    let notify: ((push: { conversationId: string }) => void) | undefined
+    const stop = vi.fn()
+    const read = vi.fn(() => Promise.resolve({ passages: [...heads] }))
+    const dismiss = vi.fn(() => Promise.resolve({ ok: true }))
+    Object.assign(window.chorus, {
+      readPassages: read,
+      onPassagesChanged: (listener: (push: { conversationId: string }) => void) => {
+        notify = listener
+        return stop
+      },
+      dismissPassage: dismiss,
+    })
+    return { read, stop, dismiss, push: (conversationId: string) => notify?.({ conversationId }) }
+  }
+
+  function renderDestination(heads: PassageHead[]) {
+    const api = source(heads)
+    Object.assign(window.chorus, {
+      onEvents: () => () => undefined,
+      transcript: () => Promise.resolve({ events: [], throughSeq: 0 }),
+      onConversationNote: () => () => undefined,
+      prepareConversationNoteJournal: () => Promise.resolve(),
+      onConversationNoteJournal: () => () => undefined,
+      readConversationNoteJournal: () => ({ ok: true, matched: true, current: null }),
+      getConversationNote: () => Promise.resolve(EMPTY_CONVERSATION_NOTE),
+    })
+    const ui = render(
+      <Session
+        session={{
+          conversationId: 'c1',
+          projectId: 'mobile',
+          cwd: '/project',
+          profileId: 'default',
+          participants: ['claude', 'codex'],
+          title: 'Release',
+        }}
+        active={false}
+        explainLanguage=""
+        carry={{
+          view: EMPTY_VIEW,
+          draft: '',
+          attached: [{ path: '/tmp/shot.png', name: 'shot.png', bytes: 3, dataUrl: null }],
+          following: true,
+          scrollTop: 0,
+        }}
+        passageDirectory={() => ({ chats: [], projects: [] })}
+        onActivate={vi.fn()}
+        onForward={vi.fn()}
+        onRestart={vi.fn()}
+        onCarry={vi.fn()}
+        onDraftReader={vi.fn()}
+        onPromoteAside={vi.fn()}
+      />
+    )
+    return { ...ui, api }
+  }
+
+  it('reads only when enabled, on mount and on its own push, preserving checkbox choices', async () => {
+    const data = [head('B', 30), head('C', 50)]
+    const api = source(data)
+    const hook = renderHook(({ enabled }) => usePassages('A', enabled, failRead), {
+      initialProps: { enabled: false },
+    })
+    expect(api.read).not.toHaveBeenCalled()
+    hook.rerender({ enabled: true })
+    await act(() => Promise.resolve())
+    expect(api.read).toHaveBeenCalledExactlyOnceWith({ conversationId: 'A' })
+    expect(hook.result.current.ids).toEqual(['B', 'C'])
+    act(() => {
+      hook.result.current.toggle('B')
+    })
+    act(() => api.push('elsewhere'))
+    expect(api.read).toHaveBeenCalledTimes(1)
+    data.push(head('D', 200))
+    act(() => api.push('A'))
+    await act(() => Promise.resolve())
+    expect(api.read).toHaveBeenCalledTimes(2)
+    expect(hook.result.current.ids).toEqual(['C', 'D'])
+    hook.result.current.dismiss('C')
+    expect(api.dismiss).toHaveBeenCalledWith({ conversationId: 'A', passageId: 'C' })
+    hook.unmount()
+    expect(api.stop).toHaveBeenCalledOnce()
+  })
+
+  it('enforces both message limits and enables a checkbox once it fits', async () => {
+    const heads = Array.from({ length: 10 }, (_, index) => head(String(index), 3000))
+    heads.push(head('small', 1), head('large', 15_000))
+    const ui = renderDestination(heads)
+    await act(() => Promise.resolve())
+    const chips = ui.getByRole('region', { name: 'conversation.passages' })
+    const boxes = chips.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')
+    const small = boxes.item(10)
+    const large = boxes.item(11)
+    expect([...boxes].filter((box) => box.checked)).toHaveLength(10)
+    expect(small.disabled).toBe(true)
+    fireEvent.click(boxes.item(0))
+    expect(small.disabled).toBe(false)
+    expect(large.disabled).toBe(true)
+    large.click()
+    expect(large.checked).toBe(false)
+    fireEvent.click(boxes.item(1))
+    expect(large.disabled).toBe(false)
+    fireEvent.click(large)
+    expect(large.checked).toBe(true)
+    expect(within(chips).getByRole('status').textContent).toBe((39_000).toLocaleString())
+  })
+
+  it('sends a snapshot of the checked ids and keeps the draft and attachments on a stale send', async () => {
+    const data = [head('B', 10), head('C', 10)]
+    const ui = renderDestination(data)
+    const { api } = ui
+    await act(() => Promise.resolve())
+    fireEvent.click(
+      ui.container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]').item(0)
+    )
+    let finish: (answer: IpcResponse<'conversation:send'>) => void = () => {
+      throw new Error('send did not start')
+    }
+    sendMessage.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    )
+    const { box } = parts(ui.container)
+    fireEvent.change(box, { target: { value: 'Use the mobile findings' } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    await act(() => Promise.resolve())
+    expect(sendMessage.mock.lastCall?.[0].passageIds).toEqual(['C'])
+    data.push(head('later', 10))
+    act(() => api.push('c1'))
+    await act(() => Promise.resolve())
+    expect(sendMessage.mock.lastCall?.[0].passageIds).toEqual(['C'])
+    data.splice(1, 1)
+    await act(async () => {
+      finish({ targets: [], stale: true })
+      await Promise.resolve()
+    })
+    expect(box.value).toBe('Use the mobile findings')
+    expect(ui.getByRole('button', { name: 'attachments.remove' })).toBeTruthy()
+    expect(api.read).toHaveBeenCalledTimes(3)
+    expect(ui.getByText('conversation.passagesStale')).toBeTruthy()
+    fireEvent.keyDown(box, { key: 'Enter' })
+    await act(() => Promise.resolve())
+    expect(sendMessage.mock.lastCall?.[0].passageIds).toEqual(['later'])
+    expect(box.value).toBe('')
+    expect(ui.queryByRole('button', { name: 'attachments.remove' })).toBeNull()
+  })
+
+  it.each(['/status', '/stop'])('leaves chips pending for %s', async (text) => {
+    const { container } = render(
+      <Composer {...props(false)} initial={{ attached: [] }} passageIds={['mobile']} />
+    )
+    const { box } = parts(container)
+    fireEvent.change(box, { target: { value: text } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    await act(() => Promise.resolve())
+    expect(sendMessage.mock.lastCall?.[0]).toMatchObject({ text })
+    expect(sendMessage.mock.lastCall?.[0]).not.toHaveProperty('passageIds')
+  })
+})
+
+it('passes the original selection through the picker, and sends a whole reply back to its origin', async () => {
+  const pass = vi.fn().mockResolvedValue({ projectId: 'p', title: 'Archive', open: false })
+  const reveal = vi.fn().mockResolvedValue({ open: true })
+  const reply = 'The mobile fix is ready.'
+  Object.assign(window.chorus, {
+    transcript: () =>
+      Promise.resolve({
+        events: [
+          {
+            id: 'reply',
+            seq: 1,
+            conversationId: 'source',
+            createdAt: 1,
+            actor: 'claude',
+            type: 'agent.message.completed',
+            payload: { itemRef: 'item', text: reply },
+          },
+        ],
+        throughSeq: 1,
+        state: {
+          approvals: [],
+          questions: [],
+          working: [],
+          usageByActor: {},
+          assignment: {
+            linked: true,
+            boundTaskId: null,
+            parent: { conversationId: 'parent', title: 'Release' },
+          },
+        },
+      }),
+    onEvents: () => () => undefined,
+    onPassagesChanged: () => () => undefined,
+    readPassages: () => Promise.resolve({ passages: [] }),
+    passPassage: pass,
+    revealPassage: reveal,
+    findConversations: () => Promise.resolve({ conversations: [], more: false }),
+    setWorkbenchVisible: () => Promise.resolve({ stills: [] }),
+  })
+  const session = {
+    conversationId: 'source',
+    projectId: 'p',
+    participants: ['claude' as const],
+    cwd: '/project',
+    profileId: 'default',
+    title: 'Research',
+    starting: true,
+  }
+  const directory = () => ({
+    chats: [{ conversationId: 'target', projectId: 'p', title: 'Archive' }],
+    projects: [{ id: 'p', name: 'Mobile' }],
+  })
+  const input = {
+    session,
+    active: false,
+    explainLanguage: '',
+    onActivate: vi.fn(),
+    onRestart: vi.fn(),
+    onForward: vi.fn(),
+    onCarry: vi.fn(),
+    onDraftReader: vi.fn(),
+    onPromoteAside: vi.fn(),
+  }
+  const ui = render(<Session {...input} />)
+  await act(() => Promise.resolve())
+  expect(ui.queryByRole('button', { name: 'conversation.sendTo' })).toBeNull()
+  ui.rerender(<Session {...input} passageDirectory={directory} />)
+  await act(() => Promise.resolve())
+  const words = ui.getByText(reply)
+  const range = document.createRange()
+  const node = words.firstChild
+  if (node === null) throw new Error('reply missing')
+  range.setStart(node, 4)
+  range.setEnd(node, 14)
+  Object.defineProperty(range, 'getBoundingClientRect', { value: () => new DOMRect(0, 0, 80, 20) })
+  window.getSelection()?.removeAllRanges()
+  window.getSelection()?.addRange(range)
+  expect(window.getSelection()?.toString()).toBe('mobile fix')
+  expect(words.closest('.score-content')).not.toBeNull()
+  fireEvent.mouseUp(words)
+  const pill = ui.container.querySelector<HTMLElement>('.quote-offer')
+  if (pill === null) throw new Error('selection actions missing')
+  expect(within(pill).getByRole('button', { name: 'conversation.backTo' })).toBeTruthy()
+  fireEvent.click(within(pill).getByRole('button', { name: 'conversation.sendTo' }))
+  expect(window.getSelection()?.toString()).toBe('')
+  fireEvent.click(ui.getByRole('option', { name: 'Archive' }))
+  await act(() => Promise.resolve())
+  expect(pass).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      sourceConversationId: 'source',
+      conversationId: 'target',
+      text: 'mobile fix',
+      sourceEventIds: ['reply'],
+      wholeReply: false,
+    })
+  )
+  expect(ui.getByText('conversation.savedTo')).toBeTruthy()
+  expect(reveal).not.toHaveBeenCalled()
+  pass.mockResolvedValueOnce({ projectId: 'p', title: 'Release', open: true })
+  fireEvent.click(ui.getByRole('button', { name: 'conversation.backTo' }))
+  await act(() => Promise.resolve())
+  expect(pass).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      conversationId: 'parent',
+      text: reply,
+      sourceEventIds: ['reply'],
+      wholeReply: true,
+    })
+  )
+  expect(reveal).toHaveBeenCalledWith({ conversationId: 'parent', projectId: 'p' })
+  expect(ui.queryByText('conversation.savedTo')).toBeNull()
 })

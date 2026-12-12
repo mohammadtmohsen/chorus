@@ -1,10 +1,10 @@
 import { openDriveStore, type DriveStore } from '@chorus/drive-store'
 import type { DriveEvent } from '@chorus/drive-protocol'
 import { ProcessCleanupError } from '@chorus/shared/process-tree'
-import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync } from 'node:fs'
 import { TRANSCRIPT_TYPES } from '../shared/transcript-events.js'
 import { homedir } from 'node:os'
-import { basename, join, resolve as resolvePreviewPath } from 'node:path'
+import { basename, join, resolve as resolvePreviewPath, sep } from 'node:path'
 import {
   ClaudeAdapter,
   ClaudeGenerationWorker,
@@ -67,6 +67,7 @@ import {
 import type { HostPorts, SecretsPort } from './host-ports.js'
 import { editorApprovalRequest } from './editor-preview.js'
 import type { WorkbenchPlace } from './project-root.js'
+import { canonicalPath } from './real-path.js'
 import {
   AppNoteStore,
   canonicalKey,
@@ -111,6 +112,7 @@ import {
   SupervisedSession,
   withCallRule,
   withCatchup,
+  withMessagePassages,
   type CarryoverOptions,
   type CarryoverSource,
   type PermissionProfile,
@@ -131,7 +133,11 @@ import {
   type Logger,
 } from '@chorus/shared'
 import {
+  PASSAGE_MAX_LENGTH,
   terminalRefKey,
+  type IpcRequest,
+  type IpcResponse,
+  type PassagesChanged,
   type ActivityPush,
   type AttentionEvent,
   type ContextUsagePush,
@@ -190,7 +196,9 @@ import {
   type FolderRefusal,
   type ProjectRepos,
 } from './project-repos.js'
-import { projectReader } from './project-read.js'
+import { projectReader, type ReadSource, type ReadUnit } from './project-read.js'
+import { copyIncludedFiles, type Repo } from '@chorus/workspace'
+import { detectScripts } from './project-scripts.js'
 import type { ConsoleReadRequest, ConsoleRunRequest } from './browser-console.js'
 import { resolveShell } from './shell.js'
 import { AdbReverse, readRememberedDevices, writeRememberedDevices } from './adb-reverse.js'
@@ -997,6 +1005,7 @@ function withTimeout<T>(work: Promise<T>, ms: number, reason: string | Error): P
 
 export interface SendResult {
   readonly targets: readonly AgentId[]
+  readonly stale?: true
 }
 
 /** What a restore hands back. Named so the single-flight guard and the work it
@@ -1144,6 +1153,7 @@ export class ChorusRuntime {
   private readonly traffic: ProjectTrafficRegistry
   private readonly runner: ProjectRunner
   private readonly leases = new FolderLeases()
+  private readonly worktreeSetups = new Map<string, Promise<void>>()
   private repos: Pick<ProjectRepos, 'resolve' | 'resolveOpen' | 'knownReposOf'> | null = null
   private browserConsoles: ProjectConsoles | null = null
   /**
@@ -1175,6 +1185,7 @@ export class ChorusRuntime {
     { readonly sessionRef: string; readonly usage: ContextWindow }
   >()
   private onTasks: ((push: TasksPush) => void) | undefined
+  private readonly passageListeners = new Set<(push: PassagesChanged) => void>()
   private readonly noteListeners = new Set<(push: ConversationNotePush) => void>()
   private onConversations: (() => void) | undefined
   private onActivity: ((push: ActivityPush) => void) | undefined
@@ -1308,7 +1319,6 @@ export class ChorusRuntime {
     this.traffic.subscribe((push) => {
       if (push.kind !== 'state') return
       this.adbReverse.sync(this.traffic.capturingPorts())
-      this.ports.editor.refreshTerminalEnv()
     })
     this.adbReverse.onChange(() => {
       this.traffic.setForwarded((port) => this.adbReverse.forwarded(port))
@@ -1325,6 +1335,11 @@ export class ChorusRuntime {
         process.kill(pid, signal)
       },
       log: this.log,
+      install: (projectId, repo) => this.worktreeInstall(projectId, repo),
+      installed: (projectId, repo) => {
+        const folder = this.worktreeFolder(projectId, repo)
+        if (folder !== null) this.projects.startWorktreeInstall(folder)
+      },
     })
     /*
      * The tap observes; it does not read history. A terminal running Metro holds
@@ -1349,6 +1364,85 @@ export class ChorusRuntime {
 
   useRepos(repos: Pick<ProjectRepos, 'resolve' | 'resolveOpen' | 'knownReposOf'>): void {
     this.repos = repos
+  }
+
+  private worktreeFolder(
+    projectId: string,
+    repo: string | undefined
+  ): {
+    readonly host: string
+    readonly key: string
+    readonly root: string
+    readonly worktree: Repo
+    readonly main: Repo | null
+  } | null {
+    const project = this.projects.get(projectId)
+    const resolved = repo === undefined ? null : this.repos?.resolve(projectId, repo)
+    if (project === null || resolved?.kind !== 'repo' || resolved.repo.worktreeOf === null) {
+      return null
+    }
+    const main = this.repos?.resolve(projectId, resolved.repo.worktreeOf)
+    return {
+      host: project.host,
+      key: resolved.repo.id,
+      root: resolved.repo.root,
+      worktree: resolved.repo,
+      main: main?.kind === 'repo' ? main.repo : null,
+    }
+  }
+
+  private async worktreeInstall(
+    projectId: string,
+    repo: string | undefined
+  ): Promise<string | null> {
+    const folder = this.worktreeFolder(projectId, repo)
+    if (folder === null) return null
+    if (folder.host === LOCAL_HOST && folder.main !== null) {
+      this.setUpWorktree(projectId, folder.worktree, folder.main)
+      await this.worktreeSetups.get(`${folder.host}\u0000${folder.key}`)
+      if (this.projects.worktreeSetup(folder)?.filesCopiedAt === null) {
+        throw new Error('a worktree’s ignored files were not copied')
+      }
+    }
+    const root = folder.root
+    if (!existsSync(join(root, 'package.json')) || existsSync(join(root, 'node_modules'))) {
+      return null
+    }
+    if (this.projects.worktreeSetup(folder)?.installStartedAt !== null) return null
+    const { manager } = await detectScripts(root)
+    return `${manager} install`
+  }
+
+  setUpWorktree(projectId: string, worktree: Repo, main: Repo): void {
+    const project = this.projects.get(projectId)
+    if (project?.host !== LOCAL_HOST) return
+    const folder = { host: project.host, key: worktree.id, root: worktree.root }
+    const setup = this.projects.worktreeSetup(folder)
+    if (setup === null || (setup.seededAt !== null && setup.filesCopiedAt !== null)) return
+    const key = `${folder.host}\u0000${folder.key}`
+    const previous = this.worktreeSetups.get(key) ?? Promise.resolve()
+    const next = previous
+      .then(async () => {
+        const now = this.projects.worktreeSetup(folder)
+        if (now === null) return
+        if (now.seededAt === null) {
+          this.projects.seedWorktree({ host: project.host, key: main.id, root: main.root }, folder)
+        }
+        if (now.filesCopiedAt === null) {
+          await copyIncludedFiles(main.root, worktree.root)
+          this.projects.markWorktreeFiles(folder)
+        }
+      })
+      .catch((error: unknown) => {
+        this.log.warn('a worktree could not be set up', {
+          worktree: worktree.root,
+          message: error instanceof Error ? error.message : String(error),
+        })
+      })
+      .finally(() => {
+        if (this.worktreeSetups.get(key) === next) this.worktreeSetups.delete(key)
+      })
+    this.worktreeSetups.set(key, next)
   }
 
   runProject(projectId: string, repo: string | undefined): RunProject | null {
@@ -1377,10 +1471,8 @@ export class ChorusRuntime {
   private folderKeyOf(projectId: string, repo: string | undefined): string | null {
     const project = this.projects.get(projectId)
     if (project === null) return null
-    const key =
-      repo === undefined
-        ? canonicalKey(project.canonicalRoot, platformCaseSensitivity())
-        : this.repoFolder(projectId, repo)?.key
+    if (repo === undefined) return ownFolderKey(project)
+    const key = this.repoFolder(projectId, repo)?.key
     return key === undefined ? null : `${project.host}\u0000${key}`
   }
 
@@ -1463,19 +1555,76 @@ export class ChorusRuntime {
     }
   }
 
-  terminalEnvFor(place: WorkbenchPlace): WorkbenchTerminalEnv | null {
-    if (place.host !== LOCAL_HOST) return null
+  async terminalEnvAt(
+    place: WorkbenchPlace,
+    cwds: readonly (string | null)[]
+  ): Promise<WorkbenchTerminalEnv[][]> {
+    const none = cwds.map((): WorkbenchTerminalEnv[] => [])
+    if (place.host !== LOCAL_HOST) return none
     const project = this.projects.findByPlace(place)
-    if (project === null) return null
-    return terminalEnvOf(this.traffic.state(project.id))
+    if (project === null || this.editorTerminalsRefused(project.id)) return none
+    await this.prepareTerminalTraffic(project.id, undefined)
+    if (this.editorTerminalsRefused(project.id)) return none
+    const own = this.folderKeyOf(project.id, undefined)
+    if (own === null) return none
+    const keys = cwds.map((cwd) => (cwd === null ? own : this.terminalFolderKey(project.host, cwd)))
+    if (keys.some((key) => key !== own && withinFolder(key, own))) {
+      await this.repos?.resolveOpen(project.id, undefined)
+      if (this.editorTerminalsRefused(project.id)) return none
+    }
+    const folders = keys.map((key) =>
+      withinFolder(key, own) ? { repo: this.repoContaining(project.id, key) } : null
+    )
+    for (const repo of new Set(folders.map((folder) => folder?.repo))) {
+      if (repo === undefined) continue
+      await this.prepareTerminalTraffic(project.id, repo)
+      if (this.editorTerminalsRefused(project.id)) return none
+    }
+    return folders.map((folder) =>
+      folder === null ? [] : this.folderVariables(project.id, folder.repo)
+    )
   }
 
-  async ensureTerminalEnv(place: WorkbenchPlace): Promise<WorkbenchTerminalEnv | null> {
-    if (place.host !== LOCAL_HOST) return null
-    const project = this.projects.findByPlace(place)
-    if (project === null) return null
-    await this.traffic.prepare(project.id)
-    return terminalEnvOf(this.traffic.state(project.id))
+  private editorTerminalsRefused(projectId: string): boolean {
+    return this.projectTerminalClosed(projectId) || this.terminals.shellsRefused(projectId)
+  }
+
+  private terminalFolderKey(host: string, cwd: string): string {
+    const path = physicalPath(cwd)
+    return `${host}\u0000${platformCaseSensitivity() ? path : path.toLowerCase()}`
+  }
+
+  private async prepareTerminalTraffic(projectId: string, repo: string | undefined): Promise<void> {
+    try {
+      await this.traffic.prepare(projectId, repo)
+    } catch (error) {
+      this.log.warn('editor terminal Traffic could not be prepared', {
+        projectId,
+        ...(repo === undefined ? {} : { repo }),
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  private repoContaining(projectId: string, at: string): string | undefined {
+    const project = this.projects.get(projectId)
+    if (project === null) return undefined
+    const own = this.folderKeyOf(projectId, undefined)
+    let deepest: { readonly repo: string; readonly key: string } | null = null
+    for (const repo of this.repos?.knownReposOf(projectId) ?? []) {
+      const key = `${project.host}\u0000${repo.id}`
+      if (key === own || !withinFolder(at, key)) continue
+      if (deepest === null || key.length > deepest.key.length) deepest = { repo: repo.id, key }
+    }
+    return deepest?.repo
+  }
+
+  private folderVariables(projectId: string, repo: string | undefined): WorkbenchTerminalEnv[] {
+    const redirect = terminalEnvOf(this.traffic.state(projectId, repo))
+    return [
+      ...(redirect === null ? [] : [redirect]),
+      ...devPortEnv(this.runProject(projectId, repo)?.devPort ?? null),
+    ]
   }
 
   private shellRoot(projectId: string, repo: string | undefined): string | null {
@@ -1487,11 +1636,7 @@ export class ChorusRuntime {
   }
 
   private shellEnv(projectId: string, repo: string | undefined): NodeJS.ProcessEnv {
-    const redirect = terminalEnvOf(this.traffic.state(projectId, repo))
-    const extra = [
-      ...(redirect === null ? [] : [redirect]),
-      ...devPortEnv(this.runProject(projectId, repo)?.devPort ?? null),
-    ]
+    const extra = this.folderVariables(projectId, repo)
     return extra.length === 0
       ? process.env
       : { ...process.env, ...Object.fromEntries(extra.map(({ name, value }) => [name, value])) }
@@ -1644,6 +1789,17 @@ export class ChorusRuntime {
    */
   onTasksReported(listener: (push: TasksPush) => void): void {
     this.onTasks = listener
+  }
+
+  onPassagesChanged(listener: (push: PassagesChanged) => void): () => void {
+    this.passageListeners.add(listener)
+    return () => {
+      this.passageListeners.delete(listener)
+    }
+  }
+
+  private emitPassages(conversationId: string): void {
+    for (const listener of this.passageListeners) listener({ conversationId })
   }
 
   onNoteChanged(listener: (push: ConversationNotePush) => void): () => void {
@@ -2354,6 +2510,110 @@ export class ChorusRuntime {
     }
   }
 
+  passPassage(
+    request: IpcRequest<'conversation:passPassage'>
+  ): IpcResponse<'conversation:passPassage'> {
+    const source = this.store.conversationById(request.sourceConversationId)
+    const target = this.store.conversationById(request.conversationId)
+    if (source === null || target === null) throw new Error(mainT('passage.noChat'))
+    if (source.kind !== null || target.kind !== null) throw new Error(mainT('passage.notAChat'))
+    if (source.conversationId === target.conversationId) throw new Error(mainT('passage.sameChat'))
+    if (source.projectId !== target.projectId) throw new Error(mainT('passage.otherProject'))
+    if (request.wholeReply && request.sourceEventIds.length !== 1)
+      throw new Error(mainT('passage.notFromChat'))
+    const said: string[] = []
+    let previousSeq = 0
+    for (const id of request.sourceEventIds) {
+      const event = this.store.eventIn(source.conversationId, id)
+      if (event === null || event.seq <= previousSeq) throw new Error(mainT('passage.notFromChat'))
+      previousSeq = event.seq
+      const payload = event.payload
+      if (payload.type === 'agent.message.completed' && isAgentId(event.actor)) {
+        said.push(payload.text)
+      } else if (!request.wholeReply && payload.type === 'user.message' && event.actor === 'user') {
+        said.push(payload.text)
+      } else if (
+        !request.wholeReply &&
+        payload.type === 'userinput.requested' &&
+        isAgentId(event.actor)
+      ) {
+        said.push(questionSetText(payload.request))
+      } else {
+        throw new Error(mainT('passage.notFromChat'))
+      }
+    }
+    if (said.length === 0) throw new Error(mainT('passage.notFromChat'))
+    const joined = said.join('\n\n')
+    const text = request.wholeReply ? joined : request.text.trim()
+    if (text.trim() === '') throw new Error(mainT('passage.notFromChat'))
+    if (text.length > PASSAGE_MAX_LENGTH) throw new Error(mainT('passage.tooLong'))
+    const verified = request.wholeReply || containsPassage({ said: joined, excerpt: text })
+    let added: boolean
+    try {
+      added = this.store.addPassage({
+        id: request.passId,
+        conversationId: target.conversationId,
+        sourceConversationId: source.conversationId,
+        sourceProjectId: source.projectId,
+        sourceTitle: source.title,
+        sourceEventIds: request.sourceEventIds,
+        verified,
+        text,
+        createdAt: Date.now(),
+      })
+    } catch (error) {
+      if (error instanceof Error && error.message === 'passage-id-conflict')
+        throw new Error(mainT('passage.conflict'), { cause: error })
+      if (error instanceof Error && error.message === 'passage-size')
+        throw new Error(mainT('passage.tooLong'), { cause: error })
+      throw error
+    }
+    if (added) this.emitPassages(target.conversationId)
+    return {
+      projectId: target.projectId,
+      title: target.title,
+      open: this.active.has(target.conversationId),
+    }
+  }
+
+  readPassages(conversationId: string): IpcResponse<'conversation:passages'> {
+    return { passages: this.store.pendingPassageHeads(conversationId) }
+  }
+
+  dismissPassage(conversationId: string, passageId: string): boolean {
+    const dismissed = this.store.dismissPassage(conversationId, passageId)
+    if (dismissed) this.emitPassages(conversationId)
+    return dismissed
+  }
+
+  findConversations(request: IpcRequest<'conversation:find'>): IpcResponse<'conversation:find'> {
+    const { query, page, excludeConversationId } = request
+    const source =
+      excludeConversationId === undefined
+        ? null
+        : this.store.conversationById(excludeConversationId)
+    if (excludeConversationId !== undefined && source === null) {
+      return { conversations: [], more: false }
+    }
+    const found = this.store.findConversations(
+      query,
+      page,
+      excludeConversationId,
+      source?.projectId
+    )
+    return {
+      conversations: found.conversations.map((row) => ({
+        ...row,
+        open: this.active.has(row.conversationId),
+      })),
+      more: found.more,
+    }
+  }
+
+  isConversationOpen(projectId: string, conversationId: string): boolean {
+    return this.active.get(conversationId)?.projectId === projectId
+  }
+
   /**
    * Logs the user's message **once**, then routes it.
    *
@@ -2364,7 +2624,8 @@ export class ChorusRuntime {
     conversationId: string,
     text: string,
     intent?: 'go' | 'collaborate',
-    mode: LiveMessageMode = 'auto'
+    mode: LiveMessageMode = 'auto',
+    passageIds: readonly string[] = []
   ): Promise<SendResult> {
     if (this.closing) throw new Error(mainT('live.closed'))
     const conversation = this.require(conversationId)
@@ -2434,23 +2695,28 @@ export class ChorusRuntime {
       throw new Error(mainT('live.empty'))
     }
 
-    const stored = this.store.append({
-      conversationId,
-      actor: 'user',
-      payload: {
-        type: 'user.message',
-        text: task,
+    const claimed = action === 'stop' || action === 'status' ? [] : passageIds
+    let stored: StoredEvent | 'stale' | null
+    try {
+      stored = this.store.appendUserMessageWithPassages(conversationId, task, claimed, {
         ...(action === 'guide' ? {} : { live: true }),
         ...(discussion || mode === 'discussion'
-          ? { mode: 'discussion' as const }
+          ? { mode: 'discussion' }
           : mode === 'work'
-            ? { mode: 'work' as const }
+            ? { mode: 'work' }
             : {}),
-      },
-    })
+      })
+    } catch (error) {
+      if (error instanceof Error && error.message === 'passage-budget')
+        throw new Error(mainT('passage.budget'), { cause: error })
+      throw error
+    }
+    if (stored === 'stale') return { targets: [], stale: true }
     // Null only once the store is closed, which means the app is quitting.
     // Delivering a message the log has no record of would be worse than not.
     if (stored === null) throw new Error('Chorus is shutting down')
+    const passages = stored.payload.type === 'user.message' ? stored.payload.passages : undefined
+    if (passages !== undefined) this.emitPassages(conversationId)
     conversation.lastAddressed = route.targets.at(-1)
     if (action === 'guide' || action === 'stop') conversation.handoffEpoch += 1
 
@@ -2575,7 +2841,7 @@ export class ChorusRuntime {
           ...participant,
           sourceId: stored.id,
           sessionRef: '',
-          question,
+          question: withMessagePassages(question, passages),
           context: '',
           readNote: () => this.pinnedNote(conversationId),
           discussion: {
@@ -2687,8 +2953,10 @@ export class ChorusRuntime {
           'notice.raised',
         ],
       })
+      const contextEvents =
+        passages === undefined ? events : events.filter((event) => event.seq < stored.seq)
       const context =
-        composeCarryover([{ title: conversation.title, conversationId, events }], {
+        composeCarryover([{ title: conversation.title, conversationId, events: contextEvents }], {
           maxTotalBytes: LIVE_QUESTION_CONTEXT_BYTES,
           retrieval: false,
           currentConversationId: conversationId,
@@ -2707,7 +2975,7 @@ export class ChorusRuntime {
             cwd: conversation.cwd,
             note: { read: () => this.conversationNotes.read(conversationId) },
           },
-          question: liveText,
+          question: withMessagePassages(liveText, passages),
           context,
           readNote: () => this.pinnedNote(conversationId),
           onAnswered: (answer) => {
@@ -2765,11 +3033,12 @@ export class ChorusRuntime {
                   : collaborationPrompt(pair, task)
           p.dispatchEpoch = conversation.handoffEpoch
           p.origin = { eventId: stored.id, at: stored.createdAt }
-          const recoveryText = withCallRule(roster, body)
+          const delivered = withMessagePassages(body, passages)
+          const recoveryText = withCallRule(roster, delivered)
           try {
             await p.service.deliver(recoveryText, recoveryText, {
               recoveryBeforeSeq: stored.seq,
-              prepare: () => this.contextualMessage(conversation, p, body, stored.seq),
+              prepare: () => this.contextualMessage(conversation, p, delivered, stored.seq),
             })
           } catch (error) {
             p.deferredMessages?.seqs.delete(stored.seq)
@@ -3800,7 +4069,6 @@ export class ChorusRuntime {
       'Project shutdown could not be confirmed'
     )
     await this.adbReverse.syncConfirmed(this.traffic.capturingPorts())
-    this.ports.editor.refreshTerminalEnv()
     for (const id of conversations) this.finishConversationRemoval(id)
     this.browserConsoles?.dispose(projectId)
     this.closingProjects.delete(projectId)
@@ -4798,10 +5066,8 @@ export class ChorusRuntime {
       }
     }
 
-    const summary = this.store
-      .listConversations()
-      .find((candidate) => candidate.conversationId === conversationId)
-    if (summary === undefined) throw new Error('That conversation is not in the log.')
+    const summary = this.store.conversationById(conversationId)
+    if (summary?.kind !== null) throw new Error('That conversation is not in the log.')
 
     // The registry decides whether this can be reopened, and it refuses both an
     // id nobody adopted and a project whose folder has gone.
@@ -4814,7 +5080,9 @@ export class ChorusRuntime {
      * cast being a fact: a room from before an agent existed is not a room that
      * cannot be opened.
      */
-    const agents = summary.agents.filter((id): id is AgentId => this.adapters.has(id as AgentId))
+    const agents = this.store
+      .conversationAgents(conversationId)
+      .filter((id): id is AgentId => this.adapters.has(id as AgentId))
 
     const kept = this.takeKeptConversation(summary.projectId, conversationId)
     const conversation = await this.reopen(
@@ -5381,6 +5649,9 @@ export class ChorusRuntime {
       where.styleOn === true ? DEFAULT_STYLE_INSTRUCTION : '',
       where.styleOn === undefined ? '' : callRule(AGENT_IDS),
       where.conversationId === undefined ? '' : PROGRESS_INSTRUCTION,
+      where.conversationId === undefined || where.projectId === undefined
+        ? ''
+        : this.repoRoster(where.projectId),
     ]
       .filter((part) => part !== '')
       .join('\n\n')
@@ -5525,10 +5796,65 @@ export class ChorusRuntime {
     }
     return projectReader(projectId, {
       local: (id) => this.projects.get(id)?.host === LOCAL_HOST,
+      units: (id) => this.readUnits(id),
       runner: this.runner,
       terminals: this.terminals,
       traffic: this.traffic,
     })
+  }
+
+  private async readUnits(projectId: string): Promise<readonly ReadUnit[]> {
+    const project = this.projects.get(projectId)
+    if (project === null) return []
+    const sourceOf = (repo: string | undefined): ReadSource => {
+      const folder = this.folderKeyOf(projectId, repo)
+      const owner = folder === null ? null : this.leases.ownerOf(folder, projectId)
+      if (folder === null || owner === null) return { projectId, repo }
+      return {
+        projectId: owner.projectId,
+        repo:
+          this.folderKeyOf(owner.projectId, undefined) === folder
+            ? undefined
+            : folder.slice(folder.indexOf('\u0000') + 1),
+      }
+    }
+    const own: ReadUnit = {
+      repo: undefined,
+      name: folderName(project.canonicalRoot),
+      root: project.canonicalRoot,
+      source: sourceOf(undefined),
+    }
+    const repos = this.repos
+    if (repos === null || project.host !== LOCAL_HOST) return [own]
+    await repos.resolveOpen(projectId, undefined)
+    const ownKey = canonicalKey(project.canonicalRoot, platformCaseSensitivity())
+    const known = repos.knownReposOf(projectId) ?? []
+    const children = known
+      .filter((repo) => repo.id !== ownKey)
+      .map((repo) => ({
+        repo: repo.id,
+        name: repo.name,
+        root: repo.root,
+        source: sourceOf(repo.id),
+      }))
+    return children.length === 0 || known.some((repo) => repo.id === ownKey)
+      ? [own, ...children]
+      : children
+  }
+
+  private repoRoster(projectId: string): string {
+    const project = this.projects.get(projectId)
+    if (project === null) return ''
+    const ownKey = canonicalKey(project.canonicalRoot, platformCaseSensitivity())
+    const children = (this.repos?.knownReposOf(projectId) ?? []).filter(
+      (repo) => repo.id !== ownKey
+    )
+    if (children.length === 0) return ''
+    return [
+      'This project’s folder holds several repositories. Each is a folder of its own:',
+      ...children.map((repo) => `- ${JSON.stringify(repo.name)}: ${JSON.stringify(repo.root)}`),
+      'Run git in the repository you mean, for example `git -C <path> status`. The chorus_project and chorus_browser tools take repo, its name or path, to choose one.',
+    ].join('\n')
   }
 
   /**
@@ -5875,6 +6201,7 @@ export class ChorusRuntime {
     name: string
     host: string
     root: string
+    folder: string
     lastOpenedAt: number
     openConversations: number
     profileId: string | null
@@ -5893,6 +6220,7 @@ export class ChorusRuntime {
       name: project.name,
       host: project.host,
       root: project.root,
+      folder: ownFolderKey(project),
       lastOpenedAt: project.lastOpenedAt,
       openConversations: open.get(project.id) ?? 0,
       profileId: project.profileId,
@@ -6324,7 +6652,6 @@ export class ChorusRuntime {
     this.disposeProjectShells(projectId)
     this.browserConsoles?.dispose(projectId)
     this.adbReverse.sync(this.traffic.capturingPorts())
-    this.ports.editor.refreshTerminalEnv()
     return { forgotten: this.projects.forget(projectId) }
   }
 
@@ -7178,7 +7505,6 @@ export class ChorusRuntime {
     await this.traffic.dispose(projectId)
     this.disposeProjectShells(projectId)
     this.adbReverse.sync(this.traffic.capturingPorts())
-    this.ports.editor.refreshTerminalEnv()
   }
 
   async close(): Promise<void> {
@@ -7885,6 +8211,23 @@ function openOrRecover(
 function folderName(cwd: string): string {
   const name = basename(cwd)
   return name === '' ? cwd : name
+}
+
+function physicalPath(path: string): string {
+  try {
+    return realpathSync.native(path)
+  } catch {
+    return canonicalPath(path)
+  }
+}
+
+function withinFolder(key: string, folder: string): boolean {
+  if (key === folder) return true
+  return key.startsWith(folder.endsWith(sep) ? folder : `${folder}${sep}`)
+}
+
+function ownFolderKey(project: { readonly host: string; readonly canonicalRoot: string }): string {
+  return `${project.host}\u0000${canonicalKey(project.canonicalRoot, platformCaseSensitivity())}`
 }
 
 /*

@@ -1,13 +1,21 @@
-import { watch } from 'node:fs'
-import { basename, join } from 'node:path'
+import { readFileSync, statSync, watch } from 'node:fs'
+import { basename, join, resolve, sep } from 'node:path'
 import { LOCAL_HOST } from '@chorus/event-store'
-import { mapLimit, readStatus, type DiscoveredRepos, type Repo } from '@chorus/workspace'
+import {
+  arrangeRepos,
+  mapLimit,
+  readStatus,
+  type DiscoveredRepos,
+  type Repo,
+} from '@chorus/workspace'
 import type { RepoInfo, ReposState } from '../shared/repos-ipc.js'
 import type { FolderHold, FolderOwner } from '../shared/traffic-ipc.js'
 
 export interface RepoStatus {
   readonly branch: string | null
   readonly changed: number
+  readonly ahead: number | null
+  readonly behind: number | null
 }
 
 export interface ProjectReposDeps {
@@ -19,7 +27,14 @@ export interface ProjectReposDeps {
   readonly discover: (root: string) => Promise<DiscoveredRepos>
   readonly status: (root: string) => Promise<RepoStatus | null>
   readonly watch: (root: string, onChange: () => void) => (() => void) | null
+  readonly watchGit?: (
+    root: string,
+    onChange: () => void,
+    onError: () => void
+  ) => (() => void) | null
+  readonly setUp?: (projectId: string, worktree: Repo, main: Repo) => void
   readonly refreshDelayMs?: number
+  readonly pollMs?: number
 }
 
 export type RepoResolution =
@@ -124,16 +139,29 @@ interface Entry {
   infos: readonly RepoInfo[]
   reshaped: boolean
   stop: (() => void) | null
+  readonly gitStops: Map<string, () => void>
+  poll: ReturnType<typeof setInterval> | null
   refreshing: Promise<void> | null
   again: boolean
 }
 
 const EMPTY_STATE: ReposState = { shape: 'single', reshaped: false, repos: [] }
 const STATUS_CONCURRENCY = 8
+const POLL_MS = 30_000
+
+const tracksInfos = (shape: 'single' | 'multi', repos: readonly Repo[]): boolean =>
+  shape === 'multi' || repos.length >= 2
 
 export async function readRepoStatus(root: string): Promise<RepoStatus | null> {
   const status = await readStatus({ cwd: root, optionalLocks: false })
-  return status.ok ? { branch: status.value.branch, changed: status.value.files.length } : null
+  if (!status.ok) return null
+  const { branch, upstream, ahead, behind, files } = status.value
+  return {
+    branch,
+    changed: files.length,
+    ahead: upstream === null ? null : ahead,
+    behind: upstream === null ? null : behind,
+  }
 }
 
 export function watchTopLevel(root: string, onChange: () => void): (() => void) | null {
@@ -143,6 +171,49 @@ export function watchTopLevel(root: string, onChange: () => void): (() => void) 
     })
     watcher.on('error', () => {
       watcher.close()
+    })
+    return () => {
+      watcher.close()
+    }
+  } catch {
+    return null
+  }
+}
+
+export function gitDirOf(root: string): string | null {
+  const dotGit = join(root, '.git')
+  try {
+    const stat = statSync(dotGit)
+    if (stat.isDirectory()) return dotGit
+    if (!stat.isFile()) return null
+    const pointer = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, 'utf8'))?.[1]?.trim()
+    if (!pointer) return null
+    const own = resolve(root, pointer)
+    try {
+      return resolve(own, readFileSync(join(own, 'commondir'), 'utf8').trim())
+    } catch {
+      return own
+    }
+  } catch {
+    return null
+  }
+}
+
+export function watchGitDir(
+  root: string,
+  onChange: () => void,
+  onError?: () => void
+): (() => void) | null {
+  const dir = gitDirOf(root)
+  if (dir === null) return null
+  try {
+    const watcher = watch(dir, { persistent: false, recursive: true }, (_event, name) => {
+      if (name === 'objects' || name?.startsWith(`objects${sep}`) === true) return
+      onChange()
+    })
+    watcher.on('error', () => {
+      watcher.close()
+      onError?.()
     })
     return () => {
       watcher.close()
@@ -175,8 +246,9 @@ export class ProjectRepos {
     if (entry === undefined || !this.isCurrent(entry)) return { kind: 'unknown-repo' }
     if (repo === undefined) {
       if (entry.shape === 'multi') return { kind: 'repo-required' }
-      const only = entry.repos.length === 1 ? entry.repos[0] : undefined
-      return only === undefined ? { kind: 'unknown-repo' } : this.found(entry, only)
+      const own = this.deps.keyOf(entry.root)
+      const root = entry.repos.find((each) => each.id === own)
+      return root === undefined ? { kind: 'unknown-repo' } : this.found(entry, root)
     }
     const found = entry.repos.find((each) => each.id === repo)
     return found === undefined ? { kind: 'unknown-repo' } : this.found(entry, found)
@@ -238,6 +310,10 @@ export class ProjectRepos {
     if (entry === undefined) return
     entry.stop?.()
     entry.stop = null
+    for (const stop of entry.gitStops.values()) stop()
+    entry.gitStops.clear()
+    if (entry.poll !== null) clearInterval(entry.poll)
+    entry.poll = null
     this.entries.delete(projectId)
   }
 
@@ -305,6 +381,8 @@ export class ProjectRepos {
         infos: [],
         reshaped: false,
         stop: null,
+        gitStops: new Map(),
+        poll: null,
         refreshing: null,
         again: false,
       }
@@ -331,19 +409,73 @@ export class ProjectRepos {
       infos,
       reshaped: false,
       stop: found.rootInWorkTree ? null : stop,
+      gitStops: new Map(),
+      poll: null,
       refreshing: null,
       again: false,
     }
     this.entries.set(projectId, entry)
+    this.setUpWorktrees(entry)
+    this.watchGits(entry)
     if (this.dirty.delete(projectId)) this.schedule(projectId)
     return entry
+  }
+
+  private setUpWorktrees(entry: Entry): void {
+    const setUp = this.deps.setUp
+    if (setUp === undefined || !entry.local) return
+    for (const repo of entry.repos) {
+      if (repo.worktreeOf === null) continue
+      const main = entry.repos.find((each) => each.id === repo.worktreeOf)
+      if (main !== undefined) setUp(entry.projectId, repo, main)
+    }
+  }
+
+  private watchGits(entry: Entry): void {
+    const wanted = new Set(
+      entry.local && tracksInfos(entry.shape, entry.repos)
+        ? entry.repos.map((repo) => repo.root)
+        : []
+    )
+    for (const [root, stop] of entry.gitStops) {
+      if (wanted.has(root)) continue
+      stop()
+      entry.gitStops.delete(root)
+    }
+    for (const root of wanted) {
+      if (entry.gitStops.has(root)) continue
+      const stop = this.deps.watchGit?.(
+        root,
+        () => {
+          if (this.isCurrent(entry)) this.changed(entry.projectId)
+        },
+        () => {
+          if (entry.gitStops.get(root) !== stop) return
+          entry.gitStops.delete(root)
+        }
+      )
+      if (stop != null) entry.gitStops.set(root, stop)
+    }
+    this.updateGitPoll(entry)
+  }
+
+  private updateGitPoll(entry: Entry): void {
+    const shouldPoll = entry.local && tracksInfos(entry.shape, entry.repos)
+    if (!shouldPoll && entry.poll !== null) {
+      clearInterval(entry.poll)
+      entry.poll = null
+    } else if (shouldPoll && entry.poll === null) {
+      entry.poll = setInterval(() => {
+        this.changed(entry.projectId)
+      }, this.deps.pollMs ?? POLL_MS)
+    }
   }
 
   private async infosOf(
     shape: 'single' | 'multi',
     repos: readonly Repo[]
   ): Promise<readonly RepoInfo[]> {
-    if (shape !== 'multi') return []
+    if (!tracksInfos(shape, repos)) return []
     return mapLimit(repos, STATUS_CONCURRENCY, async (repo) => {
       const status = await this.deps.status(repo.root)
       return {
@@ -351,6 +483,9 @@ export class ProjectRepos {
         name: repo.name,
         branch: status?.branch ?? null,
         changed: status?.changed ?? null,
+        ahead: status?.ahead ?? null,
+        behind: status?.behind ?? null,
+        worktreeOf: repo.worktreeOf,
       }
     })
   }
@@ -406,7 +541,13 @@ export class ProjectRepos {
     }
     const found = await this.deps.discover(entry.root)
     const repos =
-      entry.shape === 'multi' ? found.checkouts : found.root === null ? [] : [found.root]
+      entry.shape === 'multi'
+        ? arrangeRepos(found.checkouts, found.worktrees)
+        : found.root === null
+          ? []
+          : found.shape === 'single'
+            ? found.repos
+            : [found.root]
     const infos = await this.infosOf(entry.shape, repos)
     if (!this.stillWanted(entry.projectId, generation) || !this.isCurrent(entry)) return
     const reshaped = found.shape !== entry.shape
@@ -414,6 +555,8 @@ export class ProjectRepos {
     entry.repos = repos
     entry.infos = infos
     entry.reshaped = reshaped
+    this.setUpWorktrees(entry)
+    this.watchGits(entry)
     const after = this.stateOf(entry)
     if (JSON.stringify(after) === before) return
     for (const listener of this.listeners) listener(entry.projectId, after)

@@ -4,10 +4,11 @@ import type { ConsoleExpansion, ConsoleValue } from '../../shared/console-ipc.js
 
 export function ConsoleValueView(props: {
   readonly projectId: string
+  readonly tab?: string
   readonly value: ConsoleValue
   readonly name?: string
 }): React.JSX.Element {
-  const { projectId, value, name } = props
+  const { projectId, tab, value, name } = props
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
   const [expansion, setExpansion] = useState<ConsoleExpansion | null>(null)
@@ -26,7 +27,7 @@ export function ConsoleValueView(props: {
     setLoading(true)
     setFailed(false)
     window.chorus
-      .expandConsole({ projectId, handle })
+      .expandConsole({ projectId, handle, ...(tab === undefined ? {} : { tab }) })
       .then((reply) => {
         setExpansion(reply)
       })
@@ -75,6 +76,7 @@ export function ConsoleValueView(props: {
                 <ConsoleValueView
                   key={`${property.kind}:${property.name}:${String(index)}`}
                   projectId={projectId}
+                  {...(tab === undefined ? {} : { tab })}
                   value={property.value}
                   name={property.name}
                 />

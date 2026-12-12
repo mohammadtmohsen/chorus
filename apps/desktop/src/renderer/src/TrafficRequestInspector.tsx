@@ -102,12 +102,13 @@ const headerRows = (
 
 export function TrafficRequestInspector(props: {
   readonly projectId: string
+  readonly repo?: string
   readonly subscriptionId: string
   readonly captureId: string
   readonly row: HttpRow
 }): React.JSX.Element {
   const { t } = useTranslation()
-  const { projectId, subscriptionId, captureId, row } = props
+  const { projectId, repo, subscriptionId, captureId, row } = props
   const pending = isPending(row)
   const layout = useSignal(bodyLayout)
   const requestFraction = layout.fraction
@@ -244,7 +245,13 @@ export function TrafficRequestInspector(props: {
   useEffect(() => {
     let cancelled = false
     void window.chorus
-      .readTrafficDetail({ projectId, captureId, requestId: row.requestId, subscriptionId })
+      .readTrafficDetail({
+        projectId,
+        ...(repo === undefined ? {} : { repo }),
+        captureId,
+        requestId: row.requestId,
+        subscriptionId,
+      })
       .then((result) => {
         // A response for a request that is no longer selected describes
         // somebody else's exchange; it is dropped rather than shown.
@@ -258,7 +265,7 @@ export function TrafficRequestInspector(props: {
     return () => {
       cancelled = true
     }
-  }, [projectId, captureId, subscriptionId, row.requestId, pending])
+  }, [projectId, repo, captureId, subscriptionId, row.requestId, pending])
 
   /*
    * The whole body, in one go, with no control to ask for more.
@@ -285,6 +292,7 @@ export function TrafficRequestInspector(props: {
           if (!current()) return
           const result = await window.chorus.readTrafficBody({
             projectId,
+            ...(repo === undefined ? {} : { repo }),
             captureId,
             requestId: row.requestId,
             subscriptionId,
@@ -332,7 +340,7 @@ export function TrafficRequestInspector(props: {
           setLoading((state) => ({ ...state, [side]: false }))
         })
     },
-    [projectId, captureId, row.requestId, subscriptionId]
+    [projectId, repo, captureId, row.requestId, subscriptionId]
   )
 
   useEffect(() => {

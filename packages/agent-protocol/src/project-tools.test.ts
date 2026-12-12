@@ -199,4 +199,25 @@ describe('the Codex input schemas', () => {
     expect(PROJECT_TOOL_INPUT_SCHEMAS.read_terminal['required']).toEqual([])
     expect(PROJECT_TOOL_INPUT_SCHEMAS.read_traffic['required']).toEqual([])
   })
+
+  it('give every project tool an optional repo, passed on to the reader', async () => {
+    for (const name of PROJECT_TOOL_NAMES) {
+      expect(Object.keys(PROJECT_TOOL_INPUT_SCHEMAS[name]['properties'] as object)).toContain(
+        'repo'
+      )
+      expect(PROJECT_TOOL_SHAPES[name].repo.safeParse(undefined).success).toBe(true)
+    }
+    const { reader, calls } = recording()
+    await runProjectTool(reader, 'read_terminal', { repo: 'tpa-mobile' })
+    await runProjectTool(reader, 'read_traffic', { repo: 'tpa-mobile' })
+    await runProjectTool(reader, 'read_request', {
+      captureId: 'c',
+      requestId: 'r',
+      repo: 'tpa-mobile',
+    })
+    expect(calls.terminal.at(-1)).toMatchObject({ repo: 'tpa-mobile' })
+    expect(calls.traffic.at(-1)).toMatchObject({ repo: 'tpa-mobile' })
+    expect(calls.request.at(-1)).toMatchObject({ repo: 'tpa-mobile' })
+    expect((await runProjectTool(reader, 'read_terminal', { repo: '' })).ok).toBe(false)
+  })
 })

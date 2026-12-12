@@ -1,3 +1,4 @@
+import { networkInterfaces } from 'node:os'
 import type { IpcRegistrar, ShellClient, ShellRequest } from './shell-client.js'
 import {
   RUN_CHANNELS,
@@ -7,12 +8,13 @@ import {
   type DevPortRefusal,
   type RunCommandsShape,
   type RunPush,
+  type RunApp,
   type RunRequest,
   type RunState,
 } from '../shared/run-ipc.js'
 import { runAvailable, type ProjectRunner, type RunProject } from './project-run.js'
 import type { ProjectRepos } from './project-repos.js'
-import type { DetectedScripts } from './project-scripts.js'
+import type { DetectedApp, DetectedScripts } from './project-scripts.js'
 import type { ShellRole } from './traffic-ipc.js'
 
 export interface RunIpcDeps {
@@ -40,7 +42,30 @@ export interface RunIpcDeps {
   ) => DevPortRefusal | null
   readonly suggestDevPort: () => number | null
   readonly detect: (root: string) => Promise<DetectedScripts>
+  readonly detectApp?: (root: string) => Promise<DetectedApp>
+  readonly lanAddress?: () => string | null
   readonly platform: NodeJS.Platform
+}
+
+export function lanAddress(): string | null {
+  for (const addresses of Object.values(networkInterfaces())) {
+    const found = addresses?.find((each) => each.family === 'IPv4' && !each.internal)
+    if (found !== undefined) return found.address
+  }
+  return null
+}
+
+export function deviceUrlOf(
+  app: DetectedApp,
+  devPort: number | null,
+  address: string | null
+): string | null {
+  if (devPort === null || address === null) return null
+  const metro = `http://${address}:${String(devPort)}`
+  if (!app.devClient) return `exp://${address}:${String(devPort)}`
+  return app.scheme === null
+    ? null
+    : `${app.scheme}://expo-development-client/?url=${encodeURIComponent(metro)}`
 }
 
 const WHILE_LIVE: ReadonlySet<RunChannel> = new Set<RunChannel>([
@@ -56,6 +81,7 @@ export class RunIpc {
   >()
   private readonly deps: RunIpcDeps
   private readonly unsubscribe: () => void
+  private readonly apps = new Map<string, DetectedApp | 'pending'>()
 
   constructor(
     deps: RunIpcDeps,
@@ -168,13 +194,40 @@ export class RunIpc {
 
   private stateOf(projectId: string, repo: string | undefined): RunState {
     const project = this.deps.project(projectId, repo)
+    const available = project !== null && this.available(project)
     return {
       ...this.deps.runner.snapshot(projectId, repo),
       commands: project?.runCommands ?? null,
-      available: project !== null && this.available(project),
+      available,
       devPort: project?.devPort ?? null,
       devPortSuggestion: this.deps.suggestDevPort(),
+      app: project !== null && available ? this.appOf(projectId, repo, project) : null,
+      origin: project?.trafficOrigin ?? null,
     }
+  }
+
+  private appOf(projectId: string, repo: string | undefined, project: RunProject): RunApp | null {
+    const detectApp = this.deps.detectApp
+    if (detectApp === undefined) return null
+    const root = project.canonicalRoot
+    const known = this.apps.get(root)
+    if (known === undefined) {
+      this.apps.set(root, 'pending')
+      detectApp(root).then(
+        (found) => {
+          this.apps.set(root, found)
+          this.announce(projectId, repo)
+        },
+        () => {
+          this.apps.delete(root)
+        }
+      )
+      return null
+    }
+    if (known === 'pending') return null
+    if (!known.expo) return { kind: 'web', deviceUrl: null }
+    const address = (this.deps.lanAddress ?? lanAddress)()
+    return { kind: 'mobile', deviceUrl: deviceUrlOf(known, project.devPort, address) }
   }
 
   private announce(projectId: string, repo: string | undefined): void {

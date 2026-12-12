@@ -59,7 +59,7 @@ interface Exposed {
   readBrowserExtensions: () => Promise<string | null>
   writeBrowserExtensions: (text: string) => Promise<void>
   onBrowserExtensionsChanged: (handler: (text: string) => void) => void
-  onTerminalEnvChanged: (handler: (env: unknown) => void) => void
+  terminalEnv: (cwds: readonly (string | null)[], deadline: number) => Promise<unknown>
   onLayoutWidth: (handler: (width: number) => void) => void
   reportActivityBar: (width: number) => void
   requestRowReveal: () => void
@@ -142,6 +142,7 @@ const {
   asConnection,
   asLayoutWidth,
   asTerminalEnv,
+  asTerminalEnvLists,
 } = await import('./workbench.js')
 
 describe('the workbench preload', () => {
@@ -203,7 +204,6 @@ describe('the workbench preload', () => {
       'windowHasFocus',
       'onWindowFocusChanged',
       'terminalEnv',
-      'onTerminalEnvChanged',
       'readUserSettings',
       'writeUserSettings',
       'readBrowserExtensions',
@@ -461,14 +461,30 @@ describe('the workbench preload', () => {
     expect(asTerminalEnv(null)).toBeNull()
   })
 
-  it('hands a pushed capture terminal env to the subscriber, checked', () => {
-    const received: unknown[] = []
-    exposed?.onTerminalEnvChanged((env) => {
-      received.push(env)
+  it('accepts one list of variables per folder asked about, and nothing partial', () => {
+    const env = { name: 'API_URL', value: 'http://127.0.0.1:1' }
+    const port = { name: 'PORT', value: '32001' }
+    expect(asTerminalEnvLists([[env, port], []], 2)).toEqual([[env, port], []])
+    expect(asTerminalEnvLists([], 0)).toEqual([])
+    expect(asTerminalEnvLists([[env]], 2)).toBeNull()
+    expect(asTerminalEnvLists([[env, { name: 'PORT' }]], 1)).toBeNull()
+    expect(asTerminalEnvLists([env], 1)).toBeNull()
+    expect(asTerminalEnvLists(null, 0)).toBeNull()
+  })
+
+  it('asks main about the folders given and refuses a malformed answer', async () => {
+    const env = { name: 'API_URL', value: 'http://127.0.0.1:1' }
+    invoke.mockReset()
+    invoke.mockResolvedValueOnce([[env], []])
+
+    await expect(exposed?.terminalEnv(['/repo/mobile', null], 1_000)).resolves.toEqual([[env], []])
+    expect(invoke).toHaveBeenCalledExactlyOnceWith(TERMINAL_ENV_CHANNEL, {
+      cwds: ['/repo/mobile', null],
+      deadline: 1_000,
     })
-    listeners.get(TERMINAL_ENV_CHANNEL)?.(null, { name: 'API_URL', value: 'http://127.0.0.1:1' })
-    listeners.get(TERMINAL_ENV_CHANNEL)?.(null, { name: 'API_URL' })
-    expect(received).toEqual([{ name: 'API_URL', value: 'http://127.0.0.1:1' }, null])
+
+    invoke.mockResolvedValueOnce(null)
+    await expect(exposed?.terminalEnv([null], 1_000)).rejects.toThrow(/malformed/)
   })
 
   it('refuses a descriptor missing any one field, and the token most of all', () => {

@@ -99,7 +99,8 @@ export interface ConsoleLinkHandlers {
 export function openConsoleLink(
   api: ConsoleLinkApi,
   projectId: string,
-  handlers: ConsoleLinkHandlers
+  handlers: ConsoleLinkHandlers,
+  tab?: string
 ): { readonly close: () => void } {
   let open = true
   let subscriptionId: string | null = null
@@ -139,7 +140,7 @@ export function openConsoleLink(
   apply(EMPTY_CONSOLE)
   handlers.onFailure(false)
   api
-    .subscribeConsole({ projectId })
+    .subscribeConsole({ projectId, ...(tab === undefined ? {} : { tab }) })
     .then((reply) => {
       if (!open) {
         api.unsubscribeConsole({ subscriptionId: reply.subscriptionId }).catch(() => undefined)

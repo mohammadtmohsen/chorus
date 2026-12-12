@@ -24,10 +24,12 @@ const LEVELS: readonly ConsoleLevel[] = ['error', 'warning', 'info', 'log', 'deb
 
 export function ConsolePanel(props: {
   readonly projectId: string
+  readonly tab?: string
   readonly browserId: string | null
   readonly active: boolean
 }): React.JSX.Element {
-  const { projectId, browserId, active } = props
+  const { projectId, tab, browserId, active } = props
+  const tabField = tab === undefined ? {} : { tab }
   const { t } = useTranslation()
   const [stream, setStream] = useState<ConsoleStream>(EMPTY_CONSOLE)
   const [failure, setFailure] = useState(false)
@@ -49,14 +51,16 @@ export function ConsolePanel(props: {
 
   useEffect(() => {
     if (!active) return undefined
-    const link = openConsoleLink(window.chorus, projectId, {
-      onStream: setStream,
-      onFailure: setFailure,
-    })
+    const link = openConsoleLink(
+      window.chorus,
+      projectId,
+      { onStream: setStream, onFailure: setFailure },
+      tab
+    )
     return () => {
       link.close()
     }
-  }, [active, projectId, reconnect])
+  }, [active, projectId, tab, reconnect])
 
   const shown = useMemo(
     () => visibleEntries(stream.entries, levels, filter),
@@ -80,7 +84,7 @@ export function ConsolePanel(props: {
   }
 
   const clear = (): void => {
-    window.chorus.clearConsole({ projectId }).catch(() => {
+    window.chorus.clearConsole({ projectId, ...tabField }).catch(() => {
       setNotice(t('console.unreachable'))
     })
   }
@@ -89,7 +93,7 @@ export function ConsolePanel(props: {
     const expression = input
     if (browserId === null || expression.trim() === '') return
     window.chorus
-      .evaluateConsole({ projectId, browserId, expression })
+      .evaluateConsole({ projectId, ...tabField, browserId, expression })
       .then((reply) => {
         if (reply.status !== 'started') {
           setNotice(t(`console.start.${reply.status}`))
@@ -144,7 +148,7 @@ export function ConsolePanel(props: {
           return value === undefined ? (
             entry.text
           ) : (
-            <ConsoleValueView projectId={projectId} value={value} />
+            <ConsoleValueView projectId={projectId} {...tabField} value={value} />
           )
         }
         if (entry.status === 'threw') return entry.text
@@ -170,7 +174,12 @@ export function ConsolePanel(props: {
     return entry.values
       .filter((value) => value.handle !== null)
       .map((value, index) => (
-        <ConsoleValueView key={value.handle ?? String(index)} projectId={projectId} value={value} />
+        <ConsoleValueView
+          key={value.handle ?? String(index)}
+          projectId={projectId}
+          {...tabField}
+          value={value}
+        />
       ))
   }
 

@@ -15,15 +15,12 @@ import type {
   IUpdateRequest,
   StorageValue,
 } from '@codingame/monaco-vscode-api/vscode/vs/base/parts/storage/common/storage'
-import type { WorkbenchTerminalEnv } from '../../../shared/workbench-ipc.js'
 import {
-  bindIssuedTerminalEnv,
-  currentTerminalEnv,
-  issueTerminalEnv,
   parseIssuedTerminalEnv,
-  retainIssuedTerminalEnv,
   reviveTerminalEnv,
-  serializeIssuedTerminalEnv,
+  savedTerminalCwds,
+  terminalEnvAt,
+  type TerminalEnvLists,
 } from './terminal-env.js'
 
 const databases = new Set<ChorusStorageDatabase>()
@@ -494,14 +491,19 @@ export class ChorusStorageService extends BrowserStorageService {
     await Promise.all([this.sharedStorage.init(), super.doInitialize()])
     this.applyDefaultSize(SIDE_BAR_SIZE_KEY, SIDE_BAR_DEFAULT_WIDTH, SIDE_BAR_DEFAULT_APPLIED_KEY)
     this.applyDefaultSize(PANEL_SIZE_KEY, PANEL_DEFAULT_HEIGHT, PANEL_DEFAULT_APPLIED_KEY)
-    this.reviveTerminals()
+    await this.reviveTerminals()
   }
 
-  private reviveTerminals(): void {
+  private async reviveTerminals(): Promise<void> {
     const saved = this.get(TERMINAL_BUFFER_STATE_KEY, StorageScope.WORKSPACE)
-    const issued = this.issuedTerminalEnv()
-    const current = currentTerminalEnv()
-    const revived = reviveTerminalEnv(saved, issued, current)
+    const cwds = savedTerminalCwds(saved) ?? []
+    const given = cwds.length === 0 ? [] : await terminalEnvAt(cwds)
+    if (given !== null) this.applyRevivedTerminalEnv(saved, given)
+  }
+
+  private applyRevivedTerminalEnv(saved: string | undefined, given: TerminalEnvLists): void {
+    const issued = parseIssuedTerminalEnv(this.get(TERMINAL_ISSUED_ENV_KEY, StorageScope.WORKSPACE))
+    const revived = reviveTerminalEnv(saved, issued, given)
     if (revived.raw !== undefined && revived.raw !== saved) {
       this.store(
         TERMINAL_BUFFER_STATE_KEY,
@@ -510,22 +512,7 @@ export class ChorusStorageService extends BrowserStorageService {
         StorageTarget.MACHINE
       )
     }
-    const retained = retainIssuedTerminalEnv(issued, revived.cleaned, current)
-    if (retained.length > 0) this.keepIssuedTerminalEnv(retained)
-    else if (revived.cleaned) this.remove(TERMINAL_ISSUED_ENV_KEY, StorageScope.WORKSPACE)
-    bindIssuedTerminalEnv((env) => {
-      this.keepIssuedTerminalEnv(issueTerminalEnv(this.issuedTerminalEnv(), env))
-    })
-  }
-
-  private issuedTerminalEnv(): readonly WorkbenchTerminalEnv[] {
-    return parseIssuedTerminalEnv(this.get(TERMINAL_ISSUED_ENV_KEY, StorageScope.WORKSPACE))
-  }
-
-  private keepIssuedTerminalEnv(issued: readonly WorkbenchTerminalEnv[]): void {
-    const next = serializeIssuedTerminalEnv(issued)
-    if (next === this.get(TERMINAL_ISSUED_ENV_KEY, StorageScope.WORKSPACE)) return
-    this.store(TERMINAL_ISSUED_ENV_KEY, next, StorageScope.WORKSPACE, StorageTarget.MACHINE)
+    if (revived.cleaned) this.remove(TERMINAL_ISSUED_ENV_KEY, StorageScope.WORKSPACE)
   }
 
   private applyDefaultSize(sizeKey: string, size: number, appliedKey: string): void {

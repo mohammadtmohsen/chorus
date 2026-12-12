@@ -124,6 +124,7 @@ export interface ProjectInfo {
   readonly id: string
   readonly name: string
   readonly root: string
+  readonly folder?: string | undefined
   readonly openConversations: number
   /** Null means never asked, and the card shows the app default rather than a blank. */
   readonly profileId: string | null

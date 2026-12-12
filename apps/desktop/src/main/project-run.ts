@@ -1,3 +1,4 @@
+import { connect } from 'node:net'
 import { basename } from 'node:path'
 import { LOCAL_HOST, type Project, type RunCommands } from '@chorus/event-store'
 import type { Logger } from '@chorus/shared'
@@ -40,6 +41,7 @@ export type RunProcess =
       readonly token: number
       readonly active: ActiveCommand
       readonly pgid: number
+      readonly ready?: boolean
     }
   | { readonly kind: 'stopping'; readonly token: number; readonly active: ActiveCommand }
   | {
@@ -80,6 +82,9 @@ export interface ProjectRunnerDeps {
   readonly platform: NodeJS.Platform
   readonly kill: (pid: number, signal: NodeJS.Signals | 0) => void
   readonly log: Pick<Logger, 'warn'>
+  readonly install?: (projectId: string, repo: string | undefined) => Promise<string | null>
+  readonly probe?: (port: number) => Promise<boolean>
+  readonly installed?: (projectId: string, repo: string | undefined) => void
 }
 
 interface Escalation {
@@ -117,6 +122,7 @@ interface Run {
   code: number | null
   gone: boolean
   cleanup: Cleanup | null
+  readyTimer: ReturnType<typeof setTimeout> | null
 }
 
 interface Stopping {
@@ -213,6 +219,8 @@ const errnoOf = (error: unknown): unknown =>
 
 const isDisposed = (entry: Entry): boolean => entry.disposed
 
+const isSuperseded = (entry: Entry, run: Run): boolean => run.cancelled || entry.run !== run
+
 const ownedRun = (entry: Entry): Run | null => {
   const run = entry.run
   if (run === null) return null
@@ -245,7 +253,32 @@ function newRun(entry: Entry, token: number, active: ActiveCommand, captureTraff
     code: null,
     gone: false,
     cleanup: null,
+    readyTimer: null,
   }
+}
+
+const READY_POLL_MS = 500
+const READY_PROBE_TIMEOUT_MS = 400
+
+export function portAnswers(port: number): Promise<boolean> {
+  const attempt = (host: string): Promise<boolean> =>
+    new Promise((resolve) => {
+      const socket = connect({ host, port })
+      const done = (open: boolean): void => {
+        socket.destroy()
+        resolve(open)
+      }
+      socket.setTimeout(READY_PROBE_TIMEOUT_MS, () => {
+        done(false)
+      })
+      socket.once('connect', () => {
+        done(true)
+      })
+      socket.once('error', () => {
+        done(false)
+      })
+    })
+  return attempt('127.0.0.1').then((open) => open || attempt('::1'))
 }
 
 export class ProjectRunner {
@@ -566,23 +599,78 @@ export class ProjectRunner {
       await this.abandon(entry, run, recordingBefore, started, 'no-redirect')
       return
     }
-    const pid = this.spawn(run, prepared, redirect)
+    let install: string | null
+    try {
+      install = (await this.deps.install?.(entry.projectId, entry.repo)) ?? null
+    } catch {
+      await this.abandon(entry, run, recordingBefore, started, 'spawn-failed')
+      return
+    }
+    if (isDisposed(entry) || isSuperseded(entry, run)) {
+      await this.abandon(entry, run, recordingBefore, started, 'cancelled')
+      return
+    }
+    const pid = this.spawn(run, prepared, redirect, install)
     if (pid === null) {
       await this.abandon(entry, run, recordingBefore, started, 'spawn-failed')
       return
     }
     run.pgid = pid
+    if (install !== null) {
+      try {
+        this.deps.installed?.(entry.projectId, entry.repo)
+      } catch (error) {
+        this.deps.log.warn('a worktree install could not be recorded', {
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
     if (run.exited) {
       this.leaderGone(entry, run)
       return
     }
-    this.publish(entry, { kind: 'running', token: run.token, active: run.active, pgid: pid })
+    this.publish(entry, {
+      kind: 'running',
+      token: run.token,
+      active: run.active,
+      pgid: pid,
+      ready: prepared.devPort === null,
+    })
+    if (prepared.devPort !== null) this.awaitReady(entry, run, pid, prepared.devPort)
+  }
+
+  private awaitReady(entry: Entry, run: Run, pid: number, port: number): void {
+    const probe = this.deps.probe ?? portAnswers
+    const live = (): boolean =>
+      !isDisposed(entry) && !isSuperseded(entry, run) && !run.exited && entry.stopping === null
+    const attempt = (): void => {
+      run.readyTimer = null
+      if (!live()) return
+      void probe(port)
+        .catch(() => false)
+        .then((open) => {
+          if (!live()) return
+          if (open) {
+            this.publish(entry, {
+              kind: 'running',
+              token: run.token,
+              active: run.active,
+              pgid: pid,
+              ready: true,
+            })
+            return
+          }
+          run.readyTimer = setTimeout(attempt, READY_POLL_MS)
+        })
+    }
+    attempt()
   }
 
   private spawn(
     run: Run,
     prepared: Prepared,
-    redirect: WorkbenchTerminalEnv | null
+    redirect: WorkbenchTerminalEnv | null,
+    install: string | null = null
   ): number | null {
     const exports = [...(redirect === null ? [] : [redirect]), ...devPortEnv(prepared.devPort)]
     try {
@@ -596,7 +684,15 @@ export class ProjectRunner {
                 ...Object.fromEntries(exports.map(({ name, value }) => [name, value])),
               },
         file: prepared.shell,
-        args: ['-l', '-i', '-c', scriptOf(exports, run.active.command)],
+        args: [
+          '-l',
+          '-i',
+          '-c',
+          scriptOf(
+            exports,
+            install === null ? run.active.command : `${install} || exit $?; ${run.active.command}`
+          ),
+        ],
         generation: run.token,
       })
       return result.kind === 'launched' ? result.pid : null
@@ -804,6 +900,7 @@ export class ProjectRunner {
   }
 
   private clearRun(entry: Entry): void {
+    if (entry.run?.readyTimer != null) clearTimeout(entry.run.readyTimer)
     entry.run = null
     this.deps.lease.release(entry.projectId, entry.repo)
   }

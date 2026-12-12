@@ -143,54 +143,31 @@ try {
   await app.until(`document.querySelector('.traffic-panel') !== null`, { timeout: 60_000 })
   check('the panel opened', await app.evaluate(`document.querySelector('.traffic-panel') !== null`))
 
-  const setup = JSON.parse(
-    await app.evaluate(`(() => {
-      const details = document.querySelector('.traffic-setup')
-      const outside = (node) => node !== null && (details === null || !details.contains(node))
-      const origin = document.querySelector('[data-traffic-field="origin"] input')
-      return JSON.stringify({
-        present: details !== null,
-        open: details === null ? null : details.open,
-        headerOutside: outside(document.querySelector('.traffic-head')),
-        filtersOutside: outside(document.querySelector('[aria-label="Search the list"]')),
-        originShown: origin === null ? null : origin.checkVisibility()
-      })
-    })()`)
-  )
-  say('the capture setup', setup)
-  check('the capture setup starts closed', setup.present && setup.open === false)
-  check(
-    'the header and the list filters stay outside it',
-    setup.headerOutside && setup.filtersOutside
-  )
-  check('and its inputs are not drawn', setup.originShown === false)
+  const editSettings =
+    '.repository-item[data-selected="true"] .repository-edit, .project-run .repository-edit'
+  const dialog = '.repository-settings-dialog'
+  const setSetupOpen = async (open) => {
+    const visible = await app.evaluate(`document.querySelector('${dialog}') !== null`)
+    if (open !== visible) {
+      await clicked(open ? editSettings : `${dialog} .repository-settings-head button`)
+    }
+    await app.until(`(document.querySelector('${dialog}') !== null) === ${String(open)}`)
+  }
 
-  await clicked('.traffic-setup summary')
-  await wait(600)
-  /*
-   * The console before the reading, and the reading made total. The panel has
-   * vanished between two evaluates twice in a row while this was being written —
-   * C-069's undiagnosed mode — and a driver that dies on `details.open` reports
-   * a stack instead of the absence plus whatever the renderer said on the way
-   * down.
-   */
-  say('renderer console after the summary click', app.console().slice(-15).join('\n'))
-  const setupOpen = JSON.parse(
-    await app.evaluate(`(() => {
-      const details = document.querySelector('.traffic-setup')
-      if (details === null) return JSON.stringify({ present: false, open: null, originShown: null })
-      const origin = document.querySelector('[data-traffic-field="origin"] input')
-      return JSON.stringify({
-        present: true,
-        open: details.open,
-        originShown: origin === null ? null : origin.checkVisibility()
-      })
-    })()`)
-  )
-  say('the capture setup, opened', setupOpen)
   check(
-    'it opens on click, and its inputs appear',
-    setupOpen.present === true && setupOpen.open === true && setupOpen.originShown === true
+    'the capture settings are closed and Traffic contains just the request tools',
+    await app.evaluate(`document.querySelector('.repository-settings-dialog') === null &&
+      document.querySelector('.traffic-panel .traffic-find') !== null &&
+      document.querySelector('.traffic-panel [data-traffic-field]') === null`)
+  )
+  await setSetupOpen(true)
+  await app.until(
+    `document.querySelector('.repository-settings-dialog [data-traffic-field="origin"] input')?.checkVisibility() === true`
+  )
+  check(
+    'Edit opens the capture dialog outside the Traffic list',
+    await app.evaluate(`document.querySelector('.repository-settings-dialog')?.getAttribute('aria-modal') === 'true' &&
+      document.querySelector('.traffic-panel .repository-settings-dialog') === null`)
   )
 
   const origin = `http://127.0.0.1:${upstream.port}`
@@ -213,7 +190,7 @@ try {
     await app.evaluate(`JSON.stringify({
       envLine: document.querySelector('.traffic-env')?.innerText ?? null,
       header: document.querySelector('.traffic-panel')?.innerText.split('\\n').slice(0, 2).join(' | ') ?? null,
-      startDisabled: document.querySelector('.traffic-panel [aria-label="Start capture"]')?.disabled ?? 'no button',
+      startDisabled: document.querySelector('.repository-settings-dialog [aria-label="Start capture"]')?.disabled ?? 'no button',
     })`)
   )
 
@@ -242,7 +219,7 @@ try {
           ? null
           : select.getAttribute('aria-describedby') === (field.querySelector('.traffic-field-hint')?.id ?? ''),
       disabled: select === null ? null : select.disabled,
-      stopped: document.querySelector('.traffic-stopped')?.innerText.trim() ?? null
+      stopped: document.querySelector('.repository-settings-dialog [role="alert"]')?.innerText.trim() ?? null
     }
   })())`
 
@@ -326,10 +303,26 @@ try {
     })()`)
   )
 
-  say('start', await clicked('.traffic-panel [aria-label="Start capture"]'))
+  const start = '.repository-settings-dialog [aria-label="Start capture"]'
+  if (await app.evaluate(`document.querySelector('${start}') !== null`)) {
+    say('start', await clicked(start))
+  } else {
+    const capture = await app.evaluate(`(async () => {
+      const { projects } = await window.chorus.listProjects({})
+      const project = projects.find((row) => row.name === ${JSON.stringify(PROJECT)})
+      if (project === undefined) throw new Error('Fixture project is missing')
+      const selected = document.querySelector('.repository-item[data-selected="true"] .repository-row')
+      const path = selected?.getAttribute('title')
+      const repo = path?.startsWith('/') && path !== project.folder ? path : undefined
+      return window.chorus.startTraffic({ projectId: project.id, ...(repo ? { repo } : {}) })
+    })()`)
+    say('capture started for the fixture without launching its saved command', capture)
+  }
   await wait(3_000)
 
-  const header = await app.evaluate(`document.querySelector('.traffic-panel')?.innerText ?? ''`)
+  const header = await app.evaluate(
+    `document.querySelector('.repository-settings-dialog .traffic-port')?.innerText ?? ''`
+  )
   say('header after start', header.split('\n').slice(0, 3).join(' | '))
   say('renderer console', app.console().slice(-12).join('\n'))
   say('window body', await app.evaluate(`document.body.innerText.slice(0, 200)`))
@@ -460,6 +453,7 @@ try {
     `value ${String(reachGuard.value)}, said ${JSON.stringify(reachGuard.stopped)}`
   )
 
+  await setSetupOpen(false)
   const answer = await fetch(`http://127.0.0.1:${String(port)}/hello`)
   say('request through the listener', `status ${answer.status} ${await answer.text()}`)
 
@@ -1914,9 +1908,10 @@ try {
     const fieldShape = `JSON.stringify((() => {
       const panel = document.querySelector('.traffic-panel')
       if (panel === null) return { present: false }
-      const setup = panel.querySelector('.traffic-setup')
+      const setup = document.querySelector('.repository-settings-dialog')
+      if (setup === null) return { present: true, open: false, fields: [] }
       const right = (node) => Math.round(node.getBoundingClientRect().right)
-      const fields = [...panel.querySelectorAll('[data-traffic-field]')].map((field) => {
+      const fields = [...setup.querySelectorAll('[data-traffic-field]')].map((field) => {
         const control = field.querySelector('input, select')
         const hint = field.querySelector('.traffic-field-hint')
         const described = control === null ? null : control.getAttribute('aria-describedby')
@@ -1933,7 +1928,7 @@ try {
           right: control === null ? null : right(control)
         }
       })
-      const rows = [...panel.querySelectorAll('.traffic-source-row')]
+      const rows = [...setup.querySelectorAll('.traffic-source-row')]
       const gaps = rows
         .map((row) => [...row.children].map((node) => node.getBoundingClientRect()))
         .filter((boxes) => boxes.length > 1)
@@ -1957,29 +1952,20 @@ try {
         .filter((gap) => gap !== null)
       return {
         present: true,
-        open: setup === null ? null : setup.open,
+        open: true,
         fields,
         gaps,
         stacked,
-        overflow: [...panel.querySelectorAll('.traffic-setup input, .traffic-setup select')]
-          .filter((node) => right(node) > right(panel))
+        overflow: [...setup.querySelectorAll('input, select')]
+          .filter((node) => right(node) > right(setup))
           .map((node) => node.id)
       }
     })())`
 
-    const setSetupOpen = async (open) => {
-      await app.evaluate(`(() => {
-        const setup = document.querySelector('.traffic-setup')
-        if (setup !== null) setup.open = ${String(open)}
-        return true
-      })()`)
-      await wait(700)
-    }
-
+    await setSetupOpen(true)
     const fieldsOpen = JSON.parse(await app.evaluate(fieldShape))
     await setSetupOpen(false)
     const fieldsShut = JSON.parse(await app.evaluate(fieldShape))
-    await setSetupOpen(true)
 
     await app.evaluate(`(() => {
       const panel = document.querySelector('.traffic-panel')
@@ -2002,11 +1988,13 @@ try {
     const hinted = openFields.filter((field) => field.hint !== null && field.hint !== '')
     const describe = (field) =>
       `${String(field.key)}: ${JSON.stringify(field.label)} -> [${field.names.join(', ')}]`
-    say('the capture setup at 300px, open', fieldsOpen)
+    say('the capture dialog beside a narrow Traffic panel', fieldsOpen)
     check(
       'every field in the setup names itself with a visible label, tied to its control',
       fieldsOpen.open === true &&
-        openFields.length === 5 &&
+        ['host', 'source', 'origin', 'hiddenPathPrefix', 'port', 'envVar', 'access'].every((key) =>
+          openFields.some((field) => field.key === key)
+        ) &&
         openFields.every(
           (field) =>
             field.drawn && field.label !== null && field.label !== '' && field.names.length === 1
@@ -2045,13 +2033,11 @@ try {
       fieldsOpen.stacked.length >= 2 && fieldsOpen.stacked.every((gap) => gap >= 10),
       `stacked [${fieldsOpen.stacked.join(', ')}]px between rows`
     )
-    say('the capture setup at 300px, closed', fieldsShut)
+    say('the capture dialog after closing', fieldsShut)
     check(
-      'and it still collapses at that width, taking its fields with it',
-      fieldsShut.open === false &&
-        (fieldsShut.fields ?? []).length === 5 &&
-        (fieldsShut.fields ?? []).every((field) => field.drawn === false),
-      `open ${String(fieldsShut.open)}, drawn ${String((fieldsShut.fields ?? []).filter((field) => field.drawn).length)} of 5`
+      'and closing the dialog removes its fields',
+      fieldsShut.open === false && (fieldsShut.fields ?? []).length === 0,
+      `open ${String(fieldsShut.open)}, drawn ${String((fieldsShut.fields ?? []).filter((field) => field.drawn).length)}`
     )
 
     await fetch(`http://127.0.0.1:${String(port)}/gz`)

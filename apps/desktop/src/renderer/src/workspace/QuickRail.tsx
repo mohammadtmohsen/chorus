@@ -9,6 +9,7 @@ import {
   useActiveProjectId,
   useOpenProjectKey,
   useProjectRowState,
+  useWaitingConversation,
   useProjectWeight,
 } from './hooks.js'
 import { StateMark } from './SessionRow.js'
@@ -54,6 +55,7 @@ export interface QuickRailProps {
   ) => void
   /** Switches to the project. Deliberately does not start a conversation. */
   readonly onOpenProject: (projectId: string) => void
+  readonly onOpenDecision: (projectId: string, conversationId: string) => void
   /** A card moved by keyboard, in the same terms the drop uses. */
   readonly onReorderSessions: (conversationId: string, slot: number) => void
   /** The card currently being dragged, so it can dim while it is in flight. */
@@ -223,6 +225,10 @@ export function QuickRail(props: QuickRailProps): React.JSX.Element {
                 props.preview.dismiss()
                 props.onOpenProject(project.id)
               }}
+              onOpenDecision={(conversationId) => {
+                props.preview.dismiss()
+                props.onOpenDecision(project.id, conversationId)
+              }}
               onPointerDown={(event) => {
                 /*
                  * The secondary button is what opens the card, and `pointerdown`
@@ -262,6 +268,7 @@ function RailProject(props: {
   readonly onStep: (delta: number) => void
   readonly onJump: (to: 'first' | 'last') => void
   readonly onOpen: () => void
+  readonly onOpenDecision: (conversationId: string) => void
   readonly onPointerDown: (event: ReactPointerEvent<HTMLElement>) => void
   /**
    * How many tile-heights this one has to slide to make room for a drag.
@@ -276,6 +283,7 @@ function RailProject(props: {
   const { t } = useTranslation()
   countRender('RailProject')
   const row = useProjectRowState(props.conversationIds)
+  const waiting = useWaitingConversation(props.conversationIds)
   const facts = projectTile(row)
   const weight = useProjectWeight(props.conversationIds)
   const triggers = previewTriggerProps(props.preview, props.project.id)
@@ -455,6 +463,18 @@ function RailProject(props: {
         </span>
         <StateMark state={facts.state} voice={facts.voice} />
       </button>
+      {waiting !== null && (
+        <button
+          type="button"
+          className="rail-project-decision"
+          data-state={waiting.state}
+          aria-label={t(`rail.openDecision.${waiting.state}`, { project: props.project.name })}
+          title={t(`rail.openDecision.${waiting.state}`, { project: props.project.name })}
+          onClick={() => {
+            props.onOpenDecision(waiting.conversationId)
+          }}
+        />
+      )}
     </li>
   )
 }

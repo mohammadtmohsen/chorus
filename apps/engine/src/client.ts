@@ -618,7 +618,22 @@ export class EngineClient {
     })
   }
   invoke(channel: string, request: unknown, id?: string, timeoutMs?: number): Promise<unknown> {
-    return this.request({ kind: 'invoke', channel, request }, id, timeoutMs)
+    const carriesPassages =
+      channel === 'conversation:send' &&
+      request !== null &&
+      typeof request === 'object' &&
+      'passageIds' in request &&
+      Array.isArray(request.passageIds) &&
+      request.passageIds.length > 0
+    return this.request(
+      {
+        kind: 'invoke',
+        channel: carriesPassages ? 'conversation:sendWithPassages' : channel,
+        request,
+      },
+      id,
+      timeoutMs
+    )
   }
   private beforeDeadline<T>(promise: Promise<T>, deadline: number): Promise<T> {
     return new Promise<T>((resolve, reject) => {

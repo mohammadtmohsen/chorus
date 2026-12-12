@@ -8,6 +8,7 @@ import {
   type ProjectTrafficPush,
 } from './project-traffic.js'
 import { BODY_LIMIT, type TrafficHttpRow } from './traffic.js'
+import { TERMINAL_ENV_RECORD, TrafficConfig } from '../shared/traffic-ipc.js'
 import type { TerminalRef } from './terminal.js'
 import {
   FolderLeases,
@@ -430,6 +431,16 @@ describe('the terminal env a capture hands the editor', () => {
       name: 'JAVA_API_BASE_URL',
       value: `http://127.0.0.1:${String(port)}`,
     })
+    await registry.shutdown()
+  })
+
+  it('refuses the name Chorus keeps its terminal record under, and hands nothing over for it', async () => {
+    expect(TrafficConfig.safeParse({ envVar: TERMINAL_ENV_RECORD }).success).toBe(false)
+    const registry = remembering(await serving(Buffer.from('ok')))
+    await registry.configure(PROJECT, { envVar: TERMINAL_ENV_RECORD })
+    await registry.start(PROJECT)
+    expect(registry.state(PROJECT)?.capturing).toBe(true)
+    expect(terminalEnvOf(registry.state(PROJECT))).toBeNull()
     await registry.shutdown()
   })
 

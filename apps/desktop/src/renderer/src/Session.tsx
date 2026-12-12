@@ -29,7 +29,20 @@ import {
   type PaneAnchor,
   type SourceEntry,
 } from './quote.js'
-import type { ActivityPush, TranscriptEvent } from '../../shared/ipc.js'
+import {
+  PASSAGE_MAX_LENGTH,
+  PASSAGES_MESSAGE_BUDGET,
+  PASSAGES_PER_MESSAGE,
+  type ActivityPush,
+  type TranscriptEvent,
+} from '../../shared/ipc.js'
+import { PassageActions } from './PassageActions.js'
+import {
+  PassageTargetDialog,
+  type PassageDirectory,
+  type PassageSelection,
+} from './PassageTargetDialog.js'
+import { usePassages } from './usePassages.js'
 
 import { askableQuestion, questionText } from '../../shared/question-text.js'
 import { useBackgroundAgents, useSessionActivity, useIdeContext } from './workspace/hooks.js'
@@ -96,6 +109,39 @@ function sourceEntryAt(node: Node | null): SourceEntry | null {
     kind: entry.getAttribute('data-kind') ?? '',
     status: entry.getAttribute('data-status') ?? '',
   }
+}
+
+export function selectedMessageIds(content: HTMLElement, range: Range): string[] {
+  const selector =
+    '.entry[data-kind="message"][data-status="complete"][data-event-id]:not([data-actor="system"])'
+  const ancestor = range.commonAncestorContainer
+  const element = ancestor instanceof Element ? ancestor : ancestor.parentElement
+  const single = element?.closest<HTMLElement>(selector)
+  if (single?.dataset['eventId'] && content.contains(single)) return [single.dataset['eventId']]
+  const ids = new Map<string, number>()
+  for (const entry of content.querySelectorAll<HTMLElement>(selector)) {
+    const id = entry.dataset['eventId']
+    if (id && range.intersectsNode(entry)) ids.set(id, Number(entry.dataset['eventSeq'] ?? 0))
+  }
+  return [...ids].sort((left, right) => left[1] - right[1]).map(([id]) => id)
+}
+
+export async function passTo(
+  sourceConversationId: string,
+  conversationId: string,
+  passage: PassageSelection
+): Promise<string | null> {
+  const passed = await window.chorus.passPassage({
+    ...passage,
+    passId: crypto.randomUUID(),
+    sourceConversationId,
+    conversationId,
+  })
+  if (passed.open) {
+    const shown = await window.chorus.revealPassage({ projectId: passed.projectId, conversationId })
+    if (shown.open) return null
+  }
+  return passed.title
 }
 
 export type { AgentId }
@@ -257,6 +303,8 @@ export function Session(props: {
    * is being continued and nothing else about it.
    */
   onForward: (selection: ForwardSelection) => void
+  passageDirectory?: (() => PassageDirectory) | undefined
+  onRevealFocus?: (() => void) | undefined
   /*
    * Undefined is spelled out because `exactOptionalPropertyTypes` is on: the
    * caller reads this out of a Map, and a miss is a real value it has to be
@@ -318,6 +366,29 @@ export function Session(props: {
     mode: props.carry?.mode ?? 'work',
   })
   const [error, setError] = useState<string | null>(null)
+  const { passageDirectory, onRevealFocus } = props
+  const passEnabled = passageDirectory !== undefined
+  const reportPassageError = useCallback((cause: unknown) => {
+    setError(readable(cause))
+  }, [])
+  const pendingPassages = usePassages(conversationId, passEnabled, reportPassageError)
+  const [passageNotice, setPassageNotice] = useState<string | null>(null)
+  const [passing, setPassing] = useState<{
+    passage: PassageSelection
+    directory: PassageDirectory
+  } | null>(null)
+  useLayoutEffect(() => {
+    if (props.active && onRevealFocus !== undefined && composer.current !== null && !preparing) {
+      composer.current.focus()
+      onRevealFocus()
+    }
+  }, [props.active, onRevealFocus, preparing])
+  useEffect(() => {
+    if (!passEnabled) {
+      setPassing(null)
+      setPassageNotice(null)
+    }
+  }, [passEnabled])
 
   /*
    * This session's terminal panel.
@@ -361,6 +432,7 @@ export function Session(props: {
      */
     source: SourceEntry | null
     sourceEventIds: string[]
+    passageIds: string[]
   } | null>(null)
   /**
    * The open quick-question card, if any.
@@ -996,8 +1068,9 @@ export function Session(props: {
       sourceEntryAt(range.startContainer)?.eventId ?? '',
       sourceEntryAt(range.endContainer)?.eventId ?? '',
     ].filter((id, index, all) => id !== '' && all.indexOf(id) === index)
-    setSelected(anchor === null ? null : { text, source, anchor, sourceEventIds })
-  }, [])
+    const passageIds = passEnabled && anchor !== null ? selectedMessageIds(contentEl, range) : []
+    setSelected(anchor === null ? null : { text, source, anchor, sourceEventIds, passageIds })
+  }, [passEnabled])
 
   useEffect(() => {
     /*
@@ -1476,6 +1549,64 @@ export function Session(props: {
     }
   }, [awaiting])
 
+  const closePassagePicker = useCallback(() => {
+    setPassing(null)
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) composer.current?.focus()
+    })
+  }, [])
+  const deliverPassage = useCallback(
+    (target: string, passage: PassageSelection) => {
+      setPassing(null)
+      setPassageNotice(null)
+      void passTo(conversationId, target, passage)
+        .then((title) => {
+          if (title !== null) setPassageNotice(t('conversation.savedTo', { title }))
+        })
+        .catch(reportPassageError)
+    },
+    [conversationId, reportPassageError, t]
+  )
+  const choosePassageTarget = useCallback(
+    (target: string) => {
+      if (passing !== null) deliverPassage(target, passing.passage)
+    },
+    [deliverPassage, passing]
+  )
+  const requestPass = useCallback(
+    (passage: PassageSelection, target?: string) => {
+      if (passageDirectory === undefined) return
+      if (passage.text.length > PASSAGE_MAX_LENGTH || passage.sourceEventIds.length > 20) {
+        setError(
+          t(
+            passage.text.length > PASSAGE_MAX_LENGTH
+              ? 'conversation.passageTooLong'
+              : 'conversation.passageTooManyMessages'
+          )
+        )
+        return
+      }
+      setSelected(null)
+      window.getSelection()?.removeAllRanges()
+      if (target === undefined) setPassing({ passage, directory: passageDirectory() })
+      else deliverPassage(target, passage)
+    },
+    [deliverPassage, passageDirectory, t]
+  )
+  const passReply = useCallback(
+    (message: TranscriptMessage, target?: string) => {
+      requestPass(
+        {
+          text: message.fullText ?? message.text,
+          sourceEventIds: [message.eventId],
+          wholeReply: true,
+        },
+        target
+      )
+    },
+    [requestPass]
+  )
+
   const { onForward } = props
   const forwardSelection = useCallback(() => {
     const passage = selected
@@ -1892,6 +2023,8 @@ export function Session(props: {
        */
       onGo={isAgentId(message.actor) ? accept : undefined}
       onForward={isAgentId(message.actor) ? forwardReply : undefined}
+      passParent={view.assignment.parent}
+      onPass={passEnabled && isAgentId(message.actor) ? passReply : undefined}
     />
   )
 
@@ -2199,6 +2332,30 @@ export function Session(props: {
       }}
       data-file-over={fileOver}
     >
+      {passEnabled && passing !== null && (
+        <PassageTargetDialog
+          sourceId={conversationId}
+          projectId={props.session.projectId}
+          directory={passing.directory}
+          onChoose={choosePassageTarget}
+          onClose={closePassagePicker}
+        />
+      )}
+      {passEnabled && passageNotice !== null && (
+        <div className="passage-notice" role="status">
+          {passageNotice}
+          <button
+            type="button"
+            className="passage-dismiss"
+            aria-label={t('conversation.dismissPassageNotice')}
+            onClick={() => {
+              setPassageNotice(null)
+            }}
+          >
+            ×
+          </button>
+        </div>
+      )}
       {error !== null && (
         <ErrorNotice
           message={error}
@@ -2423,6 +2580,24 @@ export function Session(props: {
                 <button type="button" className="quote-offer-action" onClick={forwardSelection}>
                   {t('conversation.forwardSelection')}
                 </button>
+                <PassageActions
+                  className="quote-offer-action"
+                  parent={view.assignment.parent}
+                  onPass={
+                    passEnabled && selected.passageIds.length > 0
+                      ? (target) => {
+                          requestPass(
+                            {
+                              text: selected.text,
+                              sourceEventIds: selected.passageIds,
+                              wholeReply: false,
+                            },
+                            target
+                          )
+                        }
+                      : undefined
+                  }
+                />
                 {/*
                   Offered only where an aside can actually be answered. A passage that
                   crosses two replies has no single author, and one still streaming
@@ -2609,8 +2784,56 @@ export function Session(props: {
           onError={fail(setError)}
         />
 
+        {passEnabled && pendingPassages.heads.length > 0 && (
+          <section className="composer-passages" aria-label={t('conversation.passages')}>
+            <div className="passage-chips">
+              {pendingPassages.heads.map((head) => {
+                const checked = pendingPassages.ids.includes(head.passageId)
+                const full =
+                  pendingPassages.ids.length >= PASSAGES_PER_MESSAGE ||
+                  pendingPassages.length + head.length > PASSAGES_MESSAGE_BUDGET
+                return (
+                  <div key={head.passageId} className="passage-chip" data-verified={head.verified}>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={!checked && full}
+                        onChange={() => {
+                          pendingPassages.toggle(head.passageId)
+                        }}
+                      />
+                      {t('conversation.passageFrom', { title: head.sourceTitle })}
+                      {!head.verified && <small>{t('conversation.passageUnverified')}</small>}
+                    </label>
+                    <button
+                      type="button"
+                      className="passage-dismiss"
+                      aria-label={t('conversation.dismissPassage', { title: head.sourceTitle })}
+                      onClick={() => {
+                        pendingPassages.dismiss(head.passageId)
+                      }}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+            <small className="passage-count" role="status">
+              {t('conversation.passageCount', {
+                selected: pendingPassages.ids.length,
+                limit: PASSAGES_PER_MESSAGE,
+                length: pendingPassages.length.toLocaleString(),
+                budget: PASSAGES_MESSAGE_BUDGET.toLocaleString(),
+              })}
+            </small>
+          </section>
+        )}
         <Composer
           ref={composer}
+          passageIds={passEnabled ? pendingPassages.ids : undefined}
+          onPassagesStale={pendingPassages.refresh}
           conversationId={conversationId}
           /*
            * The cast, not the live map, and the two differ only when a start

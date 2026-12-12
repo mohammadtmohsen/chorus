@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { BrowserRect } from '../../shared/browser-ipc.js'
+import { rowWheelDistance } from './host-resources.js'
 import { browserViewport } from './workspace/layout.js'
 import { useWorkbenchStill } from './workspace/overlay.js'
 import { horizontalRowWheel } from './workspace/viewport.js'
@@ -38,7 +39,8 @@ export function DevtoolsPanel(props: {
   const body = useRef<HTMLDivElement>(null)
   const bodyId = useId()
   const current = useRef({ projectId, active, collapsed, scroller, markTouched, onCollapse })
-  const revision = useRef({ browserId, value: 0 })
+  const shown = useRef(browserId)
+  const revisions = useRef(new Map<string, number>())
   const visible = active && !collapsed
   const still = useWorkbenchStill(browserId === null ? null : `${browserId}:devtools`)
 
@@ -61,25 +63,24 @@ export function DevtoolsPanel(props: {
       const delta = horizontalRowWheel(push.wheel, row.clientWidth)
       if (delta === 0) return
       target.markTouched(target.projectId)
-      row.scrollLeft += delta
+      row.scrollLeft += rowWheelDistance(delta)
     })
   }, [browserId])
 
   useLayoutEffect(() => {
     if (browserId === null) return undefined
-    if (revision.current.browserId !== browserId) revision.current = { browserId, value: 0 }
+    shown.current = browserId
     let lastSent: Geometry | null = null
     let lastRect = HIDDEN_RECT
     let frame: number | null = null
     const send = (next: Geometry): void => {
-      if (sameGeometry(lastSent, next) || revision.current.browserId !== browserId) return
+      if (sameGeometry(lastSent, next) || shown.current !== browserId) return
       lastSent = next
-      revision.current.value += 1
-      window.chorus
-        .setBrowserDevtoolsGeometry({ browserId, revision: revision.current.value, ...next })
-        .catch(() => {
-          if (lastSent === next) lastSent = null
-        })
+      const revision = (revisions.current.get(browserId) ?? 0) + 1
+      revisions.current.set(browserId, revision)
+      window.chorus.setBrowserDevtoolsGeometry({ browserId, revision, ...next }).catch(() => {
+        if (lastSent === next) lastSent = null
+      })
     }
     if (!visible) {
       send({ rect: lastRect, active: false })

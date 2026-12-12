@@ -69,7 +69,7 @@ import {
 } from '../shared/browser-ipc.js'
 import { WEB_TABS_MAX } from '../shared/workspace-layout.js'
 import { browserContextMenu, type BrowserMenuAction } from './browser-context-menu.js'
-import type { BrowserSettingsStore } from './browser-settings.js'
+import { movedFolder, type BrowserSettingsStore } from './browser-settings.js'
 import type { BrowserVault, BrowserVaultCredential } from './browser-vault.js'
 import { mainT } from './i18n.js'
 import { currentScale, onScaleChange } from './scale.js'
@@ -115,14 +115,21 @@ export interface BrowserConsoleHooks {
   readonly mounted: (source: {
     readonly browserId: string
     readonly projectId: string
+    readonly tab: string | null
     readonly owner: WebContents
     readonly contents: WebContents
   }) => void
   readonly released: (contents: WebContents) => void
 }
 
+export interface BrowserPlace {
+  readonly folder: string | null
+  readonly others?: readonly string[]
+}
+
 export interface BrowserSurfaceDeps {
   readonly settings: BrowserSettingsStore
+  readonly place?: (projectId: string) => Promise<BrowserPlace>
   readonly vault: BrowserVault
   readonly preloadPath: string
   readonly devtoolsPreloadPath: string
@@ -169,9 +176,19 @@ interface AutofillState {
 
 type AutofillOutcome = 'delivered' | 'settled' | 'interrupted'
 
-type RecordScope =
-  | { readonly kind: 'project'; readonly projectId: string }
-  | { readonly kind: 'web'; readonly webTabId: string }
+interface ProjectScope {
+  readonly kind: 'project'
+  readonly projectId: string
+  readonly tab: string | null
+  readonly folder: string | null
+}
+
+type RecordScope = ProjectScope | { readonly kind: 'web'; readonly webTabId: string }
+
+function sameSettings(left: ProjectScope, right: ProjectScope): boolean {
+  if (left.folder !== null || right.folder !== null) return left.folder === right.folder
+  return left.projectId === right.projectId
+}
 
 interface ClosedWebTab {
   readonly url: string | null
@@ -192,7 +209,7 @@ interface DevtoolsDock {
 interface BrowserRecord {
   readonly id: string
   readonly owner: WebContents
-  readonly scope: RecordScope
+  scope: RecordScope
   readonly settings: BrowserSettingsStatus
   readonly popups: Set<BrowserWindow>
   view: WebContentsView | null
@@ -223,6 +240,7 @@ interface BrowserRecord {
   history: { readonly entries: NavigationEntry[]; readonly index: number } | null
   findRequest: number | null
   closed: boolean
+  activated: number
 }
 
 function guestOf(options: unknown): options is { readonly webContents: WebContents } {
@@ -299,6 +317,7 @@ async function readIcon(source: Session, url: string, signal: AbortSignal): Prom
 export class BrowserSurfaces {
   private readonly deps: BrowserSurfaceDeps
   private readonly records = new Map<string, BrowserRecord>()
+  private activations = 0
   private readonly watched = new WeakSet<WebContents>()
   private readonly readyOwners = new WeakSet<WebContents>()
   private readonly generations = new WeakMap<WebContents, number>()
@@ -317,6 +336,15 @@ export class BrowserSurfaces {
     })
   }
 
+  relocate(projectId: string, from: string, to: string): void {
+    for (const record of this.records.values()) {
+      if (record.scope.kind !== 'project' || record.scope.projectId !== projectId) continue
+      if (record.scope.folder === null) continue
+      const folder = movedFolder(from, to, record.scope.folder)
+      if (folder !== null) record.scope = { ...record.scope, folder }
+    }
+  }
+
   webReady(owner: WebContents): BrowserResponse<'browser:webReady'> {
     if (!this.stopping && !owner.isDestroyed()) {
       this.watch(owner)
@@ -325,17 +353,39 @@ export class BrowserSurfaces {
     return { ok: true }
   }
 
-  async attach(owner: WebContents, projectId: string): Promise<BrowserResponse<'browser:attach'>> {
+  async attach(
+    owner: WebContents,
+    projectId: string,
+    tab?: string
+  ): Promise<BrowserResponse<'browser:attach'>> {
     this.admit(owner)
     this.watch(owner)
     const generation = this.generations.get(owner) ?? 0
-    const read = await this.deps.settings.project(projectId)
+    const place = await this.placeOf(projectId)
+    const read =
+      place.folder === null
+        ? await this.deps.settings.project(projectId)
+        : await this.deps.settings.folder({
+            folder: place.folder,
+            adopt: projectId,
+            gather: place.others ?? [],
+          })
+    const url =
+      tab === undefined
+        ? read.settings.lastUrl
+        : (await this.deps.settings.projectTab({ projectId, tab, folder: place.folder })).url
     if (owner.isDestroyed() || (this.generations.get(owner) ?? 0) !== generation) {
       throw new Error('The window changed before its browser attached')
     }
     this.admit(owner)
-    const record = this.createRecord(owner, { kind: 'project', projectId }, read.status, {
-      url: read.settings.lastUrl,
+    const scope: ProjectScope = {
+      kind: 'project',
+      projectId,
+      tab: tab ?? null,
+      folder: place.folder,
+    }
+    const record = this.createRecord(owner, scope, read.status, {
+      url,
       title: '',
       icon: null,
     })
@@ -408,6 +458,7 @@ export class BrowserSurfaces {
       history: null,
       findRequest: null,
       closed: false,
+      activated: 0,
     }
     this.records.set(record.id, record)
     return record
@@ -420,6 +471,24 @@ export class BrowserSurfaces {
       favorites: [],
       settings: record.settings,
     }
+  }
+
+  focusedTab(projectId: string): string | null {
+    let focused: { readonly tab: string; readonly activated: number } | null = null
+    for (const record of this.records.values()) {
+      const scope = record.scope
+      if (scope.kind !== 'project' || scope.projectId !== projectId || scope.tab === null) continue
+      if (record.activated === 0) continue
+      if (focused === null || record.activated > focused.activated) {
+        focused = { tab: scope.tab, activated: record.activated }
+      }
+    }
+    return focused?.tab ?? null
+  }
+
+  async closeTab(projectId: string, tab: string): Promise<BrowserResponse<'browser:closeTab'>> {
+    await this.deps.settings.removeProjectTab(projectId, tab)
+    return { ok: true }
   }
 
   detach(owner: WebContents, browserId: string): BrowserResponse<'browser:detach'> {
@@ -609,6 +678,7 @@ export class BrowserSurfaces {
     }
     record.revision = revision
     record.rect = rect
+    if (request.active && !record.wanted) record.activated = ++this.activations
     record.wanted = request.active
     const created = record.view === null && record.wanted && record.pendingUrl !== null
     if (record.wanted && record.view === null && record.pendingUrl !== null) {
@@ -649,13 +719,14 @@ export class BrowserSurfaces {
     if (record.scope.kind !== 'project') return { favorites: [], failure: 'not-eligible' }
     const url = record.url ?? record.pendingUrl
     if (url === null) return { favorites: await this.favoritesOf(record), failure: 'not-loaded' }
-    const outcome = await this.deps.settings.addFavorite(record.scope.projectId, {
-      url,
-      title: record.title,
-      icon: record.icon,
-    })
+    const input = { url, title: record.title, icon: record.icon }
+    const scope = record.scope
+    const outcome =
+      scope.folder === null
+        ? await this.deps.settings.addFavorite(scope.projectId, input)
+        : await this.deps.settings.addFolderFavorite(scope.folder, input)
     const favorites = [...outcome.favorites]
-    if (outcome.failure === null) this.shareFavorites(record.scope.projectId, favorites)
+    if (outcome.failure === null) this.shareFavorites(scope, favorites)
     return { favorites, failure: outcome.failure }
   }
 
@@ -666,9 +737,13 @@ export class BrowserSurfaces {
   ): Promise<BrowserResponse<'browser:favoriteRemove'>> {
     const record = this.owned(owner, browserId)
     if (record.scope.kind !== 'project') return { favorites: [], failure: 'not-eligible' }
-    const outcome = await this.deps.settings.removeFavorite(record.scope.projectId, favoriteId)
+    const scope = record.scope
+    const outcome =
+      scope.folder === null
+        ? await this.deps.settings.removeFavorite(scope.projectId, favoriteId)
+        : await this.deps.settings.removeFolderFavorite(scope.folder, favoriteId)
     const favorites = [...outcome.favorites]
-    if (outcome.failure === null) this.shareFavorites(record.scope.projectId, favorites)
+    if (outcome.failure === null) this.shareFavorites(scope, favorites)
     return { favorites, failure: outcome.failure }
   }
 
@@ -679,7 +754,11 @@ export class BrowserSurfaces {
   ): Promise<BrowserResponse<'browser:favoriteOpen'>> {
     const record = this.owned(owner, browserId)
     if (record.scope.kind !== 'project') return this.result(record, 'not-eligible')
-    const favorite = await this.deps.settings.favorite(record.scope.projectId, favoriteId)
+    const scope = record.scope
+    const favorite =
+      scope.folder === null
+        ? await this.deps.settings.favorite(scope.projectId, favoriteId)
+        : await this.deps.settings.folderFavorite(scope.folder, favoriteId)
     if (favorite === null) return this.result(record, 'not-found')
     if (!isBrowserNavigable(favorite.url)) return this.result(record, 'blocked-address')
     return this.result(record, this.load(record, favorite.url))
@@ -957,16 +1036,26 @@ export class BrowserSurfaces {
     frame.send(BROWSER_PAGE_SWIPE_STATE_CHANNEL, state)
   }
 
-  private shareFavorites(projectId: string, favorites: BrowserFavorite[]): void {
+  private shareFavorites(scope: ProjectScope, favorites: BrowserFavorite[]): void {
     for (const record of this.records.values()) {
-      if (record.scope.kind !== 'project' || record.scope.projectId !== projectId) continue
+      if (record.scope.kind !== 'project' || !sameSettings(record.scope, scope)) continue
       this.push(record, { kind: 'favorites', browserId: record.id, favorites })
     }
   }
 
   private async favoritesOf(record: BrowserRecord): Promise<BrowserFavorite[]> {
     if (record.scope.kind !== 'project') return []
-    return [...(await this.deps.settings.project(record.scope.projectId)).settings.favorites]
+    const scope = record.scope
+    const read =
+      scope.folder === null
+        ? await this.deps.settings.project(scope.projectId)
+        : await this.deps.settings.folder({ folder: scope.folder, adopt: null })
+    return [...read.settings.favorites]
+  }
+
+  private async placeOf(projectId: string): Promise<BrowserPlace> {
+    if (this.deps.place !== undefined) return await this.deps.place(projectId)
+    return { folder: null }
   }
 
   private zoom(record: BrowserRecord, direction: -1 | 0 | 1): void {
@@ -1023,6 +1112,7 @@ export class BrowserSurfaces {
       this.deps.console?.mounted({
         browserId: record.id,
         projectId: record.scope.projectId,
+        tab: record.scope.tab,
         owner: record.owner,
         contents,
       })
@@ -1753,7 +1843,14 @@ export class BrowserSurfaces {
   private committed(record: BrowserRecord, crossDocument: boolean): void {
     if (record.scope.kind === 'web') this.savePage(record)
     else if (record.url !== null) {
-      this.deps.settings.setLastUrl(record.scope.projectId, record.url).catch(() => null)
+      const scope = record.scope
+      const saved =
+        scope.tab !== null
+          ? this.deps.settings.setProjectTabUrl(scope.projectId, scope.tab, record.url)
+          : scope.folder === null
+            ? this.deps.settings.setLastUrl(scope.projectId, record.url)
+            : this.deps.settings.setFolderLastUrl(scope.folder, record.url)
+      saved.catch(() => null)
     }
     const pending = record.credential
     if (pending === null) return

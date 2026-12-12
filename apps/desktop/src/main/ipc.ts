@@ -4,6 +4,7 @@ import {
   ConversationNoteJournalRequest,
   ConversationNoteJournalResponse,
   IPC_CONTRACT,
+  type RevealPush,
 } from '../shared/ipc.js'
 import { TRAFFIC_CONTRACT } from '../shared/traffic-ipc.js'
 import { RUN_CONTRACT } from '../shared/run-ipc.js'
@@ -13,7 +14,10 @@ import type { EngineClient } from '../../../engine/src/client.js'
 import messages from '../renderer/src/i18n/en.json'
 import { isShellSender } from './shell-windows.js'
 
-export function registerIpcHandlers(clientFor: (sender: WebContents) => EngineClient): void {
+export function registerIpcHandlers(
+  clientFor: (sender: WebContents) => EngineClient,
+  revealPassage: (room: RevealPush) => boolean
+): void {
   const channels = new Set([
     ...Object.keys(IPC_CONTRACT),
     ...Object.keys(TRAFFIC_CONTRACT),
@@ -24,7 +28,14 @@ export function registerIpcHandlers(clientFor: (sender: WebContents) => EngineCl
   for (const channel of channels) {
     ipcMain.handle(channel, async (event, request: unknown) => {
       if (!isShellSender(event)) throw new Error(messages.extension.channelRefused)
-      return await clientFor(event.sender).invoke(channel, request)
+      const client = clientFor(event.sender)
+      if (channel === 'conversation:revealPassage') {
+        const contract = IPC_CONTRACT[channel]
+        const room = contract.request.parse(request)
+        const { open } = contract.response.parse(await client.invoke(channel, room))
+        return { open: open && revealPassage(room) }
+      }
+      return await client.invoke(channel, request)
     })
   }
   ipcMain.handle(CONVERSATION_NOTE_JOURNAL_ASYNC_CHANNEL, async (event, raw: unknown) => {

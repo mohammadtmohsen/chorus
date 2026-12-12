@@ -49,6 +49,8 @@ export const BOX_WIDTH = { default: 500, min: 500 } as const
 
 export const CONSOLE_WIDTH = { default: 500, min: 500 } as const
 
+export const REPOSITORY_WIDTH = { default: 500, min: 300 } as const
+
 export const DEVTOOLS_WIDTH = { default: 600, min: 400 } as const
 
 export const GIT_WIDTH = { default: 520, min: 380 } as const
@@ -157,6 +159,21 @@ export const CLOSED_TERMINAL_PANEL: TerminalPanelState = Object.freeze({
   tabs: [],
   activeId: null,
 })
+
+export const BROWSER_TABS_MAX = 12
+export const BROWSER_TAB_TITLE_MAX = 512
+
+export const BrowserTab = z.object({
+  id: z.string(),
+  title: z.string().max(BROWSER_TAB_TITLE_MAX).optional(),
+})
+export type BrowserTab = z.infer<typeof BrowserTab>
+
+export const BrowserTabsState = z.object({
+  tabs: z.array(BrowserTab).default([]),
+  activeId: z.string().nullable().default(null),
+})
+export type BrowserTabsState = z.infer<typeof BrowserTabsState>
 
 export const WEB_TABS_MAX = 100
 export const WEB_TAB_NAME_MAX = 512
@@ -316,6 +333,9 @@ export const WorkspaceSnapshot = z.object({
   rowScroll: z.record(z.string(), z.number()).default({}),
   editorWidthFractions: z.record(z.string(), z.number()).default({}),
   consoleWidths: z.record(z.string(), z.number()).default({}),
+  repositoryWidths: z.record(z.string(), z.number()).default({}),
+  browserTabs: z.record(z.string(), BrowserTabsState).default({}),
+  selectedRepos: z.record(z.string(), z.string().min(1)).default({}),
   webTabs: WebTabsState.default(NO_WEB_TABS),
 })
 export type WorkspaceSnapshot = z.infer<typeof WorkspaceSnapshot>
@@ -334,5 +354,8 @@ export const ProjectLayoutSlice = z.object({
   rowScroll: z.number().optional(),
   editorWidthFraction: z.number().optional(),
   consoleWidth: z.number().optional(),
+  repositoryWidth: z.number().optional(),
+  browserTabs: BrowserTabsState.optional(),
+  selectedRepo: z.string().min(1).optional(),
 })
 export type ProjectLayoutSlice = z.infer<typeof ProjectLayoutSlice>

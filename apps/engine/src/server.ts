@@ -24,6 +24,7 @@ import { RunIpc } from '../../desktop/src/main/run-ipc.js'
 import {
   ProjectRepos,
   readRepoStatus,
+  watchGitDir,
   watchTopLevel,
 } from '../../desktop/src/main/project-repos.js'
 import { ReposIpc } from '../../desktop/src/main/repos-ipc.js'
@@ -36,9 +37,14 @@ import { GenerationIpc } from '../../desktop/src/main/generation-ipc.js'
 import { ConsoleIpc } from '../../desktop/src/main/console-ipc.js'
 import { BrowserIpc } from '../../desktop/src/main/browser-ipc.js'
 import { BrowserConsoles } from '../../desktop/src/main/browser-console.js'
-import { detectScripts } from '../../desktop/src/main/project-scripts.js'
+import { detectApp, detectScripts } from '../../desktop/src/main/project-scripts.js'
 import type { IpcRegistrar, ShellRequest } from '../../desktop/src/main/shell-client.js'
-import { IPC_CONTRACT, terminalRefKey, type IpcChannel } from '../../desktop/src/shared/ipc.js'
+import {
+  IPC_CONTRACT,
+  REVEAL_PUSH_CHANNEL,
+  terminalRefKey,
+  type IpcChannel,
+} from '../../desktop/src/shared/ipc.js'
 import { CONSOLE_CONTRACT } from '../../desktop/src/shared/console-ipc.js'
 import { CONVERSATIONS_PUSH_CHANNEL } from '../../desktop/src/shared/detached-window-ipc.js'
 import { WorkspaceSnapshot } from '../../desktop/src/shared/workspace-layout.js'
@@ -51,6 +57,7 @@ import {
   forwardContextUsageToRenderer,
   forwardTasksToRenderer,
   forwardConversationNotesToRenderer,
+  forwardPassagesToRenderer,
   forwardActivityToRenderer,
   forwardAttentionToRenderer,
   forwardTerminalToRenderer,
@@ -60,8 +67,8 @@ import { EngineHost } from './host.js'
 import {
   ATTENTION_ROOMS_CHANNEL,
   ClientMessage,
+  CLIENT_CAPABILITIES,
   PROTOCOL_VERSION,
-  REPOS_CAPABILITY,
   type EngineDescriptor,
   type ServerMessage,
 } from './protocol.js'
@@ -141,6 +148,10 @@ export async function serveEngine(
     discover: (root) => discoverRepos(root, keyOfFolder),
     status: readRepoStatus,
     watch: watchTopLevel,
+    watchGit: watchGitDir,
+    setUp: (projectId, worktree, main) => {
+      runtime.setUpWorktree(projectId, worktree, main)
+    },
   })
   runtime.useRepos(repos)
   const traffic = new TrafficIpc(
@@ -171,6 +182,7 @@ export async function serveEngine(
       setDevPort: (id, repo, port) => runtime.setDevPort(id, port, repo),
       suggestDevPort: () => runtime.suggestDevPort(),
       detect: detectScripts,
+      detectApp,
       platform: process.platform,
     },
     registrar
@@ -247,6 +259,7 @@ export async function serveEngine(
   const stops = [
     forwardEventsToRenderer(runtime, host),
     forwardConversationNotesToRenderer(runtime, host),
+    forwardPassagesToRenderer(runtime, host),
     runtime.onDriveChanged((event) => {
       for (const peer of registry.clients()) peer.send(DRIVE_CHANGED_CHANNEL, event)
     }),
@@ -386,10 +399,32 @@ export async function serveEngine(
   }
 
   const invoke = async (peer: EnginePeer, channel: string, raw: unknown): Promise<unknown> => {
+    if (channel === 'conversation:sendWithPassages') channel = 'conversation:send'
     const handler = registered.get(channel)
     if (handler === undefined) throw new Error('channel-refused')
     if (!peer.mayTouchTerminal(channel, raw, (id) => runtime.projects.get(id) !== null))
       throw new Error('terminal-refused')
+    if (peer.role.kind === 'detached') {
+      let sourceId: string | undefined
+      if (channel === 'conversation:passPassage') {
+        sourceId = IPC_CONTRACT[channel].request.parse(raw).sourceConversationId
+      } else if (channel === 'conversation:passages' || channel === 'conversation:dismissPassage') {
+        sourceId = IPC_CONTRACT[channel].request.parse(raw).conversationId
+      } else if (
+        channel === 'conversation:send' &&
+        raw !== null &&
+        typeof raw === 'object' &&
+        'passageIds' in raw
+      ) {
+        sourceId = IPC_CONTRACT[channel].request.parse(raw).conversationId
+      }
+      if (
+        sourceId !== undefined &&
+        runtime.store.conversationById(sourceId)?.projectId !== peer.role.projectId
+      ) {
+        throw new Error('conversation-refused')
+      }
+    }
     if (channel === 'conversation:layout') {
       if (peer.role.kind !== 'main') {
         return { ok: true }
@@ -436,6 +471,21 @@ export async function serveEngine(
         ? raw
         : { ...request, browserId: await browserSources.consoleBrowser(peer, request.browserId) }
     )
+    if (channel === 'conversation:revealPassage' && peer.client.kind === 'vscode') {
+      const room = IPC_CONTRACT[channel].request.parse(raw)
+      if (!IPC_CONTRACT[channel].response.parse(result).open) return { open: false }
+      const owner = registry
+        .clients()
+        .find(
+          (candidate) =>
+            candidate.client.kind === 'vscode' &&
+            candidate.state.conversationIds.has(room.conversationId)
+        )
+      if (owner === undefined) return { open: false }
+      await owner.requestHost('reveal', {})
+      if (!runtime.isConversationOpen(room.projectId, room.conversationId)) return { open: false }
+      owner.send(REVEAL_PUSH_CHANNEL, room)
+    }
     if (channel === 'terminal:attach') {
       const request = IPC_CONTRACT['terminal:attach'].request.parse(raw)
       const attached = IPC_CONTRACT['terminal:attach'].response.parse(result)
@@ -539,9 +589,11 @@ export async function serveEngine(
           states.set(message.workspaceKey, state)
         }
         peer = new EnginePeer(socket, message, state)
-        const knowsRepos = message.capabilities.includes(REPOS_CAPABILITY)
+        const current = CLIENT_CAPABILITIES.every((capability) =>
+          message.capabilities.includes(capability)
+        )
         if (
-          !knowsRepos ||
+          !current ||
           message.protocol !== descriptor.protocol ||
           message.build !== descriptor.build ||
           compareVersions(message.appVersion, descriptor.appVersion) < 0
@@ -550,7 +602,7 @@ export async function serveEngine(
           const activity = runtime.activeWork()
           peer.write({ kind: 'restartRequired', descriptor: publicDescriptor, activity })
           if (
-            !knowsRepos ||
+            !current ||
             !activity.busy ||
             message.protocol !== descriptor.protocol ||
             message.appVersion !== descriptor.appVersion
@@ -768,7 +820,9 @@ export async function serveEngine(
     facts.ino === socketIdentity.ino
   const closeListener = (server: Server): void => {
     const drained = new Promise<void>((resolve) => {
-      server.close(() => resolve())
+      server.close(() => {
+        resolve()
+      })
     })
     draining.add(drained)
     void drained.then(() => {

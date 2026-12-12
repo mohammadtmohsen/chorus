@@ -17,18 +17,25 @@ import {
   EDITOR_WIDTH,
   GIT_WIDTH,
   TRAFFIC_WIDTH,
+  type BrowserTab,
   type WorkspaceLayoutNode,
 } from '../../../shared/workspace-layout.js'
 import type { SessionInfo } from '../Session.js'
 import { BrowserPanel } from '../BrowserPanel.js'
 import { DevtoolsPanel } from '../DevtoolsPanel.js'
+import type { RepositorySettingsTab } from '../RepositorySettingsDialog.js'
+import { RepositoryPanel } from '../RepositoryPanel.js'
+import { canStopRun } from '../run-status.js'
 import { GitPanel } from '../GitPanel.js'
 import { BrowserScreencast } from '../BrowserScreencast.js'
 import type { BrowserResponse } from '../../../shared/browser-ipc.js'
 import { ProjectTerminalPane } from '../ProjectTerminalPane.js'
+import { TrafficAll } from '../TrafficAll.js'
 import { TrafficPanel, type TrafficTerminalOption } from '../TrafficPanel.js'
+import type { TrafficStream } from '../traffic-stream.js'
 import type { WorkbenchGeometry } from '../host-views.js'
 import { useHostEnvironment } from '../host-context.js'
+import { rowWheelDistance } from '../host-resources.js'
 import { ConversationTree } from './ConversationTree.js'
 import { ProjectNotes } from './ProjectNotes.js'
 import type { NoteSize } from '../noteSize.js'
@@ -47,21 +54,23 @@ import {
   projectTerminalWidth,
   ROW_DIVIDER_WIDTH,
   ROW_EDGE_INSET,
+  browserUnit,
 } from './layout.js'
 import {
   useCollapsedBrowsers,
   useConsoleWidth,
+  useRepositoryWidth,
+  useBrowserTabs,
   useConversationGroups,
   useDevtoolsPanel,
   useEditorWidthFraction,
   useGitPanel,
   usePane,
   useProjectRepos,
-  useProjectRun,
+  useProjectRuns,
   useProjectTerminalPane,
   useRowScroll,
   useRowScrollOffset,
-  useTrafficLive,
   useTrafficPanel,
   useWorkspaceActions,
 } from './hooks.js'
@@ -160,6 +169,11 @@ export interface LayoutViewProps {
   readonly trafficTerminals: readonly TrafficTerminalOption[]
 }
 
+function repoLabel(repo: string): string {
+  const parts = repo.split(repo.startsWith('/') ? '/' : /[/\\]/).filter((part) => part !== '')
+  return parts.at(-1) ?? repo
+}
+
 export function EditorPane(
   props: LayoutViewProps & { readonly paneId: string }
 ): React.JSX.Element {
@@ -199,6 +213,39 @@ export function EditorPane(
   /* The row the pad is drawn from — its text and the box it is read in, which
      travel together precisely so they cannot be one refresh apart. */
   const note = props.projects.find((project) => project.id === projectId)
+  const selectedRepos = useWorkspaceStore((state) => state.selectedRepos)
+  const reposSelectable = (id: string): boolean =>
+    embeddedEditor &&
+    props.projects.some((project) => project.id === id && project.folder !== undefined)
+  const repoOf = (id: string): string | undefined =>
+    reposSelectable(id) ? selectedRepos[id] : undefined
+  const repo = projectId === null ? undefined : repoOf(projectId)
+  const selectable = projectId !== null && reposSelectable(projectId)
+  const ownRepo =
+    note?.folder === undefined ? null : note.folder.slice(note.folder.indexOf('\u0000') + 1)
+  const browserTabs = useBrowserTabs()
+  const tabsOf = (id: string): readonly BrowserTab[] => browserTabs[id]?.tabs ?? []
+  const activeTabOf = (id: string): string | undefined => {
+    const tabs = browserTabs[id]
+    return tabs?.activeId ?? tabs?.tabs[0]?.id
+  }
+  const shownTab = projectId === null ? undefined : activeTabOf(projectId)
+  const [loadedTabs, setLoadedTabs] = useState<Readonly<Record<string, readonly string[]>>>({})
+  const [freshTabs, setFreshTabs] = useState<ReadonlySet<string>>(() => new Set())
+  const [pendingAddresses, setPendingAddresses] = useState<Readonly<Record<string, string>>>({})
+  useEffect(() => {
+    if (projectId === null || shownTab === undefined) return
+    setLoadedTabs((current) =>
+      current[projectId]?.includes(shownTab) === true
+        ? current
+        : { ...current, [projectId]: [...(current[projectId] ?? []), shownTab] }
+    )
+  }, [projectId, shownTab])
+  const mountedTabsOf = (id: string): readonly BrowserTab[] => {
+    const loaded = loadedTabs[id] ?? []
+    const shown = id === projectId ? shownTab : undefined
+    return tabsOf(id).filter((tab) => tab.id === shown || loaded.includes(tab.id))
+  }
   const content = useRef<HTMLDivElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
   const trafficBox = useRef<HTMLElement>(null)
@@ -207,6 +254,8 @@ export function EditorPane(
   const devtoolsBox = useRef<HTMLElement>(null)
   const websiteBox = useRef<HTMLElement>(null)
   const [runHost, setRunHost] = useState<HTMLDivElement | null>(null)
+  const settingsRef = useRef<((tab: RepositorySettingsTab) => void) | null>(null)
+  const [commandSaving, setCommandSaving] = useState(false)
   const activityBar = useRef<HTMLDivElement>(null)
   const [paneWidth, setPaneWidth] = useState(0)
   const [rowWidth, setRowWidth] = useState(0)
@@ -219,12 +268,12 @@ export function EditorPane(
     Record<string, { attachment: BrowserResponse<'browser:attach'> | null; revision: number }>
   >({})
   const reportBrowserAttached = useCallback(
-    (id: string, attachment: BrowserResponse<'browser:attach'> | null): void => {
+    (unit: string, attachment: BrowserResponse<'browser:attach'> | null): void => {
       setBrowserLinks((current) => ({
         ...current,
-        [id]: {
+        [unit]: {
           attachment,
-          revision: (current[id]?.revision ?? 0) + (attachment === null ? 0 : 1),
+          revision: (current[unit]?.revision ?? 0) + (attachment === null ? 0 : 1),
         },
       }))
     },
@@ -285,7 +334,7 @@ export function EditorPane(
     if (id !== projectId) return
     markRowTouched(id)
     const row = scroller.current
-    if (row !== null) row.scrollLeft += delta
+    if (row !== null) row.scrollLeft += rowWheelDistance(delta)
   }
   const revealInRow = (box: Element | null): void => {
     const row = scroller.current
@@ -297,9 +346,58 @@ export function EditorPane(
   }
   const arrangement = useConversationGroups(projectId)
   const traffic = useTrafficPanel(projectId)
-  const trafficLive = useTrafficLive(projectId)
-  const run = useProjectRun(projectId)
+  const [liveUnits, setLiveUnits] = useState<Readonly<Record<string, boolean>>>({})
+  const trafficUnit = projectId === null ? null : browserUnit(projectId, repo)
+  const trafficLive = trafficUnit !== null && liveUnits[trafficUnit] === true
+  const reportLive = useMemo(
+    () =>
+      trafficUnit === null
+        ? undefined
+        : (live: boolean): void => {
+            setLiveUnits((current) =>
+              current[trafficUnit] === live ? current : { ...current, [trafficUnit]: live }
+            )
+          },
+    [trafficUnit]
+  )
   const repos = useProjectRepos(embeddedEditor ? projectId : null)
+  const units = useMemo(
+    () =>
+      (repos?.repos ?? []).map((each) => ({
+        ...each,
+        repo: each.id === ownRepo ? undefined : each.id,
+      })),
+    [ownRepo, repos]
+  )
+  const runTargets = useMemo(
+    () => (selectable ? [repo, undefined, ...units.map((unit) => unit.repo)] : [undefined]),
+    [repo, selectable, units]
+  )
+  const runs = useProjectRuns(projectId, runTargets, selectable)
+  const run = runs.get(repo) ?? null
+  const hasRepositoryScope = units.length > 0 || repo !== undefined
+  const hasLiveRepo =
+    selectable &&
+    Array.from(runs).some(([target, state]) => target !== undefined && canStopRun(state))
+  const showRepositoryBox = embeddedEditor && (hasRepositoryScope || hasLiveRepo)
+  const overviewUnits = selectable && units.length > 1 ? units : null
+  const scopeName =
+    units.find((unit) => unit.repo === repo)?.name ??
+    (repo === undefined ? (note?.name ?? '') : repoLabel(repo))
+  const [gitRevision, setGitRevision] = useState(0)
+  const [trafficAll, setTrafficAll] = useState<Readonly<Record<string, boolean>>>({})
+  const [panelStream, setPanelStream] = useState<{
+    readonly repo: string | undefined
+    readonly stream: TrafficStream
+  } | null>(null)
+  const sharePanelStream = useMemo(
+    () =>
+      (stream: TrafficStream): void => {
+        setPanelStream({ repo, stream })
+      },
+    [repo]
+  )
+  const allShown = projectId !== null && overviewUnits !== null && trafficAll[projectId] === true
   const repoNames = useMemo(
     () => new Map((repos?.repos ?? []).map((each) => [each.id, each.name])),
     [repos]
@@ -307,7 +405,7 @@ export function EditorPane(
   const terminalPane = useProjectTerminalPane(projectId)
   const devtools = useDevtoolsPanel(projectId)
   const git = useGitPanel(projectId)
-  const terminalShown = run?.available === true
+  const terminalShown = run !== null && (run.available || run.process.kind !== 'idle')
   const terminalMinimum = projectTerminalMinimum(terminalPane.shells.length)
   const trafficCollapsed = traffic.collapsed === true
   const terminalCollapsed = terminalPane.collapsed === true
@@ -321,6 +419,7 @@ export function EditorPane(
     ? COLLAPSED_TOOL_WIDTH
     : projectTerminalWidth(terminalPane)
   const consoleWidth = useConsoleWidth(projectId)
+  const repositoryWidth = useRepositoryWidth(projectId)
   const devtoolsWidth = devtoolsCollapsed
     ? COLLAPSED_TOOL_WIDTH
     : Math.max(devtools.width, DEVTOOLS_WIDTH.min)
@@ -350,6 +449,7 @@ export function EditorPane(
     resetProjectWidths,
     setEditorWidthFraction,
     setConsoleWidth,
+    setRepositoryWidth,
     setDevtoolsWidth,
     setDevtoolsCollapsed,
     setGitWidth,
@@ -364,8 +464,52 @@ export function EditorPane(
     setWebsiteCollapsed,
     addProjectShell,
     removeProjectShell,
+    selectRepo,
+    openBrowserTab,
+    closeBrowserTab,
+    focusBrowserTab,
+    setBrowserTabTitle,
   } = useWorkspaceActions()
   const commitLayout = props.onCommitLayout
+  const chooseRepo = (id: string, next: string | null): void => {
+    selectRepo(id, next)
+    commitLayout()
+  }
+  const firstRepo =
+    selectable && repo === undefined && !units.some((unit) => unit.repo === undefined)
+      ? (units[0]?.repo ?? null)
+      : null
+  useEffect(() => {
+    if (projectId === null || firstRepo === null) return
+    selectRepo(projectId, firstRepo)
+    commitLayout()
+  }, [projectId, firstRepo, selectRepo, commitLayout])
+  const needsFirstTab =
+    projectId !== null && !capabilities.streamedBrowser && tabsOf(projectId).length === 0
+  useEffect(() => {
+    if (projectId === null || !needsFirstTab) return
+    openBrowserTab(projectId)
+    commitLayout()
+  }, [projectId, needsFirstTab, openBrowserTab, commitLayout])
+  const focusTab = (id: string, tab: string): void => {
+    focusBrowserTab(id, tab)
+    commitLayout()
+  }
+  const closeTab = (id: string, tab: string): void => {
+    closeBrowserTab(id, tab)
+    setLoadedTabs((current) => ({
+      ...current,
+      [id]: (current[id] ?? []).filter((each) => each !== tab),
+    }))
+    commitLayout()
+    window.chorus.closeBrowserTab({ projectId: id, tab }).catch(() => undefined)
+  }
+  const newTab = (id: string): void => {
+    const tab = openBrowserTab(id)
+    if (tab === null) return
+    setFreshTabs((current) => new Set(current).add(tab))
+    commitLayout()
+  }
   const setDevtools = (id: string, collapsed: boolean): void => {
     markRowTouched(id)
     flushSync(() => {
@@ -388,19 +532,6 @@ export function EditorPane(
       ?.querySelector<HTMLTextAreaElement>('.website-panel:not([hidden]) .website-editor')
       ?.focus({ preventScroll: true })
   }
-  const revealTraffic = (): void => {
-    if (projectId !== null) markRowTouched(projectId)
-    if (
-      projectId !== null &&
-      useWorkspaceStore.getState().trafficPanels[projectId]?.collapsed === true
-    ) {
-      flushSync(() => {
-        setTrafficCollapsed(projectId, false)
-      })
-      commitLayout()
-    }
-    revealInRow(trafficBox.current)
-  }
   /*
    * One drag per pane, not one per app. A conversation cannot leave its project
    * and a project's boxes live in exactly one pane, so there is nothing for a
@@ -418,6 +549,7 @@ export function EditorPane(
   const applyRow = (id: string) => (row: RowWidths) => {
     setConversationWidths(id, row.boxes)
     if (row.git !== null) setGitWidth(id, row.git)
+    if (row.repos !== null) setRepositoryWidth(id, row.repos)
     if (row.traffic !== null) setTrafficWidth(id, row.traffic)
     if (row.terminal !== null) setProjectTerminalWidth(id, row.terminal)
     if (row.console !== null) setConsoleWidth(id, row.console)
@@ -559,31 +691,12 @@ export function EditorPane(
               onSaveSize={props.onSetProjectNoteSize}
               onSendSelection={props.onSendProjectNoteSelection}
             />
-            {repos !== null && (repos.repos.length > 0 || repos.reshaped) && (
+            {repos?.reshaped === true && (
               <div className="project-repos">
-                {repos.repos.length > 0 && (
-                  <ul className="project-repo-list" aria-label={t('project.repos.label')}>
-                    {repos.repos.map((repo) => (
-                      <li key={repo.id} className="project-repo">
-                        <span className="project-repo-name">{repo.name}</span>
-                        {repo.branch !== null && (
-                          <span className="project-repo-branch">{repo.branch}</span>
-                        )}
-                        {repo.changed !== null && repo.changed > 0 && (
-                          <span className="project-repo-changed">
-                            {t('project.repos.changed', { count: repo.changed })}
-                          </span>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                {repos.reshaped && (
-                  <p className="project-repos-reshaped">{t('project.repos.reshaped')}</p>
-                )}
+                <p className="project-repos-reshaped">{t('project.repos.reshaped')}</p>
               </div>
             )}
-            <div className="project-run" ref={setRunHost} />
+            {!showRepositoryBox && <div className="project-run" ref={setRunHost} />}
             <button
               type="button"
               className="conversation-dock-add"
@@ -727,6 +840,56 @@ export function EditorPane(
             {projectId !== null && capabilities.embeddedEditor && (
               <>
                 {rowSash}
+                {showRepositoryBox && (
+                  <>
+                    <RepositoryPanel
+                      key={projectId}
+                      projectId={projectId}
+                      units={units}
+                      width={repositoryWidth}
+                      selected={repo}
+                      scopeName={scopeName}
+                      selectable={selectable}
+                      ready={repos !== null}
+                      runs={runs}
+                      savingSelected={commandSaving}
+                      onSettings={(target, tab) => {
+                        if (target !== repo) {
+                          flushSync(() => {
+                            chooseRepo(projectId, target ?? null)
+                          })
+                        }
+                        settingsRef.current?.(tab)
+                      }}
+                      onSelect={(next) => {
+                        chooseRepo(projectId, next ?? null)
+                      }}
+                      onGitUpdated={() => {
+                        setGitRevision((revision) => revision + 1)
+                      }}
+                      onOpenAddress={(address) => {
+                        const tab = openBrowserTab(projectId)
+                        if (tab === null) return
+                        setPendingAddresses((current) => ({ ...current, [tab]: address }))
+                        if (collapsedBrowsers[projectId] === true) {
+                          setBrowserCollapsed(projectId, false)
+                        }
+                        commitLayout()
+                      }}
+                      onLogs={(target) => {
+                        if (target !== repo) chooseRepo(projectId, target ?? null)
+                        if (terminalCollapsed) {
+                          flushSync(() => {
+                            setProjectTerminalCollapsed(projectId, false)
+                          })
+                          commitLayout()
+                        }
+                        revealInRow(terminalBox.current)
+                      }}
+                    />
+                    <div className="conversation-sash" data-fixed aria-hidden="true" />
+                  </>
+                )}
                 <section
                   className="git-box"
                   ref={gitBox}
@@ -738,7 +901,11 @@ export function EditorPane(
                     <div className="conversation-dock-tabs">
                       <div className="conversation-dock-tab" data-active="true">
                         <span className="conversation-dock-tab-main">
-                          <span className="conversation-dock-tab-title">{t('git.tabTitle')}</span>
+                          <span className="conversation-dock-tab-title">
+                            {selectable && hasRepositoryScope
+                              ? t('git.tabTitleFor', { repo: scopeName })
+                              : t('git.tabTitle')}
+                          </span>
                         </span>
                       </div>
                     </div>
@@ -763,9 +930,12 @@ export function EditorPane(
                   </div>
                   <div id={gitBodyId} className="conversation-body" hidden={gitCollapsed}>
                     <GitPanel
-                      key={projectId}
+                      key={browserUnit(projectId, repo)}
                       projectId={projectId}
+                      {...(repo === undefined ? {} : { repo })}
                       collapsed={gitCollapsed}
+                      canChooseRepo={selectable && hasRepositoryScope}
+                      overviewRevision={gitRevision}
                       tab={git.tab}
                       onTab={(tab) => {
                         setGitTab(projectId, tab)
@@ -798,9 +968,13 @@ export function EditorPane(
                       >
                         <span className="conversation-dock-tab-main">
                           <span className="conversation-dock-tab-title">
-                            {t('traffic.tabTitle')}
+                            {allShown
+                              ? t('traffic.tabTitleAll')
+                              : selectable && hasRepositoryScope
+                                ? t('traffic.tabTitleFor', { repo: scopeName })
+                                : t('traffic.tabTitle')}
                           </span>
-                          {trafficLive && !trafficCollapsed && (
+                          {trafficLive && !allShown && !trafficCollapsed && (
                             <span className="traffic-live">
                               <span className="traffic-live-dot" aria-hidden="true" />
                               {t('traffic.live')}
@@ -808,6 +982,22 @@ export function EditorPane(
                           )}
                         </span>
                       </div>
+                      {overviewUnits !== null && !trafficCollapsed && (
+                        <button
+                          type="button"
+                          className="traffic-all-toggle"
+                          aria-pressed={allShown}
+                          title={t('traffic.allLabel')}
+                          onClick={() => {
+                            setTrafficAll((current) => ({
+                              ...current,
+                              [projectId]: current[projectId] !== true,
+                            }))
+                          }}
+                        >
+                          {t('traffic.all')}
+                        </button>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -830,12 +1020,28 @@ export function EditorPane(
                   </div>
                   <div id={trafficBodyId} className="conversation-body" hidden={trafficCollapsed}>
                     <TrafficPanel
+                      key={browserUnit(projectId, repo)}
                       projectId={projectId}
+                      repo={repo}
+                      onLive={reportLive}
+                      onStream={sharePanelStream}
+                      hidden={allShown}
                       terminals={props.trafficTerminals}
                       run={run}
-                      runHost={{ element: runHost, reveal: revealTraffic }}
+                      scopeName={repo === undefined ? (note?.name ?? scopeName) : scopeName}
+                      runHost={showRepositoryBox ? null : runHost}
+                      settingsRef={settingsRef}
+                      onCommandSaving={setCommandSaving}
                       collapsed={trafficCollapsed}
                     />
+                    {allShown && (
+                      <TrafficAll
+                        projectId={projectId}
+                        units={overviewUnits}
+                        shownRepo={repo}
+                        shown={panelStream}
+                      />
+                    )}
                   </div>
                 </section>
                 {terminalShown && (
@@ -851,9 +1057,14 @@ export function EditorPane(
                       <ProjectTerminalPane
                         key={projectId}
                         projectId={projectId}
+                        repo={repo}
                         run={run}
                         repoNames={repoNames}
-                        shells={terminalPane.shells}
+                        shells={
+                          note?.folder === undefined
+                            ? terminalPane.shells.filter((shell) => shell.repo === undefined)
+                            : terminalPane.shells
+                        }
                         onAddShell={addShell}
                         onRemoveShell={removeShell}
                         onReveal={revealInRow}
@@ -886,7 +1097,14 @@ export function EditorPane(
                     <DevtoolsPanel
                       key={id}
                       projectId={id}
-                      browserId={browserLinks[id]?.attachment?.browserId ?? null}
+                      browserId={
+                        browserLinks[
+                          browserUnit(
+                            id,
+                            capabilities.streamedBrowser ? undefined : activeTabOf(id)
+                          )
+                        ]?.attachment?.browserId ?? null
+                      }
                       active={id === projectId && !webShowing}
                       collapsed={devtoolsPanels[id]?.collapsed === true}
                       scroller={scroller}
@@ -917,29 +1135,64 @@ export function EditorPane(
                     )}px`,
                   }}
                 >
-                  {pane.tabs.map((id) => (
-                    <BrowserPanel
-                      key={id}
-                      projectId={id}
-                      active={id === projectId && !webShowing}
-                      collapsed={collapsedBrowsers[id] === true}
-                      scroller={scroller}
-                      markTouched={markRowTouched}
-                      onReveal={revealInRow}
-                      onBrowserAttached={reportBrowserAttached}
-                      {...(capabilities.streamedBrowser
-                        ? {
-                            onRevealWebsite: revealWebsite,
-                          }
-                        : {})}
-                      onToggleCollapsed={() => {
+                  {pane.tabs.flatMap((id) => {
+                    const shared = {
+                      projectId: id,
+                      collapsed: collapsedBrowsers[id] === true,
+                      scroller,
+                      markTouched: markRowTouched,
+                      onReveal: revealInRow,
+                      onBrowserAttached: reportBrowserAttached,
+                      ...(capabilities.streamedBrowser ? { onRevealWebsite: revealWebsite } : {}),
+                      onToggleCollapsed: () => {
                         flushSync(() => {
                           setBrowserCollapsed(id, collapsedBrowsers[id] !== true)
                         })
                         commitLayout()
-                      }}
-                    />
-                  ))}
+                      },
+                    }
+                    if (capabilities.streamedBrowser) {
+                      return [
+                        <BrowserPanel
+                          key={browserUnit(id, undefined)}
+                          {...shared}
+                          active={id === projectId && !webShowing}
+                        />,
+                      ]
+                    }
+                    const tabs = tabsOf(id)
+                    const shown = activeTabOf(id)
+                    return mountedTabsOf(id).map((tab) => (
+                      <BrowserPanel
+                        key={browserUnit(id, tab.id)}
+                        {...shared}
+                        tab={tab.id}
+                        tabs={tabs}
+                        fresh={freshTabs.has(tab.id)}
+                        pendingAddress={pendingAddresses[tab.id]}
+                        onPendingAddressUsed={() => {
+                          setPendingAddresses((current) =>
+                            Object.fromEntries(
+                              Object.entries(current).filter(([key]) => key !== tab.id)
+                            )
+                          )
+                        }}
+                        active={id === projectId && tab.id === shown && !webShowing}
+                        onFocusTab={(next) => {
+                          focusTab(id, next)
+                        }}
+                        onCloseTab={(closing) => {
+                          closeTab(id, closing)
+                        }}
+                        onNewTab={() => {
+                          newTab(id)
+                        }}
+                        onTitle={(titled, title) => {
+                          setBrowserTabTitle(id, titled, title)
+                        }}
+                      />
+                    ))
+                  })}
                 </section>
               </>
             )}

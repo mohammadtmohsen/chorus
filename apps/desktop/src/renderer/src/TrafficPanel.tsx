@@ -1,5 +1,14 @@
-import type { TFunction } from 'i18next'
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Ref,
+} from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import {
@@ -14,19 +23,18 @@ import type {
   DetectedScriptsShape,
   DevPortRefusal,
   RunCommandsShape,
-  RunFailureShape,
   RunState,
 } from '../../shared/run-ipc.js'
 import {
   TRAFFIC_ENV_NAME,
   isTrafficHost,
-  type FolderHold,
-  type FolderOwner,
   type TrafficFailure,
   type TrafficLegacy,
   type TrafficPush,
   type TrafficState,
 } from '../../shared/traffic-ipc.js'
+import { canStopRun, ownerText, runBusy, runStatusText } from './run-status.js'
+import { RepositorySettingsDialog, type RepositorySettingsTab } from './RepositorySettingsDialog.js'
 import { TrafficEndpoint } from './TrafficEndpoint.js'
 import { TrafficRequestInspector } from './TrafficRequestInspector.js'
 import { filterRows, isPending, pathOf, statusClassOf } from './traffic-filter.js'
@@ -41,15 +49,14 @@ import {
 } from './traffic-stream.js'
 import { useTrafficPanel, useWorkspaceActions } from './workspace/hooks.js'
 
+export { RUN_FAILURE_KEYS, runBusy, runStatusText } from './run-status.js'
+
 export interface TrafficTerminalOption {
   readonly ref: TerminalRefShape
   readonly label: string
 }
 
-export interface TrafficRunHost {
-  readonly element: HTMLElement | null
-  readonly reveal: () => void
-}
+type HttpRow = Extract<TrafficRowShape, { source: 'http' }>
 
 const sourceValue = (source: TrafficSourceShape): string =>
   source.kind === 'off' ? '' : source.kind === 'logcat' ? 'logcat' : terminalRefKey(source.ref)
@@ -83,63 +90,10 @@ export const FAILURE_KEYS: Record<TrafficFailure, string> = {
   'owned-elsewhere': 'traffic.ownedElsewhere',
 }
 
-export const RUN_FAILURE_KEYS: Record<RunFailureShape, string> = {
-  'not-local': 'run.failedNotLocal',
-  'unsupported-platform': 'run.failedPlatform',
-  'unsupported-shell': 'run.failedShell',
-  'no-command': 'run.failedNoCommand',
-  'no-origin': 'run.failedNoOrigin',
-  'no-variable': 'run.failedNoVariable',
-  'capture-failed': 'run.failedCapture',
-  'no-redirect': 'run.failedRedirect',
-  'spawn-failed': 'run.failedSpawn',
-  cancelled: 'run.failedCancelled',
-  'stop-incomplete': 'run.failedStopIncomplete',
-  'owned-elsewhere': 'run.failedOwnedElsewhere',
-}
-
-const OWNER_KEYS: Record<FolderHold, string> = {
-  proxy: 'project.ownedByProxy',
-  run: 'project.ownedByRun',
-  capture: 'project.ownedByCapture',
-}
-
-const ownerText = (owner: FolderOwner, t: TFunction): string =>
-  t(OWNER_KEYS[owner.hold], { project: owner.project })
-
-export function runBusy(run: RunState | null): boolean {
-  const kind = run?.process.kind
-  return kind === 'starting' || kind === 'running' || kind === 'stopping'
-}
-
-export function runStatusText(run: RunState | null, t: TFunction): string {
-  const current = run?.process ?? { kind: 'idle' as const }
-  switch (current.kind) {
-    case 'idle':
-      return t('run.notStarted')
-    case 'starting':
-      return t('run.starting', { label: current.active.label })
-    case 'running':
-      return t('run.running', { label: current.active.label })
-    case 'stopping':
-      return t('run.stopping')
-    case 'exited':
-      return current.code === null
-        ? t('run.exitedUnknown', { label: current.active.label })
-        : t('run.exited', { label: current.active.label, code: current.code })
-    case 'failed':
-      return current.owner === undefined
-        ? t(RUN_FAILURE_KEYS[current.reason])
-        : ownerText(current.owner, t)
-  }
-}
-
 const COMMAND_LIMIT = 500
 const LABEL_LIMIT = 40
 const ID_LIMIT = 64
 const VARIABLE_LIMIT = 64
-const DEFAULT_CALL_LIMIT = 10
-const CALL_LIMITS = [DEFAULT_CALL_LIMIT, 20, 50, 100, 200, 1000]
 
 interface RunChoice {
   readonly id: string
@@ -194,13 +148,22 @@ function suggestedId(choices: readonly RunChoice[]): string | null {
 
 export function TrafficPanel(props: {
   readonly projectId: string
+  readonly repo?: string | undefined
   readonly terminals: readonly TrafficTerminalOption[]
   readonly run?: RunState | null
-  readonly runHost?: TrafficRunHost
+  readonly scopeName?: string
+  readonly runHost?: HTMLElement | null
+  readonly settingsRef?: Ref<(tab: RepositorySettingsTab) => void>
+  readonly onCommandSaving?: (saving: boolean) => void
   readonly collapsed?: boolean | undefined
+  readonly onLive?: ((live: boolean) => void) | undefined
+  readonly onStream?: ((stream: TrafficStream) => void) | undefined
+  readonly hidden?: boolean | undefined
 }): React.JSX.Element {
   const { t } = useTranslation()
-  const { projectId } = props
+  const { projectId, onLive, onStream } = props
+  const repo = props.repo
+  const placed = useMemo(() => (repo === undefined ? {} : { repo }), [repo])
   const hiddenPathPrefix = useTrafficPanel(projectId).hiddenPathPrefix ?? ''
   const { setTrafficHiddenPathPrefix } = useWorkspaceActions()
   const collapsed = props.collapsed === true
@@ -217,6 +180,8 @@ export function TrafficPanel(props: {
   const [portDraft, setPortDraft] = useState(String(DEFAULT_TRAFFIC_PORT))
   const [originDraft, setOriginDraft] = useState('')
   const [envVarDraft, setEnvVarDraft] = useState('')
+  const touched = useRef({ origin: false, port: false, envVar: false })
+  const edits = useRef({ origin: 0, port: 0, envVar: 0 })
   const [hostDraft, setHostDraft] = useState('')
   const [hostSaving, setHostSaving] = useState(false)
   const [addressChanged, setAddressChanged] = useState(false)
@@ -233,18 +198,30 @@ export function TrafficPanel(props: {
    */
   const [refusedAt, setRefusedAt] = useState<'origin' | 'port' | 'envVar' | 'host' | null>(null)
   const [selectedSeq, setSelectedSeq] = useState<number | null>(null)
-  const [setupOpen, setSetupOpen] = useState(false)
+  const [settingsTab, setSettingsTab] = useState<RepositorySettingsTab | null>(null)
+  const setupOpen = settingsTab === 'command'
+  const [streamFailed, setStreamFailed] = useState(false)
   const [detected, setDetected] = useState<DetectedScriptsShape | null>(null)
   const [choices, setChoicesState] = useState<readonly RunChoice[]>([])
   const [chosenCommand, setChosenCommand] = useState<string | null>(null)
-  const [customLabel, setCustomLabel] = useState('')
-  const [customCommand, setCustomCommand] = useState('')
+  const [customDraft, setCustomDraft] = useState<{ label: string; command: string } | null>(null)
+  const selectedChoice = choices.find((each) => each.id === chosenCommand)
+  const customLabel = customDraft?.label ?? selectedChoice?.label ?? ''
+  const customCommand = customDraft?.command ?? selectedChoice?.command ?? ''
   const [setupError, setSetupError] = useState<string | null>(null)
   const [devPortDraft, setDevPortDraft] = useState<string | null>(null)
   const [devPortRefusal, setDevPortRefusal] = useState<string | null>(null)
   const devPortSending = useRef<{ readonly lifetime: object; readonly text: string } | null>(null)
   const [runRefused, setRunRefused] = useState(false)
   const [savingChoice, setSavingChoice] = useState<RunChoice | null>(null)
+  const commandSaving = savingChoice !== null
+  const reportSaving = props.onCommandSaving
+  useLayoutEffect(() => {
+    reportSaving?.(commandSaving)
+    return () => {
+      if (commandSaving) reportSaving?.(false)
+    }
+  }, [commandSaving, reportSaving])
   const [choiceRefused, setChoiceRefused] = useState(false)
   const [confirmed, setConfirmed] = useState<RunCommandsShape | null>(props.run?.commands ?? null)
   const actingFor = useRef<object | null>(null)
@@ -262,13 +239,14 @@ export function TrafficPanel(props: {
   const confirmedNow = useRef<RunCommandsShape | null>(props.run?.commands ?? null)
   const variableEdited = useRef(false)
   const [search, setSearch] = useState('')
-  const [callLimit, setCallLimit] = useState(DEFAULT_CALL_LIMIT)
 
   const rowsList = useRef<HTMLUListElement>(null)
-  const captureSetup = useRef<HTMLDetailsElement>(null)
-  const filtered = filterRows(stream.rows, search)
-  const shown = filtered.slice(-callLimit)
-  const newestSeq = shown.at(-1)?.seq ?? null
+  const httpRows = useMemo(
+    () => stream.rows.filter((row): row is HttpRow => row.source === 'http'),
+    [stream.rows]
+  )
+  const filtered = filterRows(httpRows, search)
+  const newestSeq = filtered.at(-1)?.seq ?? null
   const currentProcess = props.run?.process
   const runToken = currentProcess && 'token' in currentProcess ? currentProcess.token : null
   const runIsBusy = runBusy(props.run ?? null)
@@ -299,7 +277,8 @@ export function TrafficPanel(props: {
   useEffect(() => {
     setupSession.current += 1
     wantedChoice.current = null
-    setSetupOpen(false)
+    setSettingsTab(null)
+    setCustomDraft(null)
     setDetected(null)
     setSetupError(null)
     setDevPortDraft(null)
@@ -319,6 +298,7 @@ export function TrafficPanel(props: {
     actingFor.current = lifetime
     return () => {
       actingFor.current = null
+      setupSession.current += 1
     }
   }, [projectId])
 
@@ -326,7 +306,7 @@ export function TrafficPanel(props: {
     const list = rowsList.current
     if (list === null || collapsed || stream.projectId !== projectId) return
     list.scrollTop = list.scrollHeight
-  }, [newestSeq, callLimit, search, projectId, stream.projectId, stream.captureId, collapsed])
+  }, [newestSeq, search, projectId, stream.projectId, stream.captureId, collapsed])
 
   useEffect(() => {
     return onHostReconnected(() => {
@@ -335,6 +315,7 @@ export function TrafficPanel(props: {
   }, [])
 
   useEffect(() => {
+    setStreamFailed(false)
     let attachment: TrafficAttachment | null = null
     let queued: TrafficPush[] = []
     let cancelled = false
@@ -368,7 +349,7 @@ export function TrafficPanel(props: {
     })
 
     void window.chorus
-      .attachTraffic({ projectId })
+      .attachTraffic({ projectId, ...placed })
       .then((opened) => {
         if (cancelled) {
           void window.chorus
@@ -401,7 +382,9 @@ export function TrafficPanel(props: {
           seq: opened.seq,
         })
         setCapture(opened.state)
+        setStreamFailed(false)
         setFailure(opened.state.failure === 'capturing' ? null : opened.state.failure)
+        touched.current = { origin: false, port: false, envVar: false }
         setPortDraft(String(opened.state.wantedPort ?? DEFAULT_TRAFFIC_PORT))
         setOriginDraft(opened.state.origin ?? '')
         setEnvVarDraft(opened.state.envVar ?? '')
@@ -409,7 +392,7 @@ export function TrafficPanel(props: {
         if (opened.state.source.kind === 'logcat') setFilters(opened.state.source.filters)
       })
       .catch(() => {
-        setFailure('action')
+        if (!cancelled) setStreamFailed(true)
       })
 
     return () => {
@@ -424,8 +407,24 @@ export function TrafficPanel(props: {
   }, [projectId, reconnect])
 
   useEffect(() => {
-    setPortDraft(String(capture.wantedPort ?? DEFAULT_TRAFFIC_PORT))
+    if (!touched.current.port) setPortDraft(String(capture.wantedPort ?? DEFAULT_TRAFFIC_PORT))
   }, [capture.wantedPort])
+
+  useEffect(() => {
+    if (!touched.current.origin) setOriginDraft(capture.origin ?? '')
+  }, [capture.origin])
+
+  useEffect(() => {
+    if (!touched.current.envVar) setEnvVarDraft(capture.envVar ?? '')
+  }, [capture.envVar])
+
+  useEffect(() => {
+    onLive?.(capture.capturing)
+  }, [onLive, capture.capturing])
+
+  useEffect(() => {
+    onStream?.(stream)
+  }, [onStream, stream])
 
   useEffect(() => {
     void window.chorus
@@ -439,20 +438,21 @@ export function TrafficPanel(props: {
   /** A paused view asks for one snapshot rather than retrying by itself. */
   const resume = useCallback((): void => {
     if (stream.subscriptionId === '') return
+    setStreamFailed(false)
     void window.chorus
       .snapshotTraffic({ projectId, subscriptionId: stream.subscriptionId, seq: stream.seq })
       .then((page) => {
         setStream((previous) => applySnapshot(previous, page))
       })
       .catch(() => {
-        setFailure('action')
+        setStreamFailed(true)
       })
   }, [projectId, stream.subscriptionId, stream.seq])
 
   const select = useCallback(
     (next: TrafficSourceShape): void => {
       void window.chorus
-        .selectTrafficSource({ projectId, source: next })
+        .selectTrafficSource({ projectId, ...placed, source: next })
         .then(({ state }) => {
           setCapture(state)
           setFailure(state.failure)
@@ -503,20 +503,27 @@ export function TrafficPanel(props: {
    * rule for the three, and no branch to get wrong.
    */
   const commitOrigin = useCallback((): void => {
+    if (!touched.current.origin) return
+    touched.current.origin = false
+    const sent = edits.current.origin
     void window.chorus
-      .configureTraffic({ projectId, config: { origin: originDraft.trim() } })
+      .configureTraffic({ projectId, ...placed, config: { origin: originDraft.trim() } })
       .then(({ state, failure: refused }) => {
         setCapture(state)
         setFailure(refused)
         setRefusedAt(refused === null ? null : 'origin')
-        setOriginDraft(state.origin ?? '')
+        if (edits.current.origin === sent) setOriginDraft(state.origin ?? '')
       })
       .catch(() => {
+        if (edits.current.origin === sent) touched.current.origin = true
         setFailure('origin')
       })
   }, [projectId, originDraft])
 
   const commitPort = useCallback((): void => {
+    if (!touched.current.port) return
+    touched.current.port = false
+    const sent = edits.current.port
     const parsed = Number(portDraft.trim())
     if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65_535) {
       setPortDraft(String(capture.wantedPort ?? DEFAULT_TRAFFIC_PORT))
@@ -524,22 +531,28 @@ export function TrafficPanel(props: {
       return
     }
     void window.chorus
-      .configureTraffic({ projectId, config: { port: parsed } })
+      .configureTraffic({ projectId, ...placed, config: { port: parsed } })
       .then(({ state, failure: refused }) => {
         setCapture(state)
         setFailure(refused)
         setRefusedAt(refused === null ? null : 'port')
-        setPortDraft(String(state.wantedPort ?? DEFAULT_TRAFFIC_PORT))
+        if (edits.current.port === sent) {
+          setPortDraft(String(state.wantedPort ?? DEFAULT_TRAFFIC_PORT))
+        }
       })
       .catch(() => {
+        if (edits.current.port === sent) touched.current.port = true
         setFailure('action')
       })
   }, [projectId, portDraft, capture.wantedPort])
 
   const commitEnvVar = useCallback((): void => {
+    if (!touched.current.envVar) return
+    touched.current.envVar = false
+    const sent = edits.current.envVar
     const name = envVarDraft.trim()
     void window.chorus
-      .configureTraffic({ projectId, config: { envVar: name === '' ? null : name } })
+      .configureTraffic({ projectId, ...placed, config: { envVar: name === '' ? null : name } })
       .then(({ state, failure: refused }) => {
         setCapture(state)
         setFailure(refused)
@@ -550,9 +563,10 @@ export function TrafficPanel(props: {
          * later reports at the field rather than at the foot of the panel.
          */
         setRefusedAt(refused === null ? null : 'envVar')
-        setEnvVarDraft(state.envVar ?? '')
+        if (edits.current.envVar === sent) setEnvVarDraft(state.envVar ?? '')
       })
       .catch(() => {
+        if (edits.current.envVar === sent) touched.current.envVar = true
         setFailure('action')
       })
   }, [projectId, envVarDraft])
@@ -560,7 +574,11 @@ export function TrafficPanel(props: {
   const chooseAccess = useCallback(
     (value: string): void => {
       void window.chorus
-        .configureTraffic({ projectId, config: { access: value === 'lan' ? 'lan' : 'loopback' } })
+        .configureTraffic({
+          projectId,
+          ...placed,
+          config: { access: value === 'lan' ? 'lan' : 'loopback' },
+        })
         .then(({ state, failure: refused }) => {
           setCapture(state)
           setFailure(refused)
@@ -585,7 +603,7 @@ export function TrafficPanel(props: {
       hostRequest.current = request
       setHostSaving(true)
       void window.chorus
-        .configureTraffic({ projectId, config: { host } })
+        .configureTraffic({ projectId, ...placed, config: { host } })
         .then(({ state, failure: refused }) => {
           if (actingFor.current !== lifetime) return
           setCapture(state)
@@ -619,8 +637,8 @@ export function TrafficPanel(props: {
   const toggle = useCallback((): void => {
     const lifetime = actingFor.current
     const call = capture.capturing
-      ? window.chorus.stopTraffic({ projectId })
-      : window.chorus.startTraffic({ projectId })
+      ? window.chorus.stopTraffic({ projectId, ...placed })
+      : window.chorus.startTraffic({ projectId, ...placed })
     void call
       .then(({ state }) => {
         if (lifetime === null || actingFor.current !== lifetime) return
@@ -657,7 +675,8 @@ export function TrafficPanel(props: {
 
   const closeSetup = (): void => {
     setupSession.current += 1
-    setSetupOpen(false)
+    setSettingsTab(null)
+    setCustomDraft(null)
     setSetupError(null)
   }
 
@@ -689,6 +708,7 @@ export function TrafficPanel(props: {
         try {
           const reply = await window.chorus.configureRun({
             projectId,
+            ...placed,
             commands: {
               version: 1,
               defaultId: choice.id,
@@ -742,8 +762,10 @@ export function TrafficPanel(props: {
 
   const commitSetup = (config: { readonly origin: string } | { readonly envVar: string }): void => {
     const lifetime = actingFor.current
+    const field = 'origin' in config ? 'origin' : 'envVar'
+    const sent = edits.current[field]
     void window.chorus
-      .configureTraffic({ projectId, config })
+      .configureTraffic({ projectId, ...placed, config })
       .then(({ state, failure: refused }) => {
         if (lifetime === null || actingFor.current !== lifetime) return
         setCapture(state)
@@ -753,7 +775,9 @@ export function TrafficPanel(props: {
           return
         }
         setSetupError(null)
-        if ('origin' in config) setOriginDraft(kept)
+        if (edits.current[field] !== sent) return
+        touched.current[field] = false
+        if (field === 'origin') setOriginDraft(kept)
         else setEnvVarDraft(kept)
       })
       .catch(() => {
@@ -806,7 +830,7 @@ export function TrafficPanel(props: {
     const sending = { lifetime, text: draft }
     devPortSending.current = sending
     void window.chorus
-      .configureRun({ projectId, devPort: port })
+      .configureRun({ projectId, ...placed, devPort: port })
       .then((reply) => {
         if (actingFor.current !== lifetime) return
         if (devPortSending.current === sending) devPortSending.current = null
@@ -843,11 +867,11 @@ export function TrafficPanel(props: {
     const session = setupSession.current
     variableEdited.current = false
     seedChoices(confirmedNow.current, null)
-    setSetupOpen(true)
+    setSettingsTab('command')
     setSetupError(null)
     setDetected(null)
     void window.chorus
-      .detectRunScripts({ projectId })
+      .detectRunScripts({ projectId, ...placed })
       .then((found) => {
         if (session !== setupSession.current) return
         setDetected(found)
@@ -862,10 +886,15 @@ export function TrafficPanel(props: {
       .catch(() => undefined)
   }
 
-  const toggleSetup = (): void => {
-    if (setupOpen) closeSetup()
-    else openSetup()
+  const showSettings = (tab: RepositorySettingsTab): void => {
+    if (tab === 'command' && managedRun !== null) {
+      if (!setupOpen) openSetup()
+    } else {
+      setupSession.current += 1
+      setSettingsTab('capture')
+    }
   }
+  useImperativeHandle(props.settingsRef, () => showSettings)
 
   useEffect(() => {
     const only = detected?.variables.length === 1 ? detected.variables[0] : undefined
@@ -908,20 +937,24 @@ export function TrafficPanel(props: {
       setSetupError('run.labelTooLong')
       return
     }
+    const editing = selectedChoice?.id.startsWith('custom:') === true ? selectedChoice : undefined
     const taken = new Set(choicesNow.current.map((each) => each.id))
     let next = 1
     while (taken.has(`custom:${String(next)}`)) next += 1
     const added: RunChoice = {
-      id: `custom:${String(next)}`,
+      id: editing?.id ?? `custom:${String(next)}`,
       label: named === '' ? command.trim().slice(0, LABEL_LIMIT) : named,
       command,
       fits: true,
     }
-    setChoices([...choicesNow.current, added])
+    setChoices(
+      editing === undefined
+        ? [...choicesNow.current, added]
+        : choicesNow.current.map((choice) => (choice.id === editing.id ? added : choice))
+    )
     applyChoice(added)
     setSetupError(null)
-    setCustomLabel('')
-    setCustomCommand('')
+    setCustomDraft(null)
   }
 
   const act = (call: Promise<unknown>): void => {
@@ -933,19 +966,16 @@ export function TrafficPanel(props: {
       .catch(() => {
         if (lifetime === null || actingFor.current !== lifetime) return
         setRunRefused(true)
-        props.runHost?.reveal()
       })
   }
 
   const runCommand = (): void => {
     if (wantedChoice.current !== null) return
     if (needsSetup) {
-      if (captureSetup.current !== null) captureSetup.current.open = true
-      if (!setupOpen) openSetup()
-      props.runHost?.reveal()
+      showSettings('command')
       return
     }
-    act(window.chorus.startRun({ projectId }))
+    act(window.chorus.startRun({ projectId, ...placed }))
   }
 
   /*
@@ -963,8 +993,9 @@ export function TrafficPanel(props: {
    * forwarding what comes next are separate, and `clear()` leaves the socket up.
    */
   const clearCaptured = useCallback((): void => {
-    void window.chorus.clearTraffic({ projectId }).catch(() => {
-      setFailure('action')
+    setStreamFailed(false)
+    void window.chorus.clearTraffic({ projectId, ...placed }).catch(() => {
+      setStreamFailed(true)
     })
   }, [projectId])
 
@@ -1031,23 +1062,7 @@ export function TrafficPanel(props: {
   const refusedField =
     failure === 'invalid-host' ? 'host' : failure === 'capturing' ? refusedAt : null
 
-  const bodyOf = (row: TrafficRowShape): React.JSX.Element => {
-    if (row.source === 'logcat') {
-      return (
-        <span className="traffic-line" title={row.line}>
-          {row.line}
-        </span>
-      )
-    }
-    if (row.source === 'log') {
-      return row.exit === null ? (
-        <span className="traffic-line" title={row.line}>
-          {row.line}
-        </span>
-      ) : (
-        <span className="traffic-exit">{t('terminal.processExited', { code: row.exit })}</span>
-      )
-    }
+  const bodyOf = (row: HttpRow): React.JSX.Element => {
     return (
       <>
         <span className="traffic-method" data-method={row.m.toUpperCase()}>
@@ -1078,10 +1093,7 @@ export function TrafficPanel(props: {
   const selected =
     stream.projectId !== projectId || selectedSeq === null
       ? null
-      : (stream.rows.find(
-          (row): row is Extract<TrafficRowShape, { source: 'http' }> =>
-            row.source === 'http' && row.seq === selectedSeq
-        ) ?? null)
+      : (httpRows.find((row) => row.seq === selectedSeq) ?? null)
 
   const indicator = (
     <>
@@ -1100,16 +1112,16 @@ export function TrafficPanel(props: {
   const cleanupShown =
     managedRun?.cleanupPending === true &&
     (runKind === 'idle' || runKind === 'exited' || runKind === 'failed')
-  const stopShown =
-    runKind === 'starting' || runKind === 'running' || runKind === 'stopping' || cleanupShown
+  const stopShown = canStopRun(managedRun)
   const stopTitle =
     runKind === 'stopping'
       ? t('run.stopping')
       : cleanupShown
         ? t('run.cleanupPending')
         : t('run.stop')
-  const setupId = `${fields}-run-setup`
-  const runHostElement = props.runHost?.element ?? null
+  const settingsId = `${fields}-settings`
+  const name = props.scopeName ?? repo ?? projectId
+  const captureReady = stream.projectId === projectId && stream.subscriptionId !== ''
 
   const runToggle =
     managedRun === null ? null : stopShown ? (
@@ -1121,7 +1133,7 @@ export function TrafficPanel(props: {
         disabled={managedRun.process.kind === 'stopping'}
         title={stopTitle}
         onClick={() => {
-          act(window.chorus.stopRun({ projectId }))
+          act(window.chorus.stopRun({ projectId, ...placed }))
         }}
       >
         {indicator}
@@ -1146,749 +1158,806 @@ export function TrafficPanel(props: {
       </button>
     )
 
-  const runControls =
-    managedRun === null ? (
-      <button
-        type="button"
-        className="traffic-action run-primary"
-        data-live={capture.capturing}
-        aria-pressed={capture.capturing}
-        aria-label={capture.capturing ? t('traffic.stop') : t('traffic.start')}
-        /*
-         * Off, not silently refused. With no address committed, `start()`
-         * returns before it binds and the panel's only answer was one line of
-         * text under the fold — so the button read as dead when it had in fact
-         * answered every time it was pressed.
-         */
-        disabled={!capture.capturing && capture.origin === null}
-        title={!capture.capturing && capture.origin === null ? t('traffic.noOrigin') : undefined}
-        onClick={toggle}
-      >
-        {indicator}
-        <span className="run-primary-label">
-          {capture.capturing ? t('traffic.stop') : t('traffic.start')}
-        </span>
-      </button>
-    ) : (
-      <div className="run-controls" data-run-state={managedRun.process.kind}>
-        <span className="run-status" role="status" title={runStatusText(managedRun, t)}>
-          {runStatusText(managedRun, t)}
-        </span>
-        {props.runHost === undefined && runToggle}
+  const captureToggle = (
+    <button
+      type="button"
+      className="traffic-action run-primary"
+      data-live={capture.capturing}
+      aria-pressed={capture.capturing}
+      aria-label={capture.capturing ? t('traffic.stop') : t('traffic.start')}
+      /*
+       * Off, not silently refused. With no address committed, `start()`
+       * returns before it binds and the panel's only answer was one line of
+       * text under the fold — so the button read as dead when it had in fact
+       * answered every time it was pressed.
+       */
+      disabled={!captureReady || (!capture.capturing && capture.origin === null)}
+      title={!capture.capturing && capture.origin === null ? t('traffic.noOrigin') : undefined}
+      onClick={toggle}
+    >
+      {indicator}
+      <span className="run-primary-label">
+        {capture.capturing ? t('traffic.stop') : t('traffic.start')}
+      </span>
+    </button>
+  )
+  const headerControls = (
+    <>
+      {run !== null && !run.available && canStopRun(run) ? (
         <button
           type="button"
-          className="traffic-action"
-          data-run-action="edit"
-          aria-expanded={setupOpen}
-          aria-controls={setupId}
-          onClick={toggleSetup}
+          className="traffic-action run-primary"
+          data-run-action="stop"
+          disabled={run.process.kind === 'stopping'}
+          onClick={() => {
+            act(window.chorus.stopRun({ projectId, ...placed }))
+          }}
         >
-          {t('run.editCommands')}
+          <span className="run-primary-label">
+            {run.cleanupPending ? t('run.retryStop') : t('run.stop')}
+          </span>
         </button>
-        {capture.capturing && !busy && (
-          <button
-            type="button"
-            className="traffic-action"
-            data-run-action="stop-recording"
-            onClick={() => {
-              act(window.chorus.stopRunRecording({ projectId }))
-            }}
-          >
-            {t('run.stopRecording')}
-          </button>
-        )}
-      </div>
-    )
+      ) : (
+        runToggle
+      )}
+      <button
+        type="button"
+        className="traffic-action repository-edit"
+        data-run-action="edit"
+        aria-haspopup="dialog"
+        aria-expanded={settingsTab !== null}
+        aria-controls={settingsTab === null ? undefined : settingsId}
+        aria-label={t('project.repos.editSettingsFor', { repo: name })}
+        onClick={() => {
+          showSettings('capture')
+        }}
+      >
+        {t('project.repos.edit')}
+      </button>
+      {runRefused && settingsTab === null && (
+        <span className="traffic-stopped" role="alert">
+          {t('run.actionFailed')}
+        </span>
+      )}
+    </>
+  )
 
-  /* Where to send the app, before there is anything to show — used whole-panel
-   * before a capture and as the top half of the split while one is running. One
-   * value rather than two copies, which would agree until one was edited. */
   const guidance = (
-    <div className="traffic-empty">
-      <p>
-        {capture.address === null
-          ? t('traffic.empty')
-          : t('traffic.pointAt', { host: capture.address })}
-      </p>
-      <p>{capture.source.kind === 'off' ? t('traffic.noTerminal') : t('traffic.waiting')}</p>
-    </div>
+    <p className="traffic-empty">
+      {t(capture.capturing ? 'traffic.waitingForCalls' : 'traffic.empty')}
+    </p>
   )
 
   return (
-    <section className="traffic-panel" aria-label={t('traffic.title')}>
-      <header className="traffic-head">
-        <span className="traffic-title">{t('traffic.title')}</span>
-        <span className="traffic-count">
-          {shown.length === stream.rows.length
-            ? t('traffic.total', { total: stream.rows.length })
-            : t('traffic.matching', { shown: shown.length, total: stream.rows.length })}
-        </span>
-        <span className="traffic-port">
-          {capture.address === null
-            ? t('traffic.notListening')
-            : t('traffic.listeningOn', { host: capture.address })}
-        </span>
-        {managedRun === null && runControls}
-      </header>
-      {runToggle !== null && runHostElement !== null && createPortal(runToggle, runHostElement)}
-
-      {run !== null && !run.available && <p className="run-unavailable">{t('run.unavailable')}</p>}
-
-      {runRefused && <p className="traffic-stopped">{t('run.actionFailed')}</p>}
-
-      {choiceRefused && (
-        <p className="traffic-stopped" role="alert">
-          {t('run.saveFailed')}
-        </p>
-      )}
-
-      {cleanupShown && <p className="traffic-stopped">{t('run.cleanupPending')}</p>}
-
-      {legacy !== null && !legacy.completed && (
-        <div className="traffic-legacy">
-          <p className="traffic-legacy-text">{t('traffic.legacyQuestion')}</p>
-          <button
-            type="button"
-            className="traffic-action"
-            onClick={() => {
-              decide(true)
-            }}
-          >
-            {t('traffic.legacyKeep')}
-          </button>
-          <button
-            type="button"
-            className="traffic-action"
-            onClick={() => {
-              decide(false)
-            }}
-          >
-            {t('traffic.legacyFresh')}
-          </button>
-        </div>
-      )}
-
-      {stream.needsSnapshot && (
-        <div className="traffic-legacy">
-          <p className="traffic-legacy-text">{t('traffic.lagging')}</p>
-          <button type="button" className="traffic-action" onClick={resume}>
-            {t('traffic.resume')}
-          </button>
-        </div>
-      )}
-
-      <details className="traffic-setup" ref={captureSetup}>
-        <summary className="traffic-setup-summary">{t('traffic.setup')}</summary>
-        {managedRun !== null && <div className="traffic-source-row">{runControls}</div>}
-        {managedRun !== null && setupOpen && (
-          <section className="run-setup" id={setupId} aria-label={t('run.setupTitle')}>
-            <p className="traffic-field-name">{t('run.scripts')}</p>
-            {detected !== null && detected.scripts.length === 0 && (
-              <p className="traffic-field-hint">{t('run.noScripts')}</p>
-            )}
-            <ul className="run-choices">
-              {choices.map((choice) => (
-                <li key={choice.id} className="run-choice" data-run-choice={choice.id}>
-                  <label className="run-choice-pick">
-                    <input
-                      type="radio"
-                      name={`${fields}-run-choice`}
-                      checked={chosenCommand === choice.id}
-                      disabled={!choice.fits}
-                      onChange={() => {
-                        applyChoice(choice)
-                      }}
-                    />
-                    {choice.label}
-                  </label>
-                  <code className="run-command">{choice.command}</code>
-                  {!choice.fits && (
-                    <span className="traffic-field-hint">{t('run.scriptTooLong')}</span>
-                  )}
-                </li>
-              ))}
-            </ul>
-            <div className="traffic-source-row">
-              <div className="traffic-field" data-run-field="custom-label">
-                <label className="traffic-field-name" htmlFor={`${fields}-run-label`}>
-                  {t('run.customLabel')}
-                </label>
-                <input
-                  id={`${fields}-run-label`}
-                  className="traffic-origin"
-                  type="text"
-                  spellCheck={false}
-                  value={customLabel}
-                  onChange={(event) => {
-                    setCustomLabel(event.target.value)
-                  }}
-                />
-              </div>
-              <div className="traffic-field" data-run-field="custom-command">
-                <label className="traffic-field-name" htmlFor={`${fields}-run-command`}>
-                  {t('run.customCommand')}
-                </label>
-                <input
-                  id={`${fields}-run-command`}
-                  className="traffic-origin"
-                  type="text"
-                  spellCheck={false}
-                  value={customCommand}
-                  onChange={(event) => {
-                    setCustomCommand(event.target.value)
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') addCustom()
-                  }}
-                />
-              </div>
-              <button
-                type="button"
-                className="traffic-action"
-                data-run-action="add"
-                onClick={addCustom}
-              >
-                {t('run.add')}
-              </button>
-            </div>
-            <p className="traffic-field-hint">{t('run.captureHint')}</p>
-            {capture.origin === null && (
-              <div className="traffic-field" data-run-field="origin">
-                <label className="traffic-field-name" htmlFor={`${fields}-run-origin`}>
-                  {t('run.origin')}
-                </label>
-                <input
-                  id={`${fields}-run-origin`}
-                  className="traffic-origin"
-                  type="text"
-                  spellCheck={false}
-                  placeholder={t('traffic.originPlaceholder')}
-                  value={originDraft}
-                  onChange={(event) => {
-                    setOriginDraft(event.target.value)
-                  }}
-                  onBlur={commitSetupOrigin}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') commitSetupOrigin()
-                  }}
-                />
-              </div>
-            )}
-            {capture.envVar === null && (
-              <div className="traffic-field" data-run-field="variable">
-                <label className="traffic-field-name" htmlFor={`${fields}-run-variable`}>
-                  {t('run.variable')}
-                </label>
-                <input
-                  id={`${fields}-run-variable`}
-                  className="traffic-origin"
-                  type="text"
-                  spellCheck={false}
-                  placeholder={t('traffic.envVarPlaceholder')}
-                  value={envVarDraft}
-                  onChange={(event) => {
-                    variableEdited.current = true
-                    setEnvVarDraft(event.target.value)
-                  }}
-                  onBlur={() => {
-                    commitSetupVariable(envVarDraft)
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') commitSetupVariable(envVarDraft)
-                  }}
-                />
-                {detected !== null && detected.variables.length > 1 && (
-                  <span className="run-variables">
-                    <span className="traffic-field-hint">{t('run.variableChoices')}</span>
-                    {detected.variables.map((name) => (
-                      <button
-                        key={name}
-                        type="button"
-                        className="traffic-tab"
-                        data-run-variable={name}
-                        onClick={() => {
-                          variableEdited.current = true
-                          setEnvVarDraft(name)
-                          commitSetupVariable(name)
+    <>
+      {props.runHost === undefined ? (
+        <div className="project-run">{headerControls}</div>
+      ) : props.runHost !== null ? (
+        createPortal(headerControls, props.runHost)
+      ) : null}
+      {settingsTab !== null && (
+        <RepositorySettingsDialog
+          id={settingsId}
+          name={name}
+          tab={managedRun === null ? 'capture' : settingsTab}
+          commandAvailable={managedRun !== null}
+          onTab={showSettings}
+          onClose={closeSetup}
+        >
+          {runRefused && (
+            <p className="traffic-stopped" role="alert">
+              {t('run.actionFailed')}
+            </p>
+          )}
+          {choiceRefused && (
+            <p className="traffic-stopped" role="alert">
+              {t('run.saveFailed')}
+            </p>
+          )}
+          {managedRun !== null && setupOpen ? (
+            <section className="run-setup" aria-label={t('run.setupTitle')}>
+              <p className="traffic-field-name">{t('run.scripts')}</p>
+              {detected !== null && detected.scripts.length === 0 && (
+                <p className="traffic-field-hint">{t('run.noScripts')}</p>
+              )}
+              <ul className="run-choices">
+                {choices.map((choice) => (
+                  <li key={choice.id} className="run-choice" data-run-choice={choice.id}>
+                    <label className="run-choice-pick">
+                      <input
+                        type="radio"
+                        name={`${fields}-run-choice`}
+                        checked={chosenCommand === choice.id}
+                        disabled={!choice.fits}
+                        onChange={() => {
+                          setCustomDraft(null)
+                          applyChoice(choice)
                         }}
-                      >
-                        {name}
-                      </button>
-                    ))}
-                  </span>
-                )}
-              </div>
-            )}
-            {run?.devPort !== undefined && (
-              <div className="traffic-field" data-run-field="dev-port">
-                <label className="traffic-field-name" htmlFor={`${fields}-run-dev-port`}>
-                  {t('run.devPort')}
-                </label>
-                <input
-                  id={`${fields}-run-dev-port`}
-                  className="traffic-origin"
-                  type="text"
-                  inputMode="numeric"
-                  spellCheck={false}
-                  placeholder={
-                    run.devPortSuggestion === null || run.devPortSuggestion === undefined
-                      ? undefined
-                      : String(run.devPortSuggestion)
-                  }
-                  value={devPortDraft ?? (run.devPort === null ? '' : String(run.devPort))}
-                  onChange={(event) => {
-                    setDevPortDraft(event.target.value)
-                  }}
-                  onBlur={commitDevPort}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') commitDevPort()
-                  }}
-                />
-                <span
-                  className="traffic-field-hint"
-                  data-refused={devPortRefusal === null ? 'false' : 'true'}
+                      />
+                      {choice.label}
+                    </label>
+                    <code className="run-command">{choice.command}</code>
+                    {!choice.fits && (
+                      <span className="traffic-field-hint">{t('run.scriptTooLong')}</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+              <div className="traffic-source-row">
+                <div className="traffic-field" data-run-field="custom-label">
+                  <label className="traffic-field-name" htmlFor={`${fields}-run-label`}>
+                    {t('run.customLabel')}
+                  </label>
+                  <input
+                    id={`${fields}-run-label`}
+                    className="traffic-origin"
+                    type="text"
+                    spellCheck={false}
+                    value={customLabel}
+                    onChange={(event) => {
+                      setCustomDraft({ label: event.target.value, command: customCommand })
+                    }}
+                  />
+                </div>
+                <div className="traffic-field" data-run-field="custom-command">
+                  <label className="traffic-field-name" htmlFor={`${fields}-run-command`}>
+                    {t('run.customCommand')}
+                  </label>
+                  <input
+                    id={`${fields}-run-command`}
+                    className="traffic-origin"
+                    type="text"
+                    spellCheck={false}
+                    value={customCommand}
+                    onChange={(event) => {
+                      setCustomDraft({ label: customLabel, command: event.target.value })
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter' && customDraft !== null) addCustom()
+                    }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="traffic-action"
+                  data-run-action="add"
+                  disabled={customDraft === null || customCommand.trim() === ''}
+                  onClick={addCustom}
                 >
-                  {devPortRefusal ?? t('run.devPortHint')}
-                </span>
+                  {t('run.applyCommand')}
+                </button>
               </div>
-            )}
-            {capture.capturing && <p className="traffic-field-hint">{t('run.whileRecording')}</p>}
-            {setupError !== null && <p className="traffic-stopped">{t(setupError)}</p>}
-          </section>
-        )}
-        {capture.address !== null && capture.forwardedDevices > 0 && (
-          <div className="traffic-source-row">
-            <span className="traffic-forwarded">
-              {t('traffic.androidForwarded', { count: capture.forwardedDevices })}
-            </span>
-          </div>
-        )}
-        <div className="traffic-source-row">
-          <div className="traffic-field" data-traffic-field="host">
-            <label className="traffic-field-name" htmlFor={`${fields}-host`}>
-              {t('traffic.hostField')}
-            </label>
-            <div className="traffic-env-row traffic-host-controls">
-              <input
-                id={`${fields}-host`}
-                className="traffic-origin"
-                type="text"
-                spellCheck={false}
-                maxLength={15}
-                aria-describedby={`${fields}-host-hint`}
-                aria-invalid={refusedField === 'host'}
-                value={hostDraft}
-                disabled={capture.access !== 'lan' || hostSaving || stream.projectId !== projectId}
-                onChange={(event) => {
-                  setHostDraft(event.target.value)
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter') commitHost(hostDraft.trim() || null)
-                }}
-              />
-              <button
-                type="button"
-                className="traffic-action"
-                disabled={capture.access !== 'lan' || hostSaving || stream.projectId !== projectId}
-                onClick={() => {
-                  commitHost(hostDraft.trim() || null)
-                }}
-              >
-                {t('traffic.applyHost')}
-              </button>
-              <button
-                type="button"
-                className="traffic-action"
-                disabled={capture.access !== 'lan' || hostSaving || stream.projectId !== projectId}
-                onClick={() => {
-                  commitHost(null)
-                }}
-              >
-                {t('traffic.detectHost')}
-              </button>
-            </div>
-            <span
-              className="traffic-field-hint"
-              id={`${fields}-host-hint`}
-              data-refused={refusedField === 'host' ? 'true' : 'false'}
-            >
-              {refusedField === 'host'
-                ? t('traffic.hostInvalid')
-                : capture.access === 'loopback'
-                  ? t('traffic.accessLoopbackHint')
-                  : t(capture.hostOverridden ? 'traffic.hostManualHint' : 'traffic.hostAutoHint')}
-            </span>
-            {addressChanged && (
-              <div className="traffic-env-row traffic-host-controls" role="status">
-                <span className="traffic-field-hint">{t('traffic.hostRestartHint')}</span>
-                {managedRun?.process.kind === 'running' && (
+              <p className="traffic-field-hint">{t('run.captureHint')}</p>
+              {captureReady && capture.origin === null && (
+                <div className="traffic-field" data-run-field="origin">
+                  <label className="traffic-field-name" htmlFor={`${fields}-run-origin`}>
+                    {t('run.origin')}
+                  </label>
+                  <input
+                    id={`${fields}-run-origin`}
+                    className="traffic-origin"
+                    type="text"
+                    spellCheck={false}
+                    placeholder={t('traffic.originPlaceholder')}
+                    value={originDraft}
+                    onChange={(event) => {
+                      touched.current.origin = true
+                      edits.current.origin += 1
+                      setOriginDraft(event.target.value)
+                    }}
+                    onBlur={commitSetupOrigin}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') commitSetupOrigin()
+                    }}
+                  />
+                </div>
+              )}
+              {captureReady && capture.envVar === null && (
+                <div className="traffic-field" data-run-field="variable">
+                  <label className="traffic-field-name" htmlFor={`${fields}-run-variable`}>
+                    {t('run.variable')}
+                  </label>
+                  <input
+                    id={`${fields}-run-variable`}
+                    className="traffic-origin"
+                    type="text"
+                    spellCheck={false}
+                    placeholder={t('traffic.envVarPlaceholder')}
+                    value={envVarDraft}
+                    onChange={(event) => {
+                      variableEdited.current = true
+                      touched.current.envVar = true
+                      edits.current.envVar += 1
+                      setEnvVarDraft(event.target.value)
+                    }}
+                    onBlur={() => {
+                      commitSetupVariable(envVarDraft)
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') commitSetupVariable(envVarDraft)
+                    }}
+                  />
+                  {detected !== null && detected.variables.length > 1 && (
+                    <span className="run-variables">
+                      <span className="traffic-field-hint">{t('run.variableChoices')}</span>
+                      {detected.variables.map((name) => (
+                        <button
+                          key={name}
+                          type="button"
+                          className="traffic-tab"
+                          data-run-variable={name}
+                          onClick={() => {
+                            variableEdited.current = true
+                            touched.current.envVar = true
+                            edits.current.envVar += 1
+                            setEnvVarDraft(name)
+                            commitSetupVariable(name)
+                          }}
+                        >
+                          {name}
+                        </button>
+                      ))}
+                    </span>
+                  )}
+                </div>
+              )}
+              {run?.devPort !== undefined && (
+                <div className="traffic-field" data-run-field="dev-port">
+                  <label className="traffic-field-name" htmlFor={`${fields}-run-dev-port`}>
+                    {t('run.devPort')}
+                  </label>
+                  <input
+                    id={`${fields}-run-dev-port`}
+                    className="traffic-origin"
+                    type="text"
+                    inputMode="numeric"
+                    spellCheck={false}
+                    placeholder={
+                      run.devPortSuggestion === null || run.devPortSuggestion === undefined
+                        ? undefined
+                        : String(run.devPortSuggestion)
+                    }
+                    value={devPortDraft ?? (run.devPort === null ? '' : String(run.devPort))}
+                    onChange={(event) => {
+                      setDevPortDraft(event.target.value)
+                    }}
+                    onBlur={commitDevPort}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') commitDevPort()
+                    }}
+                  />
+                  <span
+                    className="traffic-field-hint"
+                    data-refused={devPortRefusal === null ? 'false' : 'true'}
+                  >
+                    {devPortRefusal ?? t('run.devPortHint')}
+                  </span>
+                </div>
+              )}
+              {capture.capturing && <p className="traffic-field-hint">{t('run.whileRecording')}</p>}
+              {setupError !== null && <p className="traffic-stopped">{t(setupError)}</p>}
+            </section>
+          ) : (
+            <>
+              {managedRun === null && run !== null && (
+                <p className="run-unavailable">{t('run.unavailable')}</p>
+              )}
+              {managedRun === null ? (
+                <div className="traffic-source-row">{captureToggle}</div>
+              ) : (
+                <div
+                  className="traffic-source-row run-controls"
+                  data-run-state={managedRun.process.kind}
+                >
+                  <span className="run-status" role="status">
+                    {runStatusText(managedRun, t)}
+                  </span>
+                  {capture.capturing && !busy && (
+                    <button
+                      type="button"
+                      className="traffic-action"
+                      data-run-action="stop-recording"
+                      onClick={() => {
+                        act(window.chorus.stopRunRecording({ projectId, ...placed }))
+                      }}
+                    >
+                      {t('run.stopRecording')}
+                    </button>
+                  )}
+                </div>
+              )}
+              {cleanupShown && <p className="traffic-stopped">{t('run.cleanupPending')}</p>}
+              {legacy !== null && !legacy.completed && (
+                <div className="traffic-legacy">
+                  <p className="traffic-legacy-text">{t('traffic.legacyQuestion')}</p>
                   <button
                     type="button"
                     className="traffic-action"
                     onClick={() => {
-                      act(window.chorus.restartRun({ projectId }))
+                      decide(true)
                     }}
                   >
-                    {t('traffic.restartDev')}
+                    {t('traffic.legacyKeep')}
                   </button>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-        {/*
-          A visible label tied to each field, and **the `aria-label` removed
-          rather than kept beside it**. Both would leave two names for one
-          input, and the `aria-label` is the one that wins — so a screen reader
-          would announce something other than the words on the screen, which is
-          worse than the unlabelled state this replaces. One name each, and the
-          hints are descriptions through `aria-describedby`, not part of it.
-        */}
-        <div className="traffic-source-row">
-          <div className="traffic-field" data-traffic-field="source">
-            <label className="traffic-field-name" htmlFor={`${fields}-source`}>
-              {t('traffic.source')}
-            </label>
-            <select
-              id={`${fields}-source`}
-              className="traffic-source"
-              value={sourceValue(capture.source)}
-              onChange={(event) => {
-                choose(event.target.value)
-              }}
-            >
-              <option value="">{t('traffic.none')}</option>
-              {props.terminals.map((option) => (
-                <option key={terminalRefKey(option.ref)} value={terminalRefKey(option.ref)}>
-                  {option.label}
-                </option>
-              ))}
-              <option value="logcat">{t('traffic.logcat')}</option>
-            </select>
-          </div>
-          <div className="traffic-field" data-traffic-field="origin">
-            <label className="traffic-field-name" htmlFor={`${fields}-origin`}>
-              {t('traffic.origin')}
-            </label>
-            <input
-              id={`${fields}-origin`}
-              className="traffic-origin"
-              type="text"
-              spellCheck={false}
-              aria-describedby={`${fields}-origin-hint`}
-              placeholder={t('traffic.originPlaceholder')}
-              value={originDraft}
-              onChange={(event) => {
-                setOriginDraft(event.target.value)
-              }}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') commitOrigin()
-              }}
-              onBlur={commitOrigin}
-            />
-            <span
-              className="traffic-field-hint"
-              id={`${fields}-origin-hint`}
-              data-refused={refusedField === 'origin' ? 'true' : 'false'}
-            >
-              {refusedField === 'origin' && failure !== null
-                ? failureText(failure)
-                : t('traffic.originHint')}
-            </span>
-          </div>
-        </div>
-
-        <div className="traffic-source-row">
-          <div className="traffic-field" data-traffic-field="hiddenPathPrefix">
-            <label className="traffic-field-name" htmlFor={`${fields}-hidden-path-prefix`}>
-              {t('traffic.hiddenPathPrefix')}
-            </label>
-            <input
-              id={`${fields}-hidden-path-prefix`}
-              className="traffic-origin"
-              type="text"
-              spellCheck={false}
-              aria-describedby={`${fields}-hidden-path-prefix-hint`}
-              placeholder={t('traffic.hiddenPathPrefixPlaceholder')}
-              value={hiddenPathPrefix}
-              onChange={(event) => {
-                setTrafficHiddenPathPrefix(projectId, event.target.value)
-              }}
-            />
-            <span className="traffic-field-hint" id={`${fields}-hidden-path-prefix-hint`}>
-              {t('traffic.hiddenPathPrefixHint')}
-            </span>
-          </div>
-        </div>
-
-        <div className="traffic-source-row">
-          <div className="traffic-field" data-traffic-field="port">
-            <label className="traffic-field-name" htmlFor={`${fields}-port`}>
-              {t('traffic.portField')}
-            </label>
-            <input
-              id={`${fields}-port`}
-              className="traffic-origin"
-              type="text"
-              spellCheck={false}
-              aria-describedby={`${fields}-port-hint`}
-              placeholder={String(DEFAULT_TRAFFIC_PORT)}
-              value={portDraft}
-              onChange={(event) => {
-                setPortDraft(event.target.value)
-              }}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') commitPort()
-              }}
-              onBlur={commitPort}
-            />
-            <span
-              className="traffic-field-hint"
-              id={`${fields}-port-hint`}
-              data-refused={refusedField === 'port' ? 'true' : 'false'}
-            >
-              {refusedField === 'port' && failure !== null
-                ? failureText(failure)
-                : t('traffic.portHint')}
-            </span>
-          </div>
-          <div className="traffic-field" data-traffic-field="envVar">
-            <label className="traffic-field-name" htmlFor={`${fields}-env`}>
-              {t('traffic.envVarField')}
-            </label>
-            <input
-              id={`${fields}-env`}
-              className="traffic-origin"
-              type="text"
-              spellCheck={false}
-              aria-describedby={`${fields}-env-hint`}
-              placeholder={t('traffic.envVarPlaceholder')}
-              value={envVarDraft}
-              onChange={(event) => {
-                setEnvVarDraft(event.target.value)
-              }}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') commitEnvVar()
-              }}
-              onBlur={commitEnvVar}
-            />
-            <span className="traffic-field-hint" id={`${fields}-env-hint`}>
-              {t('traffic.envVarHint')}
-            </span>
-          </div>
-        </div>
-
-        {/*
-          On its own row rather than paired, unlike the four above it: the hint
-          is the only one in this block that describes a consequence rather than
-          a setting, and it swaps with the choice. Two columns would have broken
-          it mid-sentence at 300px.
-        */}
-        <div className="traffic-source-row">
-          <div className="traffic-field" data-traffic-field="access">
-            <label className="traffic-field-name" htmlFor={`${fields}-access`}>
-              {t('traffic.access')}
-            </label>
-            <select
-              id={`${fields}-access`}
-              className="traffic-source"
-              aria-describedby={`${fields}-access-hint`}
-              value={capture.access}
-              onChange={(event) => {
-                chooseAccess(event.target.value)
-              }}
-            >
-              <option value="loopback">{t('traffic.accessLoopback')}</option>
-              <option value="lan">{t('traffic.accessLan')}</option>
-            </select>
-            <span className="traffic-field-hint" id={`${fields}-access-hint`}>
-              {capture.access === 'lan'
-                ? t('traffic.accessLanHint')
-                : t('traffic.accessLoopbackHint')}
-            </span>
-          </div>
-        </div>
-
-        {envLine !== null && (
-          <div className="traffic-env-row">
-            <code className="traffic-env">{envLine}</code>
-            <button
-              type="button"
-              className="traffic-tab"
-              onClick={() => {
-                copy(envLine)
-              }}
-            >
-              {t('traffic.copy')}
-            </button>
-          </div>
-        )}
-
-        {capture.source.kind === 'logcat' && (
-          <div className="traffic-source-row">
-            <div className="traffic-field" data-traffic-field="filters">
-              <label className="traffic-field-name" htmlFor={`${fields}-filters`}>
-                {t('traffic.filters')}
-              </label>
-              <input
-                id={`${fields}-filters`}
-                className="traffic-origin"
-                type="text"
-                spellCheck={false}
-                placeholder={t('traffic.filtersPlaceholder')}
-                value={filters}
-                onChange={(event) => {
-                  setFilters(event.target.value)
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter') commitFilters()
-                }}
-                onBlur={commitFilters}
-              />
-            </div>
-          </div>
-        )}
-      </details>
-
-      <div className="traffic-source-row">
-        <span className="traffic-find-box">
-          <input
-            className="traffic-find"
-            type="text"
-            spellCheck={false}
-            aria-label={t('traffic.search')}
-            placeholder={t('traffic.searchPlaceholder')}
-            value={search}
-            onChange={(event) => {
-              setSearch(event.target.value)
-            }}
-            onKeyDown={(event) => {
-              /*
-               * The one thing `type="search"` would have given that is worth
-               * having, for a line. The native control it would also have given
-               * was declined — see `.traffic-find-clear`.
-               */
-              if (event.key === 'Escape' && search !== '') setSearch('')
-            }}
-          />
-          {/*
-            Only while there is something to clear. A control that is always
-            there and sometimes greyed is how this started: the button beside the
-            field was `disabled` whenever the field was empty, so pressing it did
-            nothing at all and it read as broken.
-          */}
-          {search !== '' && (
-            <button
-              type="button"
-              className="traffic-find-clear"
-              data-traffic-clear="search"
-              aria-label={t('traffic.clearSearch')}
-              onClick={() => {
-                setSearch('')
-              }}
-            >
-              ×
-            </button>
-          )}
-        </span>
-        <select
-          className="traffic-action"
-          aria-label={t('traffic.callLimit')}
-          value={callLimit}
-          onChange={(event) => {
-            setCallLimit(Number(event.target.value))
-          }}
-        >
-          {CALL_LIMITS.map((limit) => (
-            <option key={limit} value={limit}>
-              {t('traffic.lastCalls', { limit })}
-            </option>
-          ))}
-        </select>
-        {/*
-          The capture's Clear, out of the header and down beside the field.
-
-          It was beside Start/Stop, six pixels from a control that stops the
-          capture rather than emptying it — and it began this whole thread by
-          sharing the word "Clear" with the search button that used to sit here,
-          which the person pressed expecting the rows to go. Two controls in one
-          row still clear different things, so what separates them is position
-          (the X is inside the field, this is outside it) and a name that says
-          which: the visible word is the same "Clear", and the title and the
-          accessible name both say what it clears.
-        */}
-        <button
-          type="button"
-          className="traffic-action"
-          data-traffic-clear="captured"
-          title={t('traffic.clearCaptured')}
-          aria-label={t('traffic.clearCaptured')}
-          onClick={clearCaptured}
-        >
-          {t('traffic.clear')}
-        </button>
-      </div>
-
-      {failure !== null && refusedField === null && (
-        <p className="traffic-stopped">{failureText(failure)}</p>
-      )}
-
-      {/*
-        **The split is drawn from the moment a capture starts, not from the
-        moment a row arrives.**
-
-        It used to appear only once there were rows *and* something selected, so
-        a started capture opened on a table with no detail region and jumped to
-        its share of the panel on the first click. The region is now always
-        there, with its own empty state.
-
-        Before a capture the guidance still takes the whole panel. Rendering the
-        split around it would put a seventy-percent box under a sentence about
-        pointing an app at an address, which is a worse trade than the jump it
-        would avoid — and there is no jump there, because there is nothing yet
-        to jump to.
-      */}
-      {stream.rows.length === 0 && !capture.capturing ? (
-        guidance
-      ) : (
-        <div className="traffic-split">
-          <div className="traffic-list">
-            {stream.rows.length === 0 ? (
-              guidance
-            ) : filtered.length === 0 ? (
-              <p className="traffic-stopped">{t('traffic.noMatches')}</p>
-            ) : (
-              <ul className="traffic-rows" ref={rowsList} onKeyDown={onRowKeyDown}>
-                {/*
-                The header is a grid item of the list, not a block above it.
-
-                It adopts the same `subgrid` tracks every row does, which is the
-                only reason its columns line up with theirs — a header outside this
-                element would be laid out against the panel's width and drift from
-                the rows the moment a column changed size. `sticky` keeps it there
-                while the list scrolls; without that it is visible only to somebody
-                who has not scrolled yet, which is nobody who needs it.
-
-                No column roles. The rows are buttons wrapping five cells, and a
-                `row` may only contain `cell`s — so marking this up as a table
-                would mean rebuilding focus and selection on `<tr>`, which is the
-                trade this layout was chosen to avoid. The labels are ordinary
-                text, and the first list item a screen reader meets.
-              */}
-                <li className="traffic-head-row">
-                  <span className="traffic-head-cell">{t('traffic.columnMethod')}</span>
-                  <span className="traffic-head-cell">{t('traffic.columnStatus')}</span>
-                  <span className="traffic-head-cell">{t('traffic.columnEndpoint')}</span>
-                </li>
-                {shown.map((row) => (
-                  <li
-                    className={
-                      row.seq === selectedSeq ? 'traffic-row traffic-row--selected' : 'traffic-row'
-                    }
-                    key={row.seq}
-                    data-source={row.source}
+                  <button
+                    type="button"
+                    className="traffic-action"
+                    onClick={() => {
+                      decide(false)
+                    }}
                   >
-                    {row.source === 'http' ? (
+                    {t('traffic.legacyFresh')}
+                  </button>
+                </div>
+              )}
+              {captureReady ? (
+                <>
+                  <div className="traffic-source-row">
+                    <span className="traffic-port">
+                      {capture.address === null
+                        ? t('traffic.notListening')
+                        : t('traffic.listeningOn', { host: capture.address })}
+                    </span>
+                  </div>
+                  {capture.address !== null && capture.forwardedDevices > 0 && (
+                    <div className="traffic-source-row">
+                      <span className="traffic-forwarded">
+                        {t('traffic.androidForwarded', { count: capture.forwardedDevices })}
+                      </span>
+                    </div>
+                  )}
+                  <div className="traffic-source-row">
+                    <div className="traffic-field" data-traffic-field="host">
+                      <label className="traffic-field-name" htmlFor={`${fields}-host`}>
+                        {t('traffic.hostField')}
+                      </label>
+                      <div className="traffic-env-row traffic-host-controls">
+                        <input
+                          id={`${fields}-host`}
+                          className="traffic-origin"
+                          type="text"
+                          spellCheck={false}
+                          maxLength={15}
+                          aria-describedby={`${fields}-host-hint`}
+                          aria-invalid={refusedField === 'host'}
+                          value={hostDraft}
+                          disabled={
+                            capture.access !== 'lan' || hostSaving || stream.projectId !== projectId
+                          }
+                          onChange={(event) => {
+                            setHostDraft(event.target.value)
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') commitHost(hostDraft.trim() || null)
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="traffic-action"
+                          disabled={
+                            capture.access !== 'lan' || hostSaving || stream.projectId !== projectId
+                          }
+                          onClick={() => {
+                            commitHost(hostDraft.trim() || null)
+                          }}
+                        >
+                          {t('traffic.applyHost')}
+                        </button>
+                        <button
+                          type="button"
+                          className="traffic-action"
+                          disabled={
+                            capture.access !== 'lan' || hostSaving || stream.projectId !== projectId
+                          }
+                          onClick={() => {
+                            commitHost(null)
+                          }}
+                        >
+                          {t('traffic.detectHost')}
+                        </button>
+                      </div>
+                      <span
+                        className="traffic-field-hint"
+                        id={`${fields}-host-hint`}
+                        data-refused={refusedField === 'host' ? 'true' : 'false'}
+                      >
+                        {refusedField === 'host'
+                          ? t('traffic.hostInvalid')
+                          : capture.access === 'loopback'
+                            ? t('traffic.accessLoopbackHint')
+                            : t(
+                                capture.hostOverridden
+                                  ? 'traffic.hostManualHint'
+                                  : 'traffic.hostAutoHint'
+                              )}
+                      </span>
+                      {addressChanged && (
+                        <div className="traffic-env-row traffic-host-controls" role="status">
+                          <span className="traffic-field-hint">{t('traffic.hostRestartHint')}</span>
+                          {managedRun?.process.kind === 'running' && (
+                            <button
+                              type="button"
+                              className="traffic-action"
+                              onClick={() => {
+                                act(window.chorus.restartRun({ projectId, ...placed }))
+                              }}
+                            >
+                              {t('traffic.restartDev')}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  {/*
+                    A visible label tied to each field, and **the `aria-label` removed
+                    rather than kept beside it**. Both would leave two names for one
+                    input, and the `aria-label` is the one that wins — so a screen reader
+                    would announce something other than the words on the screen, which is
+                    worse than the unlabelled state this replaces. One name each, and the
+                    hints are descriptions through `aria-describedby`, not part of it.
+                  */}
+                  <div className="traffic-source-row">
+                    <div className="traffic-field" data-traffic-field="source">
+                      <label className="traffic-field-name" htmlFor={`${fields}-source`}>
+                        {t('traffic.source')}
+                      </label>
+                      <select
+                        id={`${fields}-source`}
+                        className="traffic-source"
+                        value={sourceValue(capture.source)}
+                        onChange={(event) => {
+                          choose(event.target.value)
+                        }}
+                      >
+                        <option value="">{t('traffic.none')}</option>
+                        {props.terminals.map((option) => (
+                          <option
+                            key={terminalRefKey(option.ref)}
+                            value={terminalRefKey(option.ref)}
+                          >
+                            {option.label}
+                          </option>
+                        ))}
+                        <option value="logcat">{t('traffic.logcat')}</option>
+                      </select>
+                    </div>
+                    <div className="traffic-field" data-traffic-field="origin">
+                      <label className="traffic-field-name" htmlFor={`${fields}-origin`}>
+                        {t('traffic.origin')}
+                      </label>
+                      <input
+                        id={`${fields}-origin`}
+                        className="traffic-origin"
+                        type="text"
+                        spellCheck={false}
+                        aria-describedby={`${fields}-origin-hint`}
+                        placeholder={t('traffic.originPlaceholder')}
+                        value={originDraft}
+                        onChange={(event) => {
+                          touched.current.origin = true
+                          edits.current.origin += 1
+                          setOriginDraft(event.target.value)
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') commitOrigin()
+                        }}
+                        onBlur={commitOrigin}
+                      />
+                      <span
+                        className="traffic-field-hint"
+                        id={`${fields}-origin-hint`}
+                        data-refused={refusedField === 'origin' ? 'true' : 'false'}
+                      >
+                        {refusedField === 'origin' && failure !== null
+                          ? failureText(failure)
+                          : t('traffic.originHint')}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="traffic-source-row">
+                    <div className="traffic-field" data-traffic-field="hiddenPathPrefix">
+                      <label
+                        className="traffic-field-name"
+                        htmlFor={`${fields}-hidden-path-prefix`}
+                      >
+                        {t('traffic.hiddenPathPrefix')}
+                      </label>
+                      <input
+                        id={`${fields}-hidden-path-prefix`}
+                        className="traffic-origin"
+                        type="text"
+                        spellCheck={false}
+                        aria-describedby={`${fields}-hidden-path-prefix-hint`}
+                        placeholder={t('traffic.hiddenPathPrefixPlaceholder')}
+                        value={hiddenPathPrefix}
+                        onChange={(event) => {
+                          setTrafficHiddenPathPrefix(projectId, event.target.value)
+                        }}
+                      />
+                      <span className="traffic-field-hint" id={`${fields}-hidden-path-prefix-hint`}>
+                        {t('traffic.hiddenPathPrefixHint')}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="traffic-source-row">
+                    <div className="traffic-field" data-traffic-field="port">
+                      <label className="traffic-field-name" htmlFor={`${fields}-port`}>
+                        {t('traffic.portField')}
+                      </label>
+                      <input
+                        id={`${fields}-port`}
+                        className="traffic-origin"
+                        type="text"
+                        spellCheck={false}
+                        aria-describedby={`${fields}-port-hint`}
+                        placeholder={String(DEFAULT_TRAFFIC_PORT)}
+                        value={portDraft}
+                        onChange={(event) => {
+                          touched.current.port = true
+                          edits.current.port += 1
+                          setPortDraft(event.target.value)
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') commitPort()
+                        }}
+                        onBlur={commitPort}
+                      />
+                      <span
+                        className="traffic-field-hint"
+                        id={`${fields}-port-hint`}
+                        data-refused={refusedField === 'port' ? 'true' : 'false'}
+                      >
+                        {refusedField === 'port' && failure !== null
+                          ? failureText(failure)
+                          : t('traffic.portHint')}
+                      </span>
+                    </div>
+                    <div className="traffic-field" data-traffic-field="envVar">
+                      <label className="traffic-field-name" htmlFor={`${fields}-env`}>
+                        {t('traffic.envVarField')}
+                      </label>
+                      <input
+                        id={`${fields}-env`}
+                        className="traffic-origin"
+                        type="text"
+                        spellCheck={false}
+                        aria-describedby={`${fields}-env-hint`}
+                        placeholder={t('traffic.envVarPlaceholder')}
+                        value={envVarDraft}
+                        onChange={(event) => {
+                          touched.current.envVar = true
+                          edits.current.envVar += 1
+                          setEnvVarDraft(event.target.value)
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') commitEnvVar()
+                        }}
+                        onBlur={commitEnvVar}
+                      />
+                      <span className="traffic-field-hint" id={`${fields}-env-hint`}>
+                        {t('traffic.envVarHint')}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/*
+                    On its own row rather than paired, unlike the four above it: the hint
+                    is the only one in this block that describes a consequence rather than
+                    a setting, and it swaps with the choice. Two columns would have broken
+                    it mid-sentence at 300px.
+                  */}
+                  <div className="traffic-source-row">
+                    <div className="traffic-field" data-traffic-field="access">
+                      <label className="traffic-field-name" htmlFor={`${fields}-access`}>
+                        {t('traffic.access')}
+                      </label>
+                      <select
+                        id={`${fields}-access`}
+                        className="traffic-source"
+                        aria-describedby={`${fields}-access-hint`}
+                        value={capture.access}
+                        onChange={(event) => {
+                          chooseAccess(event.target.value)
+                        }}
+                      >
+                        <option value="loopback">{t('traffic.accessLoopback')}</option>
+                        <option value="lan">{t('traffic.accessLan')}</option>
+                      </select>
+                      <span className="traffic-field-hint" id={`${fields}-access-hint`}>
+                        {capture.access === 'lan'
+                          ? t('traffic.accessLanHint')
+                          : t('traffic.accessLoopbackHint')}
+                      </span>
+                    </div>
+                  </div>
+
+                  {envLine !== null && (
+                    <div className="traffic-env-row">
+                      <code className="traffic-env">{envLine}</code>
+                      <button
+                        type="button"
+                        className="traffic-tab"
+                        onClick={() => {
+                          copy(envLine)
+                        }}
+                      >
+                        {t('traffic.copy')}
+                      </button>
+                    </div>
+                  )}
+
+                  {capture.source.kind === 'logcat' && (
+                    <div className="traffic-source-row">
+                      <div className="traffic-field" data-traffic-field="filters">
+                        <label className="traffic-field-name" htmlFor={`${fields}-filters`}>
+                          {t('traffic.filters')}
+                        </label>
+                        <input
+                          id={`${fields}-filters`}
+                          className="traffic-origin"
+                          type="text"
+                          spellCheck={false}
+                          placeholder={t('traffic.filtersPlaceholder')}
+                          value={filters}
+                          onChange={(event) => {
+                            setFilters(event.target.value)
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') commitFilters()
+                          }}
+                          onBlur={commitFilters}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <p className="traffic-stopped" role="status">
+                  {t(streamFailed ? 'traffic.actionFailed' : 'project.repos.loadingSettings')}
+                </p>
+              )}
+              {failure !== null && refusedField === null && (
+                <p className="traffic-stopped" role="alert">
+                  {failureText(failure)}
+                </p>
+              )}
+            </>
+          )}
+        </RepositorySettingsDialog>
+      )}
+      <section className="traffic-panel" aria-label={t('traffic.title')} hidden={props.hidden}>
+        <header className="traffic-head">
+          <span className="traffic-title">{t('traffic.title')}</span>
+          <span className="traffic-count">
+            {filtered.length === httpRows.length
+              ? t('traffic.total', { total: httpRows.length })
+              : t('traffic.matching', { shown: filtered.length, total: httpRows.length })}
+          </span>
+        </header>
+        {stream.needsSnapshot && (
+          <div className="traffic-legacy">
+            <p className="traffic-legacy-text">{t('traffic.lagging')}</p>
+            <button type="button" className="traffic-action" onClick={resume}>
+              {t('traffic.resume')}
+            </button>
+          </div>
+        )}
+        <div className="traffic-source-row">
+          <span className="traffic-find-box">
+            <input
+              className="traffic-find"
+              type="text"
+              spellCheck={false}
+              aria-label={t('traffic.search')}
+              placeholder={t('traffic.searchPlaceholder')}
+              value={search}
+              onChange={(event) => {
+                setSearch(event.target.value)
+              }}
+              onKeyDown={(event) => {
+                /*
+                 * The one thing `type="search"` would have given that is worth
+                 * having, for a line. The native control it would also have given
+                 * was declined — see `.traffic-find-clear`.
+                 */
+                if (event.key === 'Escape' && search !== '') setSearch('')
+              }}
+            />
+            {/*
+              Only while there is something to clear. A control that is always
+              there and sometimes greyed is how this started: the button beside the
+              field was `disabled` whenever the field was empty, so pressing it did
+              nothing at all and it read as broken.
+            */}
+            {search !== '' && (
+              <button
+                type="button"
+                className="traffic-find-clear"
+                data-traffic-clear="search"
+                aria-label={t('traffic.clearSearch')}
+                onClick={() => {
+                  setSearch('')
+                }}
+              >
+                ×
+              </button>
+            )}
+          </span>
+          {/*
+            The capture's Clear, out of the header and down beside the field.
+
+            It was beside Start/Stop, six pixels from a control that stops the
+            capture rather than emptying it — and it began this whole thread by
+            sharing the word "Clear" with the search button that used to sit here,
+            which the person pressed expecting the rows to go. Two controls in one
+            row still clear different things, so what separates them is position
+            (the X is inside the field, this is outside it) and a name that says
+            which: the visible word is the same "Clear", and the title and the
+            accessible name both say what it clears.
+          */}
+          <button
+            type="button"
+            className="traffic-action"
+            data-traffic-clear="captured"
+            title={t('traffic.clearCaptured')}
+            aria-label={t('traffic.clearCaptured')}
+            onClick={clearCaptured}
+          >
+            {t('traffic.clear')}
+          </button>
+        </div>
+
+        {streamFailed && (
+          <p className="traffic-stopped" role="alert">
+            {t('traffic.actionFailed')}
+          </p>
+        )}
+
+        {httpRows.length === 0 && !capture.capturing ? (
+          guidance
+        ) : (
+          <div className="traffic-split">
+            <div className="traffic-list">
+              {httpRows.length === 0 ? (
+                guidance
+              ) : filtered.length === 0 ? (
+                <p className="traffic-stopped">{t('traffic.noMatches')}</p>
+              ) : (
+                <ul className="traffic-rows" ref={rowsList} onKeyDown={onRowKeyDown}>
+                  {/*
+                  The header is a grid item of the list, not a block above it.
+
+                  It adopts the same `subgrid` tracks every row does, which is the
+                  only reason its columns line up with theirs — a header outside this
+                  element would be laid out against the panel's width and drift from
+                  the rows the moment a column changed size. `sticky` keeps it there
+                  while the list scrolls; without that it is visible only to somebody
+                  who has not scrolled yet, which is nobody who needs it.
+
+                  No column roles. The rows are buttons wrapping five cells, and a
+                  `row` may only contain `cell`s — so marking this up as a table
+                  would mean rebuilding focus and selection on `<tr>`, which is the
+                  trade this layout was chosen to avoid. The labels are ordinary
+                  text, and the first list item a screen reader meets.
+                */}
+                  <li className="traffic-head-row">
+                    <span className="traffic-head-cell">{t('traffic.columnMethod')}</span>
+                    <span className="traffic-head-cell">{t('traffic.columnStatus')}</span>
+                    <span className="traffic-head-cell">{t('traffic.columnEndpoint')}</span>
+                  </li>
+                  {filtered.map((row) => (
+                    <li
+                      className={
+                        row.seq === selectedSeq
+                          ? 'traffic-row traffic-row--selected'
+                          : 'traffic-row'
+                      }
+                      key={row.seq}
+                      data-source={row.source}
+                    >
                       <button
                         type="button"
                         className="traffic-row-button"
@@ -1907,32 +1976,31 @@ export function TrafficPanel(props: {
                       >
                         {bodyOf(row)}
                       </button>
-                    ) : (
-                      bodyOf(row)
-                    )}
-                  </li>
-                ))}
-              </ul>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            {selected !== null ? (
+              <TrafficRequestInspector
+                key={`${stream.captureId}:${selected.requestId}`}
+                projectId={projectId}
+                {...placed}
+                subscriptionId={stream.subscriptionId}
+                captureId={stream.captureId}
+                row={selected}
+              />
+            ) : (
+              <section
+                className="traffic-inspector traffic-inspector--empty"
+                aria-label={t('traffic.detailTitle')}
+              >
+                <p className="traffic-stopped">{t('traffic.noSelection')}</p>
+              </section>
             )}
           </div>
-          {selected !== null ? (
-            <TrafficRequestInspector
-              key={`${stream.captureId}:${selected.requestId}`}
-              projectId={projectId}
-              subscriptionId={stream.subscriptionId}
-              captureId={stream.captureId}
-              row={selected}
-            />
-          ) : (
-            <section
-              className="traffic-inspector traffic-inspector--empty"
-              aria-label={t('traffic.detailTitle')}
-            >
-              <p className="traffic-stopped">{t('traffic.noSelection')}</p>
-            </section>
-          )}
-        </div>
-      )}
-    </section>
+        )}
+      </section>
+    </>
   )
 }

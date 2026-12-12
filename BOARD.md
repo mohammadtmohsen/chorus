@@ -30,6 +30,21 @@ Nothing here can be finished by me alone.
 
 ## Open
 
+### C-083 · After a refusal, the dev port field shows the refused number, not the saved one
+
+**Noticed 2026-12-11** by claude, checking plan 98's Phase 3b.3 on MOBILE. When a dev port is
+refused (`apps/desktop/src/renderer/src/TrafficPanel.tsx` `commitDevPort`), the draft is kept
+and the field goes on showing it — 32002 with "Stop the run before changing its dev port."
+while 32001 is the saved port the run and shells use. The refusal text also stays under the
+field while a different number is typed, until the next Enter.
+
+**Why it matters.** The field reads as the port in use, so a refused number looks applied.
+Nothing is saved wrongly; only what the field shows is misleading.
+
+**Done when** a refused field makes the saved port plain — the field returns to it, or shows
+it beside the refusal — and editing the number clears the old refusal, with a panel test for
+each.
+
 ### C-082 · A shell closed while its attach is waiting can start after its tab is gone
 
 **Noticed 2026-12-11** by codex, reviewing plan 98's Phase 3b.2, and confirmed by claude in

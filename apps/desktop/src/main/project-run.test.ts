@@ -272,6 +272,9 @@ const unitOf = (projectId: string, repo: string | undefined): string =>
 interface Options {
   readonly platform?: NodeJS.Platform
   readonly shell?: string
+  readonly install?: (projectId: string, repo: string | undefined) => Promise<string | null>
+  readonly installed?: (projectId: string, repo: string | undefined) => void
+  readonly probe?: (port: number) => Promise<boolean>
 }
 
 function build(options: Options = {}): Harness {
@@ -318,6 +321,9 @@ function build(options: Options = {}): Harness {
         warnings.push(fields)
       },
     },
+    ...(options.install === undefined ? {} : { install: options.install }),
+    ...(options.installed === undefined ? {} : { installed: options.installed }),
+    ...(options.probe === undefined ? {} : { probe: options.probe }),
   })
   runner.subscribe((change) => changes.push(change))
   return {
@@ -396,8 +402,63 @@ describe('starting a run', () => {
       args: ['-l', '-i', '-c', scriptFor('npm run dev:clean')],
       generation: 1,
     })
-    expect(process).toEqual({ kind: 'running', token: 1, active: DEV_CLEAN, pgid: 100 })
+    expect(process).toEqual({
+      kind: 'running',
+      token: 1,
+      active: DEV_CLEAN,
+      pgid: 100,
+      ready: true,
+    })
     expect(cleanupPending).toBe(false)
+  })
+
+  it('installs a worktree’s packages first when the runtime asks for it, then runs the command', async () => {
+    const asked: [string, string | undefined][] = []
+    const { runner, terminals } = build({
+      platform: 'darwin',
+      install: (projectId, repo) => {
+        asked.push([projectId, repo])
+        return Promise.resolve(asked.length === 1 ? 'pnpm install' : null)
+      },
+    })
+    await runner.run('p1', 'dev')
+    expect(terminals.launches[0]?.spec.args.at(-1)).toBe(
+      scriptFor('pnpm install || exit $?; npm run dev')
+    )
+    await runner.stop('p1')
+    await runner.run('p1', 'dev')
+    expect(terminals.launches[1]?.spec.args.at(-1)).toBe(scriptFor('npm run dev'))
+    expect(asked).toEqual([
+      ['p1', undefined],
+      ['p1', undefined],
+    ])
+  })
+
+  it('records an install only once it launched, and runs nothing when preparing it failed', async () => {
+    const installed = vi.fn()
+    const failing = build({
+      install: () => Promise.reject(new Error('detection failed')),
+      installed,
+    })
+    expect((await failing.runner.run('p1', 'dev')).process).toMatchObject({
+      kind: 'failed',
+      reason: 'spawn-failed',
+    })
+    expect(failing.terminals.launches).toHaveLength(0)
+    expect(installed).not.toHaveBeenCalled()
+    const working = build({ install: () => Promise.resolve('npm install'), installed })
+    await working.runner.run('p1', 'dev')
+    expect(installed).toHaveBeenCalledWith('p1', undefined)
+  })
+
+  it('keeps a launched run running when recording its install fails', async () => {
+    const { runner } = build({
+      install: () => Promise.resolve('npm install'),
+      installed: () => {
+        throw new Error('the store is closed')
+      },
+    })
+    expect((await runner.run('p1', 'dev')).process).toMatchObject({ kind: 'running' })
   })
 
   it('runs a named command instead of the default', async () => {
@@ -425,6 +486,7 @@ describe('starting a run', () => {
       token: 1,
       active: DEV_CLEAN,
       pgid: 100,
+      ready: true,
     })
     expect(traffic.starts).toBe(0)
     expect(terminals.launches[0]?.spec).toEqual({
@@ -718,6 +780,7 @@ describe('restarting', () => {
       token: 2,
       active: DEV_CLEAN,
       pgid: 101,
+      ready: true,
     })
     expect(terminals.launches[1]?.spec.args.at(-1)).toBe(scriptFor('npm run dev:clean'))
     expect(traffic.stops).toBe(0)
@@ -750,6 +813,7 @@ describe('restarting', () => {
       token: 2,
       active: DEV_CLEAN,
       pgid: 101,
+      ready: true,
     })
     expect(terminals.launches.map((each) => each.spec.generation)).toEqual([1, 2])
   })
@@ -1412,6 +1476,29 @@ describe('a child repository', () => {
 })
 
 describe('a dev port', () => {
+  const readiness = (changes: readonly RunChange[]): (boolean | undefined)[] =>
+    changes.flatMap((change) => (change.process.kind === 'running' ? [change.process.ready] : []))
+
+  it('reports ready only once the dev port answers', async () => {
+    const answers = [false, false, true]
+    const probe = vi.fn(() => Promise.resolve(answers.shift() ?? true))
+    const { runner, projects, changes } = build({ probe })
+    projects.set('p1', project({ devPort: 32_000 }))
+    await runner.run('p1')
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(readiness(changes)).toEqual([false, true])
+    expect(probe).toHaveBeenCalledTimes(3)
+    expect(probe).toHaveBeenCalledWith(32_000)
+  })
+
+  it('reports a run without a dev port as ready at once and never probes', async () => {
+    const probe = vi.fn(() => Promise.resolve(true))
+    const { runner, changes } = build({ probe })
+    await runner.run('p1')
+    expect(readiness(changes)).toEqual([true])
+    expect(probe).not.toHaveBeenCalled()
+  })
+
   it('reaches the run as PORT and RCT_METRO_PORT, exported after the Traffic variable', async () => {
     const { runner, projects, terminals } = build()
     projects.set('p1', project({ devPort: 32_000 }))

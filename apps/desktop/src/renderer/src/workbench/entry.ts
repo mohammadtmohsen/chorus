@@ -1,7 +1,5 @@
-import { getService, IConfigurationService, initialize } from '@codingame/monaco-vscode-api'
+import { getService, initialize } from '@codingame/monaco-vscode-api'
 import { registerServiceInitializePreParticipant } from '@codingame/monaco-vscode-api/lifecycle'
-import { ConfigurationTarget } from '@codingame/monaco-vscode-api/vscode/vs/platform/configuration/common/configuration'
-import { IWorkspaceContextService } from '@codingame/monaco-vscode-api/vscode/vs/platform/workspace/common/workspace.service'
 import { IFileService } from '@codingame/monaco-vscode-api/vscode/vs/platform/files/common/files.service'
 import { IURLService } from '@codingame/monaco-vscode-api/vscode/vs/platform/url/common/url.service'
 import { ILogService } from '@codingame/monaco-vscode-api/vscode/vs/platform/log/common/log.service'
@@ -46,7 +44,7 @@ import {
   SIDE_BAR_DEFAULT_WIDTH,
   SIDE_BAR_SIZE_KEY,
 } from './storage.js'
-import { bindTerminalEnv, seedTerminalEnv, type TerminalEnvMemory } from './terminal-env.js'
+import { prepareTerminalEnv } from './terminal-env.js'
 import {
   addsIframe,
   horizontalRowWheel,
@@ -298,7 +296,7 @@ async function main(): Promise<void> {
    * focus read must not be able to stop a workbench from opening.
    */
   await seedWindowFocus()
-  await seedTerminalEnv()
+  await prepareTerminalEnv()
 
   const container = document.createElement('div')
   container.className = 'workbench-root'
@@ -354,29 +352,13 @@ async function main(): Promise<void> {
   registerWorkbenchWorkers()
 
   let registerReviewFiles = (): void => undefined
-  registerServiceInitializePreParticipant(async (accessor) => {
+  registerServiceInitializePreParticipant((accessor) => {
     registerReviewFiles = prepareReviewFileProvider(
       accessor.get(IFileService),
       connection.projectRoot,
       connection.reviewLabels.actionFailed
     )
-    const configuration = accessor.get(IConfigurationService)
-    const workspace = accessor.get(IWorkspaceContextService)
-    const terminalLogs = accessor.get(ILogService)
-    await workspace.getCompleteWorkspace()
-    bindTerminalEnv({
-      read: (key) => configuration.inspect<TerminalEnvMemory>(key).memoryValue,
-      write: (key, memory) => configuration.updateValue(key, memory, ConfigurationTarget.MEMORY),
-      watch: (listener) => {
-        configuration.onDidChangeConfiguration((event) => {
-          listener((key) => event.affectsConfiguration(key))
-        })
-      },
-      fail: (error) => {
-        const detail = error instanceof Error ? (error.stack ?? error.message) : String(error)
-        terminalLogs.error(`Chorus: capture terminal environment could not be applied — ${detail}`)
-      },
-    })
+    return Promise.resolve()
   })
 
   const { services, options, env } = prepareWorkbench(connection)

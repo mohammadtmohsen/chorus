@@ -1,4 +1,4 @@
-import type { StoredEvent } from '@chorus/event-store'
+import type { AttributedPassage, StoredEvent } from '@chorus/event-store'
 import type { AgentId } from '@chorus/shared'
 
 const MAX_COMMAND_CHARS = 160
@@ -6,6 +6,21 @@ const MAX_OUTPUT_CHARS = 400
 
 export const TRIM_MARKER = '\n… [trimmed] …\n'
 export const CONTEXT_DEFERRED_PREFIX = '[Chorus] History deferred.\n'
+
+export function withMessagePassages(body: string, passages?: readonly AttributedPassage[]): string {
+  if (passages === undefined || passages.length === 0) return body
+  const blocks = passages.map((passage) => {
+    const title = passage.sourceTitle.replace(/\s+/gu, ' ').trim()
+    const date = new Date(passage.passedAt).toISOString().slice(0, 10)
+    const label = passage.verified ? 'From the chat' : 'Passed by the user from the chat'
+    const quote = passage.text
+      .split('\n')
+      .map((line) => `> ${line}`)
+      .join('\n')
+    return `${label} “${title}” (${date}):\n${quote}`
+  })
+  return [body, ...blocks].join('\n\n')
+}
 
 export interface TranscriptLine {
   readonly seq: number
@@ -65,16 +80,18 @@ export function collectLines(
     })
 
     switch (payload.type) {
-      case 'user.message':
+      case 'user.message': {
+        const text = withMessagePassages(payload.text.trim(), payload.passages)
         lines.push(
           payload.mode === 'discussion'
             ? speech(
-                `user (read-only discussion, not an implementation instruction): ${payload.text.trim()}`,
+                `user (read-only discussion, not an implementation instruction): ${text}`,
                 true
               )
-            : speech(`user: ${payload.text.trim()}`)
+            : speech(`user: ${text}`)
         )
         break
+      }
 
       case 'agent.message.completed':
         if (who !== 'system') {

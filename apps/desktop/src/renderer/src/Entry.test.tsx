@@ -1,12 +1,19 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { Entry } from './Entry.js'
-import type { TranscriptMessage } from './transcript.js'
+import {
+  EMPTY_VIEW,
+  reduceEvents,
+  type MessagePassage,
+  type TranscriptMessage,
+} from './transcript.js'
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string, values?: { objective?: string }) =>
-      key === 'forwardTask.context' ? (values?.objective ?? key) : key,
+    t: (key: string, values?: { objective?: string; title?: string }) =>
+      key === 'forwardTask.context'
+        ? (values?.objective ?? key)
+        : [key, values?.title].filter(Boolean).join(' '),
   }),
 }))
 
@@ -56,13 +63,31 @@ describe('Forward at the end of a reply', () => {
   const forward = (): void => undefined
   const FORWARD = 'data-entry-action="forward"'
 
+  it('offers Send to on enabled replies and Back only when there is an origin', () => {
+    const parent = { conversationId: 'A', title: 'Release' }
+    const render = (enabled: boolean, hasParent: boolean): string =>
+      renderToStaticMarkup(
+        <Entry
+          message={reply()}
+          onForward={forward}
+          onPass={enabled ? forward : undefined}
+          passParent={hasParent ? parent : undefined}
+        />
+      )
+    expect(render(false, true)).not.toMatch(/conversation\.(backTo|sendTo)/)
+    expect(render(true, false)).toContain('conversation.sendTo')
+    expect(render(true, false)).not.toContain('conversation.backTo')
+    expect(render(true, true)).toContain('conversation.backTo Release')
+  })
+
   it('is offered on a finished reply even with no Explain', () => {
     const markup = renderToStaticMarkup(<Entry message={reply()} onForward={forward} />)
     expect(markup).toContain(FORWARD)
     expect(markup).toContain('conversation.forwardReply<')
     expect(markup).toContain('title="conversation.forwardReplyHint"')
     expect(markup).toContain('type="button"')
-    expect(markup).toContain('entry-actions-end')
+    expect(markup).toContain('entry-actions-row')
+    expect(markup).not.toContain('entry-actions-end')
   })
 
   it('is offered on an older reply that is not the final one, and on a summary-only reply', () => {
@@ -97,15 +122,71 @@ describe('Forward at the end of a reply', () => {
     }
   })
 
-  it('sits at the right end, with Explain alone on the left', () => {
+  it('puts Explain and Send to on the first line, then Back and Forward on the second', () => {
     const markup = renderToStaticMarkup(
-      <Entry message={reply()} final onExplain={() => undefined} onForward={forward} />
+      <Entry
+        message={reply()}
+        final
+        onExplain={() => undefined}
+        onForward={forward}
+        onPass={forward}
+        passParent={{ conversationId: 'A', title: 'Release' }}
+      />
     )
-    const explain = markup.indexOf('data-entry-action="explain"')
-    const end = markup.indexOf('entry-actions-end')
-    const forwardAt = markup.indexOf(FORWARD)
-    expect(explain).toBeGreaterThan(-1)
-    expect(explain).toBeLessThan(end)
-    expect(end).toBeLessThan(forwardAt)
+    const order = [
+      markup.indexOf('data-entry-action="explain"'),
+      markup.indexOf('entry-actions-end'),
+      markup.indexOf('conversation.sendTo'),
+      markup.indexOf('entry-actions-row'),
+      markup.indexOf('conversation.backTo Release'),
+      markup.indexOf(FORWARD),
+    ]
+    expect(order.every((at) => at > -1)).toBe(true)
+    expect([...order].sort((left, right) => left - right)).toEqual(order)
   })
+})
+
+function renderSentPassages(passages: readonly MessagePassage[]): string {
+  const { messages } = reduceEvents(EMPTY_VIEW, [
+    {
+      id: 'sent',
+      conversationId: 'A',
+      actor: 'user',
+      type: 'user.message',
+      seq: 1,
+      createdAt: 1,
+      payload: {
+        text: 'Use both findings.',
+        passages,
+      },
+    },
+  ])
+  const sent = messages[0]
+  if (sent === undefined) throw new Error('user message missing')
+  return renderToStaticMarkup(<Entry message={sent} />)
+}
+
+it('renders verified and user-attributed passages in the stored order under the sent message', () => {
+  const markup = renderSentPassages([
+    { sourceTitle: 'Research', text: 'First finding.', verified: true },
+    { sourceTitle: 'Mobile', text: 'Second finding.', verified: false },
+  ])
+  expect(markup).toMatch(
+    /Use both findings\..+?conversation\.passageFrom Research<\/figcaption><blockquote>.+?First finding\..+?conversation\.passageUserFrom Mobile<\/figcaption><blockquote>.+?Second finding\./s
+  )
+})
+
+it('renders bold text and list items inside a passage quote', () => {
+  const markup = renderSentPassages([
+    { sourceTitle: 'Research', text: '**bold**\n\n- First item\n- Second item', verified: true },
+  ])
+  const quote = /<blockquote>(.*?)<\/blockquote>/s.exec(markup)?.[1] ?? ''
+  expect(/<strong>(.*?)<\/strong>/s.exec(quote)?.[1]).toContain('bold')
+  const list = /<ul\b[^>]*>(.*?)<\/ul>/s.exec(quote)?.[1] ?? ''
+  const items = Array.from(list.matchAll(/<li\b[^>]*>(.*?)<\/li>/gs), ([, content]) => content)
+  expect(items).toEqual([
+    expect.stringContaining('First item'),
+    expect.stringContaining('Second item'),
+  ])
+  expect(quote).not.toContain('**')
 })

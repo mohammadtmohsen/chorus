@@ -787,6 +787,43 @@ export const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 29,
+    name: 'worktrees-are-set-up-once',
+    up: `
+      CREATE TABLE repo_setup (
+        host               TEXT NOT NULL,
+        canonical_key      TEXT NOT NULL,
+        seeded_at          INTEGER,
+        files_copied_at    INTEGER,
+        install_started_at INTEGER,
+        install_exit       INTEGER,
+        PRIMARY KEY (host, canonical_key)
+      );
+    `,
+  },
+  {
+    version: 30,
+    name: 'a-chat-holds-passages-from-other-chats',
+    up: `
+      CREATE TABLE conversation_passage (
+        id                     TEXT PRIMARY KEY,
+        conversation_id        TEXT NOT NULL,
+        source_conversation_id TEXT NOT NULL,
+        source_project_id      TEXT NOT NULL,
+        source_title           TEXT NOT NULL,
+        source_event_ids       TEXT NOT NULL,
+        verified               INTEGER NOT NULL CHECK (verified IN (0, 1)),
+        text                   TEXT NOT NULL,
+        text_length            INTEGER NOT NULL,
+        created_at             INTEGER NOT NULL,
+        state                  TEXT NOT NULL DEFAULT 'pending'
+                               CHECK (state IN ('pending', 'used', 'dismissed')),
+        used_event_id          TEXT
+      );
+      CREATE INDEX conversation_passage_pending ON conversation_passage (conversation_id, state);
+    `,
+  },
 ]
 
 export interface MigrationResult {

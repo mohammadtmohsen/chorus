@@ -1,6 +1,6 @@
 import { AgentIdSchema } from '@chorus/shared'
 import { z } from 'zod'
-import { BrowserId, BrowserProjectId } from './browser-ipc.js'
+import { BrowserId, BrowserProjectId, BrowserTabId } from './browser-ipc.js'
 
 export const CONSOLE_ENTRIES_MAX = 1_000
 export const CONSOLE_PUSH_ENTRIES_MAX = 200
@@ -163,7 +163,9 @@ export const ConsoleExpansion = z.discriminatedUnion('status', [
 ])
 export type ConsoleExpansion = z.infer<typeof ConsoleExpansion>
 
-const ConsoleProjectRequest = z.object({ projectId: BrowserProjectId }).strict()
+const ConsoleProjectRequest = z
+  .object({ projectId: BrowserProjectId, tab: BrowserTabId.optional() })
+  .strict()
 const ConsoleSubscriptionRequest = z.object({ subscriptionId: ConsoleSubscriptionId }).strict()
 const ConsoleOk = z.object({ ok: z.literal(true) }).strict()
 
@@ -190,6 +192,7 @@ export const CONSOLE_CONTRACT = {
     request: z
       .object({
         projectId: BrowserProjectId,
+        tab: BrowserTabId.optional(),
         browserId: BrowserId,
         expression: z.string().min(1).max(CONSOLE_EXPRESSION_MAX),
       })
@@ -197,7 +200,9 @@ export const CONSOLE_CONTRACT = {
     response: z.object({ commandId: ConsoleToken.nullable(), status: ConsoleStartStatus }).strict(),
   },
   'console:expand': {
-    request: z.object({ projectId: BrowserProjectId, handle: ConsoleToken }).strict(),
+    request: z
+      .object({ projectId: BrowserProjectId, tab: BrowserTabId.optional(), handle: ConsoleToken })
+      .strict(),
     response: ConsoleExpansion,
   },
   'console:clear': {

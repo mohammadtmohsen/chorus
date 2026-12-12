@@ -96,8 +96,18 @@ export class BrowserIpc {
       if (!this.mayAttach(role, request.projectId)) {
         throw new Error('This window may not open a browser for that project')
       }
-      return surfaces.attach(owner, request.projectId)
+      return surfaces.attach(owner, request.projectId, request.tab)
     })
+    this.handle(
+      'browser:closeTab',
+      BROWSER_CONTRACT['browser:closeTab'],
+      (_owner, request, role) => {
+        if (!this.mayAttach(role, request.projectId)) {
+          throw new Error('This window may not close a browser tab for that project')
+        }
+        return surfaces.closeTab(request.projectId, request.tab)
+      }
+    )
     this.handle('browser:detach', BROWSER_CONTRACT['browser:detach'], (owner, request) =>
       surfaces.detach(owner, request.browserId)
     )

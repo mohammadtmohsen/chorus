@@ -242,6 +242,8 @@ export type WorkbenchProcessCloseResult = readonly number[] | { readonly refusal
 export const WORKBENCH_FOCUS_CHANNEL = 'workbench:focus'
 
 export const WORKBENCH_TERMINAL_ENV_CHANNEL = 'workbench:terminalEnv'
+export const TERMINAL_ENV_CWDS_MAX = 256
+export const TERMINAL_ENV_DEADLINE_MS = 10_000
 
 export const WORKBENCH_LAYOUT_CHANNEL = 'workbench:layout'
 export const WORKBENCH_ACTIVITY_BAR_REPORT_CHANNEL = 'workbench:activityBar:report'
@@ -1089,8 +1091,10 @@ export interface ChorusWorkbenchApi {
    * boolean" are different facts and only one of them is safe to guess.
    */
   readonly onWindowFocusChanged: (handler: (hasFocus: boolean) => void) => void
-  readonly terminalEnv: () => Promise<WorkbenchTerminalEnv | null>
-  readonly onTerminalEnvChanged: (handler: (env: WorkbenchTerminalEnv | null) => void) => void
+  readonly terminalEnv: (
+    cwds: readonly (string | null)[],
+    deadline: number
+  ) => Promise<readonly (readonly WorkbenchTerminalEnv[])[]>
   /**
    * The user's own `settings.json` as main last stored it, or `null` when this
    * profile has never had one — which is how a clean profile keeps Code-OSS's

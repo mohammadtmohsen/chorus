@@ -200,6 +200,23 @@ const CdpReferences = z.object({
 
 export type ConsoleSourceInput = BrowserSource
 
+interface ConsoleUnit {
+  readonly projectId: string
+  readonly tab: string | null
+}
+
+function unitKey(projectId: string, tab: string | null): string {
+  return tab === null ? projectId : `${projectId}\u0000${tab}`
+}
+
+function keyOf(unit: ConsoleUnit): string {
+  return unitKey(unit.projectId, unit.tab)
+}
+
+function sameUnit(left: ConsoleUnit, right: ConsoleUnit): boolean {
+  return left.projectId === right.projectId && left.tab === right.tab
+}
+
 export interface BrowserConsolesDeps {
   readonly preferredOwner: (projectId: string) => ShellClient | null
   readonly now?: () => number
@@ -209,6 +226,7 @@ export type ConsoleServiceEvent =
   | {
       readonly kind: 'entries'
       readonly projectId: string
+      readonly tab: string | null
       readonly epoch: number
       readonly entries: readonly ConsoleEntry[]
       readonly dropped: number
@@ -216,10 +234,16 @@ export type ConsoleServiceEvent =
   | {
       readonly kind: 'state'
       readonly projectId: string
+      readonly tab: string | null
       readonly sources: readonly ConsoleSource[]
       readonly dropped: number
     }
-  | { readonly kind: 'cleared'; readonly projectId: string; readonly epoch: number }
+  | {
+      readonly kind: 'cleared'
+      readonly projectId: string
+      readonly tab: string | null
+      readonly epoch: number
+    }
 
 export interface ConsoleClip {
   readonly text: string
@@ -252,6 +276,7 @@ export interface ConsoleLaunch {
 
 export interface ConsoleEvaluation {
   readonly projectId: string
+  readonly tab?: string | null
   readonly expression: string
   readonly actor: ConsoleActor
   readonly timeoutMs: number
@@ -291,6 +316,7 @@ interface Launched {
 interface Handle {
   readonly id: string
   readonly projectId: string
+  readonly tab: string | null
   readonly sourceId: string
   readonly generation: number
   readonly epoch: number
@@ -310,6 +336,7 @@ interface StoredEntry {
 
 interface Store {
   readonly projectId: string
+  readonly tab: string | null
   readonly byId: Map<string, StoredEntry>
   epoch: number
   entries: StoredEntry[]
@@ -334,6 +361,7 @@ interface Source {
   readonly id: string
   readonly browserId: string
   readonly projectId: string
+  readonly tab: string | null
   readonly owner: ShellClient
   readonly contents: BrowserSource
   readonly order: number
@@ -802,6 +830,7 @@ export class BrowserConsoles {
       id: randomUUID(),
       browserId: input.id,
       projectId: input.projectId,
+      tab: input.tab ?? null,
       owner: input.owner,
       contents: input,
       order: this.order,
@@ -829,7 +858,7 @@ export class BrowserConsoles {
     this.byBrowser.set(source.browserId, source)
     this.listen(source)
     this.connect(source)
-    this.touch(this.storeOf(source.projectId))
+    this.touch(this.storeFor(source))
   }
 
   release(contents: BrowserSource | undefined): void {
@@ -846,25 +875,25 @@ export class BrowserConsoles {
     source.attached = false
     this.cancelRequests(source)
     if (attached && !contents.isGone()) this.detachQuietly(contents)
-    const store = this.stores.get(source.projectId)
+    const store = this.stores.get(keyOf(source))
     if (store !== undefined) this.touch(store)
   }
 
-  snapshot(projectId: string): ConsoleSnapshot {
-    this.flush(projectId)
-    const store = this.storeOf(projectId)
+  snapshot(projectId: string, tab: string | null = null): ConsoleSnapshot {
+    this.flush(projectId, tab)
+    const store = this.storeOf(projectId, tab)
     return {
       projectId,
       epoch: store.epoch,
       entries: store.entries.map((stored) => stored.entry),
       dropped: store.dropped,
       history: [...store.history],
-      sources: this.sourcesOf(projectId),
+      sources: this.sourcesOf(projectId, tab),
     }
   }
 
-  flush(projectId: string): void {
-    const store = this.stores.get(projectId)
+  flush(projectId: string, tab: string | null = null): void {
+    const store = this.stores.get(unitKey(projectId, tab))
     if (store === undefined) return
     if (store.timer !== null) {
       clearTimeout(store.timer)
@@ -873,8 +902,11 @@ export class BrowserConsoles {
     this.deliver(store)
   }
 
-  page(projectId: string): { readonly url: string | null; readonly state: ConsoleState } | null {
-    const source = this.preferred(projectId)
+  page(
+    projectId: string,
+    tab: string | null = null
+  ): { readonly url: string | null; readonly state: ConsoleState } | null {
+    const source = this.preferred(projectId, tab)
     return source === undefined ? null : { url: this.urlOf(source), state: this.stateOf(source) }
   }
 
@@ -888,12 +920,14 @@ export class BrowserConsoles {
     if (request.expression.length === 0 || request.expression.length > CONSOLE_EXPRESSION_MAX) {
       return refused('invalid')
     }
+    const tab = request.tab ?? null
     const source =
       request.browserId === undefined
-        ? this.preferred(request.projectId)
+        ? this.preferred(request.projectId, tab)
         : this.byBrowser.get(request.browserId)
     if (
       source?.projectId !== request.projectId ||
+      source.tab !== tab ||
       (request.owner !== undefined && source.owner !== request.owner) ||
       source.contents.isGone()
     ) {
@@ -904,8 +938,8 @@ export class BrowserConsoles {
     if (this.stateOf(source) !== 'ready' || context === undefined) {
       return refused(startOf(this.stateOf(source)))
     }
-    const store = this.storeOf(request.projectId)
-    if (this.outstanding(request.projectId) >= CONSOLE_PENDING_MAX) return refused('busy')
+    const store = this.storeOf(request.projectId, tab)
+    if (this.outstanding(request.projectId, tab) >= CONSOLE_PENDING_MAX) return refused('busy')
     const commandId = randomUUID()
     this.append(store, {
       kind: 'command',
@@ -930,10 +964,15 @@ export class BrowserConsoles {
     return { commandId, status: 'started', done }
   }
 
-  async expand(projectId: string, handleId: string): Promise<ConsoleExpansion> {
+  async expand(
+    projectId: string,
+    handleId: string,
+    tab: string | null = null
+  ): Promise<ConsoleExpansion> {
     const handle = this.handles.get(handleId)
-    const store = this.stores.get(projectId)
-    if (handle?.projectId !== projectId || handle.epoch !== store?.epoch) {
+    const key = unitKey(projectId, tab)
+    const store = this.stores.get(key)
+    if (handle?.projectId !== projectId || handle.tab !== tab || handle.epoch !== store?.epoch) {
       return GONE
     }
     const source = this.sources.get(handle.sourceId)
@@ -979,7 +1018,7 @@ export class BrowserConsoles {
     const owner = store.byId.get(handle.entryId)
     if (
       owner === undefined ||
-      this.stores.get(projectId) !== store ||
+      this.stores.get(key) !== store ||
       store.epoch !== handle.epoch ||
       !this.alive(handle, source, session)
     ) {
@@ -1006,8 +1045,8 @@ export class BrowserConsoles {
     }
   }
 
-  clear(projectId: string): void {
-    const store = this.stores.get(projectId)
+  clear(projectId: string, tab: string | null = null): void {
+    const store = this.stores.get(unitKey(projectId, tab))
     if (store === undefined) return
     store.epoch = this.nextEpoch()
     store.clearedAt = this.now()
@@ -1021,7 +1060,7 @@ export class BrowserConsoles {
     store.dropped = 0
     store.windowCount = 0
     for (const source of [...this.sources.values()]) {
-      if (source.projectId !== projectId) continue
+      if (!sameUnit(source, store)) continue
       for (const finish of [...source.pending.values()]) finish({ kind: 'cleared' })
       for (const group of source.groups) {
         this.fire(source, 'Runtime.releaseObjectGroup', { objectGroup: group })
@@ -1035,13 +1074,13 @@ export class BrowserConsoles {
       clearTimeout(store.timer)
       store.timer = null
     }
-    this.emit({ kind: 'cleared', projectId, epoch: store.epoch })
+    this.emit({ kind: 'cleared', projectId, tab, epoch: store.epoch })
     store.stateDirty = true
     this.deliver(store)
   }
 
-  read(projectId: string, request: ConsoleReadRequest): string {
-    const store = this.stores.get(projectId)
+  read(projectId: string, request: ConsoleReadRequest, tab: string | null = null): string {
+    const store = this.stores.get(unitKey(projectId, tab))
     const count = within(request.count, CONSOLE_AGENT_COUNT)
     const skip = within(request.skip, CONSOLE_AGENT_SKIP)
     const levels = new Set(request.levels ?? [])
@@ -1050,7 +1089,7 @@ export class BrowserConsoles {
       levels.size === 0 ? all : all.filter((stored) => levels.has(stored.entry.level))
     const newest = [...matching].reverse().slice(skip, skip + count)
     const rows: Record<string, unknown>[] = []
-    const page = this.page(projectId)
+    const page = this.page(projectId, tab)
     const head = {
       page,
       total: matching.length,
@@ -1073,9 +1112,14 @@ export class BrowserConsoles {
     return JSON.stringify({ ...head, rows, omitted, cut: rowsCut || omitted > 0 })
   }
 
-  async run(projectId: string, request: ConsoleRunRequest): Promise<string> {
+  async run(
+    projectId: string,
+    request: ConsoleRunRequest,
+    tab: string | null = null
+  ): Promise<string> {
     const launch = this.evaluate({
       projectId,
+      tab,
       expression: request.expression,
       actor: request.actor,
       timeoutMs: within(request.timeoutMs, CONSOLE_AGENT_TIMEOUT_MS),
@@ -1084,16 +1128,16 @@ export class BrowserConsoles {
       return JSON.stringify({
         status: launch.status,
         commandId: null,
-        url: this.page(projectId)?.url ?? null,
+        url: this.page(projectId, tab)?.url ?? null,
       })
     }
     return agentOutcome(launch.commandId, await launch.done)
   }
 
   dispose(projectId: string): void {
-    const store = this.stores.get(projectId)
-    if (store !== undefined) {
-      this.stores.delete(projectId)
+    const disposed = [...this.stores].filter(([, store]) => store.projectId === projectId)
+    for (const [key, store] of disposed) {
+      this.stores.delete(key)
       if (store.timer !== null) clearTimeout(store.timer)
     }
     for (const source of [...this.sources.values()]) {
@@ -1109,9 +1153,11 @@ export class BrowserConsoles {
     for (const [id, handle] of this.handles) {
       if (handle.projectId === projectId) this.handles.delete(id)
     }
-    if (store === undefined || this.closed) return
-    this.emit({ kind: 'cleared', projectId, epoch: this.nextEpoch() })
-    this.emit({ kind: 'state', projectId, sources: [], dropped: 0 })
+    if (this.closed) return
+    for (const [, store] of disposed) {
+      this.emit({ kind: 'cleared', projectId, tab: store.tab, epoch: this.nextEpoch() })
+      this.emit({ kind: 'state', projectId, tab: store.tab, sources: [], dropped: 0 })
+    }
   }
 
   close(): void {
@@ -1157,7 +1203,7 @@ export class BrowserConsoles {
         if (open) {
           if (source.attached) return
           source.state = 'paused'
-          this.touch(this.storeOf(source.projectId))
+          this.touch(this.storeFor(source))
         } else if (!source.attached || source.state !== 'ready') this.connect(source)
       })
     )
@@ -1165,7 +1211,7 @@ export class BrowserConsoles {
 
   private connect(source: Source): void {
     if (source.released || this.closed || source.connecting || source.contents.isGone()) return
-    const store = this.storeOf(source.projectId)
+    const store = this.storeFor(source)
     const debuggee = source.contents.transport
     if (!debuggee.isAttached()) {
       try {
@@ -1212,14 +1258,14 @@ export class BrowserConsoles {
         if (!this.current(source, session)) return
         source.replaying = false
         source.state = 'ready'
-        this.touch(this.storeOf(source.projectId))
+        this.touch(this.storeFor(source))
         this.root(source, session)
       },
       () => {
         if (!this.current(source, session)) return
         source.replaying = false
         source.state = 'unavailable'
-        this.touch(this.storeOf(source.projectId))
+        this.touch(this.storeFor(source))
       }
     )
   }
@@ -1277,13 +1323,13 @@ export class BrowserConsoles {
         const parsed = CdpFrameTree.safeParse(raw)
         source.rootFailed = !parsed.success
         if (parsed.success) source.rootFrameId = parsed.data.frameTree.frame.id
-        this.touch(this.storeOf(source.projectId))
+        this.touch(this.storeFor(source))
       },
       () => {
         source.rooting = false
         if (!this.current(source, session)) return
         source.rootFailed = true
-        this.touch(this.storeOf(source.projectId))
+        this.touch(this.storeFor(source))
       }
     )
   }
@@ -1309,7 +1355,7 @@ export class BrowserConsoles {
       case 'Runtime.executionContextsCleared':
         source.contexts.clear()
         this.invalidate(source)
-        this.touch(this.storeOf(source.projectId))
+        this.touch(this.storeFor(source))
         return
       default:
         return
@@ -1320,7 +1366,7 @@ export class BrowserConsoles {
     const parsed = CdpConsoleCalled.safeParse(params)
     if (!parsed.success) return
     const call = parsed.data
-    const store = this.storeOf(source.projectId)
+    const store = this.storeFor(source)
     if (!this.admit(source, store, call.timestamp)) {
       this.releaseObjects(source, call.args)
       return
@@ -1349,7 +1395,7 @@ export class BrowserConsoles {
     if (!parsed.success) return
     const { timestamp, exceptionDetails } = parsed.data
     const objects = exceptionDetails.exception === undefined ? [] : [exceptionDetails.exception]
-    const store = this.storeOf(source.projectId)
+    const store = this.storeFor(source)
     if (!this.admit(source, store, timestamp)) {
       this.releaseObjects(source, objects)
       return
@@ -1376,7 +1422,7 @@ export class BrowserConsoles {
     if (!parsed.success) return
     const { entry } = parsed.data
     const objects = entry.args ?? []
-    const store = this.storeOf(source.projectId)
+    const store = this.storeFor(source)
     if (!this.admit(source, store, entry.timestamp)) {
       this.releaseObjects(source, objects)
       return
@@ -1409,7 +1455,7 @@ export class BrowserConsoles {
     if (context.auxData?.isDefault !== true || frameId === undefined) return
     source.contexts.set(frameId, { id: context.id, uniqueId: context.uniqueId })
     if (frameId === source.rootFrameId) {
-      this.touch(this.storeOf(source.projectId))
+      this.touch(this.storeFor(source))
       return
     }
     if (source.rootFrameId === null || !source.contexts.has(source.rootFrameId)) {
@@ -1432,11 +1478,11 @@ export class BrowserConsoles {
       return
     }
     this.invalidate(source)
-    this.touch(this.storeOf(source.projectId))
+    this.touch(this.storeFor(source))
   }
 
   private forgetContext(source: Source, contextId: number): void {
-    const store = this.stores.get(source.projectId)
+    const store = this.stores.get(keyOf(source))
     for (const [id, handle] of this.handles) {
       if (handle.sourceId !== source.id || handle.contextId !== contextId) continue
       this.handles.delete(id)
@@ -1457,12 +1503,12 @@ export class BrowserConsoles {
     this.invalidate(source)
     const paused = !source.contents.isGone() && source.contents.isInspectorOpen()
     source.state = paused ? 'paused' : 'unavailable'
-    this.touch(this.storeOf(source.projectId))
+    this.touch(this.storeFor(source))
   }
 
   private navigated(source: Source, url: string): void {
     if (source.released) return
-    this.append(this.storeOf(source.projectId), {
+    this.append(this.storeFor(source), {
       kind: 'navigation',
       level: 'info',
       at: this.now(),
@@ -1476,7 +1522,7 @@ export class BrowserConsoles {
 
   private crashed(source: Source, reason: string): void {
     if (source.released) return
-    const store = this.storeOf(source.projectId)
+    const store = this.storeFor(source)
     this.append(store, {
       kind: 'crash',
       level: 'error',
@@ -1494,11 +1540,11 @@ export class BrowserConsoles {
   private invalidate(source: Source): void {
     source.generation += 1
     source.groups.clear()
-    const store = this.stores.get(source.projectId)
+    const store = this.stores.get(keyOf(source))
     for (const [id, handle] of this.handles) {
       if (handle.sourceId !== source.id) continue
       this.handles.delete(id)
-      if (handle.projectId === store?.projectId) store.handleCount -= 1
+      if (store !== undefined && sameUnit(handle, store)) store.handleCount -= 1
     }
     for (const finish of [...source.pending.values()]) finish({ kind: 'interrupted' })
   }
@@ -1620,10 +1666,10 @@ export class BrowserConsoles {
     source.inflight.clear()
   }
 
-  private outstanding(projectId: string): number {
+  private outstanding(projectId: string, tab: string | null): number {
     let total = 0
     for (const source of this.sources.values()) {
-      if (source.projectId === projectId) total += source.inflight.size
+      if (sameUnit(source, { projectId, tab })) total += source.inflight.size
     }
     return total
   }
@@ -1645,7 +1691,7 @@ export class BrowserConsoles {
     if (
       settlement.kind === 'cleared' ||
       this.closed ||
-      this.stores.get(store.projectId) !== store ||
+      this.stores.get(keyOf(store)) !== store ||
       store.epoch !== launched.epoch
     ) {
       this.releaseGroup(source, launched)
@@ -1845,6 +1891,7 @@ export class BrowserConsoles {
     this.handles.set(id, {
       id,
       projectId: store.projectId,
+      tab: store.tab,
       sourceId: source.id,
       generation: source.generation,
       epoch: store.epoch,
@@ -1970,11 +2017,17 @@ export class BrowserConsoles {
     }
   }
 
-  private storeOf(projectId: string): Store {
-    const existing = this.stores.get(projectId)
+  private storeFor(source: Source): Store {
+    return this.storeOf(source.projectId, source.tab)
+  }
+
+  private storeOf(projectId: string, tab: string | null): Store {
+    const key = unitKey(projectId, tab)
+    const existing = this.stores.get(key)
     if (existing !== undefined) return existing
     const store: Store = {
       projectId,
+      tab,
       byId: new Map(),
       epoch: this.nextEpoch(),
       entries: [],
@@ -1989,16 +2042,16 @@ export class BrowserConsoles {
       windowCount: 0,
       clearedAt: 0,
     }
-    this.stores.set(projectId, store)
+    this.stores.set(key, store)
     return store
   }
 
-  private preferred(projectId: string): Source | undefined {
+  private preferred(projectId: string, tab: string | null): Source | undefined {
     const owner = this.deps.preferredOwner(projectId)
     let chosen: Source | undefined
     let newest: Source | undefined
     for (const source of this.sources.values()) {
-      if (source.projectId !== projectId || source.contents.isGone()) continue
+      if (!sameUnit(source, { projectId, tab }) || source.contents.isGone()) continue
       if (newest === undefined || source.order > newest.order) newest = source
       if (owner === null || source.owner !== owner) continue
       if (chosen === undefined || source.order > chosen.order) chosen = source
@@ -2018,9 +2071,9 @@ export class BrowserConsoles {
     return url === '' ? null : cut(url, CONSOLE_URL_MAX)
   }
 
-  private sourcesOf(projectId: string): ConsoleSource[] {
+  private sourcesOf(projectId: string, tab: string | null): ConsoleSource[] {
     return [...this.sources.values()]
-      .filter((source) => source.projectId === projectId)
+      .filter((source) => sameUnit(source, { projectId, tab }))
       .sort((left, right) => left.order - right.order)
       .slice(-CONSOLE_SOURCES_MAX)
       .map((source) => ({
@@ -2044,13 +2097,14 @@ export class BrowserConsoles {
   }
 
   private deliver(store: Store): void {
-    if (this.closed || this.stores.get(store.projectId) !== store) return
+    if (this.closed || this.stores.get(keyOf(store)) !== store) return
     const entries = store.outbox
     store.outbox = []
     for (let start = 0; start < entries.length; start += CONSOLE_PUSH_ENTRIES_MAX) {
       this.emit({
         kind: 'entries',
         projectId: store.projectId,
+        tab: store.tab,
         epoch: store.epoch,
         entries: entries.slice(start, start + CONSOLE_PUSH_ENTRIES_MAX),
         dropped: store.dropped,
@@ -2061,7 +2115,8 @@ export class BrowserConsoles {
     this.emit({
       kind: 'state',
       projectId: store.projectId,
-      sources: this.sourcesOf(store.projectId),
+      tab: store.tab,
+      sources: this.sourcesOf(store.projectId, store.tab),
       dropped: store.dropped,
     })
   }

@@ -1,4 +1,4 @@
-import { memo, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import type { RefObject, SubmitEvent, KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
@@ -46,6 +46,7 @@ export const BrowserToolbar = memo(function BrowserToolbar(props: {
   readonly onNeighbor?: (direction: -1 | 1) => void
   readonly onShowBrowser?: () => void
   readonly onToggleConsole?: () => void
+  readonly focusAddress?: boolean
   readonly onPasswordButtonHost?: (node: HTMLSpanElement | null) => void
 }): React.JSX.Element {
   const { browserId, state, favorites, settings, notice, native, onState, onFavorites, onNotice } =
@@ -157,6 +158,14 @@ export const BrowserToolbar = memo(function BrowserToolbar(props: {
   const url = state?.url ?? null
   const loadError = props.showLoadError === false ? null : (state?.error ?? null)
   const ready = browserId !== null && state !== null
+  const addressInput = useRef<HTMLInputElement>(null)
+  const addressFocused = useRef(false)
+
+  useEffect(() => {
+    if (props.focusAddress !== true || !ready || addressFocused.current) return
+    addressFocused.current = true
+    addressInput.current?.focus()
+  }, [props.focusAddress, ready])
 
   return (
     <>
@@ -212,6 +221,7 @@ export const BrowserToolbar = memo(function BrowserToolbar(props: {
         </button>
         <form className="browser-address" onSubmit={navigate}>
           <input
+            ref={addressInput}
             className="browser-address-input"
             type="text"
             inputMode="url"

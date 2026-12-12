@@ -1,4 +1,5 @@
 import type { DriveShellApi } from './drive-ipc.js'
+import type * as PassageTypes from '@chorus/event-store'
 import { HostCapabilities } from './host-capabilities.js'
 import {
   ActorSchema,
@@ -9,7 +10,7 @@ import {
 import { z } from 'zod'
 import { TaskBundleShape } from './task-progress.js'
 import { NOTE_SIZE, ProjectLayoutSlice, WorkspaceSnapshot } from './workspace-layout.js'
-import type { WorkbenchShellApi } from './workbench-ipc.js'
+import { TERMINAL_ENV_CWDS_MAX, type WorkbenchShellApi } from './workbench-ipc.js'
 import type { DetachedWindowApi } from './detached-window-ipc.js'
 import type { BrowserApi } from './browser-ipc.js'
 import type { ConsoleApi } from './console-ipc.js'
@@ -17,6 +18,19 @@ import type { RunApi } from './run-ipc.js'
 import type { ReposApi } from './repos-ipc.js'
 import type { GitApi } from './git-ipc.js'
 import type { TrafficApi } from './traffic-ipc.js'
+
+export const PASSAGE_MAX_LENGTH = 20_000 satisfies typeof PassageTypes.PASSAGE_MAX_LENGTH
+export const PASSAGES_PER_MESSAGE = 10 satisfies typeof PassageTypes.PASSAGES_PER_MESSAGE
+export const PASSAGES_MESSAGE_BUDGET = 40_000 satisfies typeof PassageTypes.PASSAGES_MESSAGE_BUDGET
+export type PassageHead = PassageTypes.PassageHead
+const PassageHeadShape = z.object({
+  passageId: z.string(),
+  sourceTitle: z.string(),
+  sourceProjectId: z.string(),
+  verified: z.boolean(),
+  length: z.number().int().positive(),
+  createdAt: z.number().int(),
+}) satisfies z.ZodType<PassageHead>
 
 /**
  * The single source of truth for the IPC surface.
@@ -575,6 +589,7 @@ export type LiveStateWire = z.infer<typeof LiveStateShape>
 export const TranscriptAssignmentShape = z.object({
   linked: z.boolean(),
   boundTaskId: z.string().nullable(),
+  parent: z.object({ conversationId: z.string(), title: z.string().nullable() }).optional(),
 })
 
 export type TranscriptAssignment = z.infer<typeof TranscriptAssignmentShape>
@@ -635,6 +650,7 @@ export const ListedProject = z.object({
   name: z.string(),
   host: z.string(),
   root: z.string(),
+  folder: z.string().min(1).optional(),
   lastOpenedAt: z.number(),
   /** How many of this project's conversations are open right now. */
   openConversations: z.number().int().min(0),
@@ -832,9 +848,60 @@ export const IPC_CONTRACT = {
        */
       intent: z.enum(['go', 'collaborate']).optional(),
       mode: z.enum(['auto', 'ask', 'guide', 'discussion', 'work']).optional(),
+      passageIds: z.array(z.string().min(1)).max(PASSAGES_PER_MESSAGE).optional(),
     }),
     /** Which agents the mention router picked, so the UI can show it. */
-    response: z.object({ targets: z.array(AgentIdSchema) }),
+    response: z.object({ targets: z.array(AgentIdSchema), stale: z.literal(true).optional() }),
+  },
+  'conversation:passPassage': {
+    request: z
+      .object({
+        passId: z.uuid(),
+        sourceConversationId: z.string().min(1),
+        sourceEventIds: z.array(z.string().min(1).max(128)).min(1).max(20),
+        text: z.string().trim().min(1).max(PASSAGE_MAX_LENGTH),
+        wholeReply: z.boolean(),
+        conversationId: z.string().min(1),
+      })
+      .strict(),
+    response: z.object({ projectId: z.string(), title: z.string(), open: z.boolean() }),
+  },
+  'conversation:passages': {
+    request: z.object({ conversationId: z.string().min(1) }).strict(),
+    response: z.object({ passages: z.array(PassageHeadShape) }),
+  },
+  'conversation:dismissPassage': {
+    request: z.object({ conversationId: z.string().min(1), passageId: z.string().min(1) }).strict(),
+    response: z.object({ ok: z.boolean() }),
+  },
+  'conversation:find': {
+    request: z
+      .object({
+        query: z.string().trim().max(200),
+        page: z
+          .number()
+          .int()
+          .nonnegative()
+          .max(Number.MAX_SAFE_INTEGER / 20),
+        excludeConversationId: z.string().min(1).optional(),
+      })
+      .strict(),
+    response: z.object({
+      conversations: z.array(
+        z.object({
+          conversationId: z.string(),
+          projectId: z.string(),
+          title: z.string(),
+          updatedAt: z.number().int(),
+          open: z.boolean(),
+        })
+      ),
+      more: z.boolean(),
+    }),
+  },
+  'conversation:revealPassage': {
+    request: z.object({ projectId: z.string().min(1), conversationId: z.string().min(1) }).strict(),
+    response: z.object({ open: z.boolean() }),
   },
   'conversation:interrupt': {
     request: z.object({ conversationId: z.string() }),
@@ -1398,12 +1465,12 @@ export const IPC_CONTRACT = {
     response: z.object({ ok: z.literal(true) }),
   },
 
-  'workbench:terminalEnvFor': {
+  'workbench:terminalEnvAt': {
     request: z.object({
       place: z.object({ host: z.string(), root: z.string() }),
-      ensure: z.boolean().optional(),
+      cwds: z.array(z.string().nullable()).max(TERMINAL_ENV_CWDS_MAX),
     }),
-    response: z.object({ name: z.string(), value: z.string() }).nullable(),
+    response: z.array(z.array(z.object({ name: z.string(), value: z.string() }))),
   },
 
   'project:rename': {
@@ -2425,6 +2492,10 @@ export type AttentionEvent =
   | z.infer<typeof QuestionAttention>
   | z.infer<typeof IdleAttention>
 
+export const CONVERSATION_PASSAGES_PUSH_CHANNEL = 'conversation:passagesChanged'
+export const PassagesChanged = z.object({ conversationId: z.string() }).strict()
+export type PassagesChanged = z.infer<typeof PassagesChanged>
+
 export const CONVERSATION_NOTE_PUSH_CHANNEL = 'conversation:note'
 
 export const ConversationNotePush = z
@@ -2600,6 +2671,22 @@ export interface ChorusApi
   readonly sendMessage: (
     request: IpcRequest<'conversation:send'>
   ) => Promise<IpcResponse<'conversation:send'>>
+  readonly passPassage: (
+    request: IpcRequest<'conversation:passPassage'>
+  ) => Promise<IpcResponse<'conversation:passPassage'>>
+  readonly readPassages: (
+    request: IpcRequest<'conversation:passages'>
+  ) => Promise<IpcResponse<'conversation:passages'>>
+  readonly dismissPassage: (
+    request: IpcRequest<'conversation:dismissPassage'>
+  ) => Promise<IpcResponse<'conversation:dismissPassage'>>
+  readonly findConversations: (
+    request: IpcRequest<'conversation:find'>
+  ) => Promise<IpcResponse<'conversation:find'>>
+  readonly revealPassage: (
+    request: IpcRequest<'conversation:revealPassage'>
+  ) => Promise<IpcResponse<'conversation:revealPassage'>>
+  readonly onPassagesChanged: (listener: (push: PassagesChanged) => void) => () => void
   readonly interrupt: (request: IpcRequest<'conversation:interrupt'>) => Promise<{ ok: true }>
   readonly closeProject: (request: IpcRequest<'project:close'>) => Promise<{ ok: true }>
   readonly reopenProject: (

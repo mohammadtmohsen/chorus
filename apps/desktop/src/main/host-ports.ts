@@ -16,7 +16,6 @@ export type SecretId =
 
 export interface EditorPort {
   hasSurface(place: WorkbenchPlace): boolean
-  refreshTerminalEnv(): void
   reopenProject(place: WorkbenchPlace): void
   askDiff(
     projectRoot: string,

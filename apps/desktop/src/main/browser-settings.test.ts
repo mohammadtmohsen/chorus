@@ -13,6 +13,7 @@ import {
   BROWSER_SETTINGS_WEB_TABS_MAX,
   BrowserSettingsStore,
   browserSettingsPath,
+  containsFolder,
   readBounded,
 } from './browser-settings.js'
 
@@ -147,6 +148,257 @@ describe('browser settings', () => {
       'not-eligible'
     )
     expect((await store.addFavorite('p1', page('file:///etc/passwd'))).failure).toBe('not-eligible')
+  })
+})
+
+describe('folder settings', () => {
+  const ONE = 'local\u0000/code/one'
+  const TWO = 'local\u0000/code/two'
+  const saved = { id: 'f1', url: 'https://saved.example.com/', title: 'Saved', icon: null }
+  const tab = { id: 'tab-1', url: 'https://tab.example.com/', title: 'Tab', icon: null }
+
+  function writeVersionOne(projects: unknown[]): void {
+    mkdirSync(join(profile, 'browser'), { recursive: true })
+    writeFileSync(
+      browserSettingsPath(profile),
+      JSON.stringify({ version: 1, projects, webTabs: [tab] }),
+      'utf8'
+    )
+  }
+
+  it('moves a project’s entry to its own folder once, keeping web tabs and favorite ids', async () => {
+    writeVersionOne([{ projectId: 'p1', lastUrl: 'https://last.example.com/', favorites: [saved] }])
+    const store = new BrowserSettingsStore(profile)
+    const moved = await store.folder({ folder: ONE, adopt: 'p1' })
+    expect(moved.settings).toEqual({ lastUrl: 'https://last.example.com/', favorites: [saved] })
+    expect(await store.project('p1')).toEqual(EMPTY)
+    expect(await store.flush()).toBeNull()
+    const written: unknown = JSON.parse(readFileSync(browserSettingsPath(profile), 'utf8'))
+    expect(written).toEqual({
+      version: 3,
+      projects: [],
+      folders: [{ key: ONE, lastUrl: 'https://last.example.com/', favorites: [saved] }],
+      webTabs: [tab],
+      tabs: [],
+    })
+    const reopened = new BrowserSettingsStore(profile)
+    expect((await reopened.folder({ folder: ONE, adopt: 'p1' })).settings.favorites).toEqual([
+      saved,
+    ])
+    expect(await reopened.webTab('tab-1')).toEqual({
+      status: 'ready',
+      page: { url: tab.url, title: tab.title, icon: null },
+    })
+  })
+
+  it('merges a project’s entry into its folder when a child view wrote there first', async () => {
+    const other = { id: 'f2', url: 'https://other.example.com/', title: 'Other', icon: null }
+    writeVersionOne([
+      { projectId: 'p1', lastUrl: 'https://one.example.com/', favorites: [saved, other] },
+      { projectId: 'p2', lastUrl: 'https://two.example.com/', favorites: [] },
+    ])
+    const store = new BrowserSettingsStore(profile)
+    expect(await store.setFolderLastUrl(ONE, 'https://folder.example.com/')).toBeNull()
+    await store.addFolderFavorite(ONE, page(saved.url))
+    const read = await store.folder({ folder: ONE, adopt: 'p1' })
+    expect(read.settings.lastUrl).toBe('https://folder.example.com/')
+    expect(read.settings.favorites.map((favorite) => favorite.url)).toEqual([saved.url, other.url])
+    expect(read.settings.favorites[1]?.id).toBe('f2')
+    expect(await store.project('p1')).toEqual(EMPTY)
+    expect(await store.folder({ folder: TWO, adopt: null })).toEqual(EMPTY)
+    expect((await store.project('p2')).settings.lastUrl).toBe('https://two.example.com/')
+  })
+
+  it('moves a relocated project’s folders, and copies one another project still shows', async () => {
+    const store = new BrowserSettingsStore(profile)
+    const old = 'local\u0000/old/tpa'
+    await store.setFolderLastUrl(old, 'https://root.example.com/')
+    await store.setFolderLastUrl(`${old}/web`, 'https://web.example.com/')
+    await store.setFolderLastUrl(`${old}/mobile`, 'https://mobile.example.com/')
+    await store.setFolderLastUrl('local\u0000/old/tpa-two', 'https://two.example.com/')
+    const moved = await store.relocate(
+      old,
+      'local\u0000/new/tpa',
+      (folder) => folder === `${old}/mobile`
+    )
+    expect(moved).toBeNull()
+    const url = async (folder: string): Promise<string | null> =>
+      (await store.folder({ folder, adopt: null })).settings.lastUrl
+    expect(await url('local\u0000/new/tpa')).toBe('https://root.example.com/')
+    expect(await url('local\u0000/new/tpa/web')).toBe('https://web.example.com/')
+    expect(await url('local\u0000/new/tpa/mobile')).toBe('https://mobile.example.com/')
+    expect(await url(old)).toBeNull()
+    expect(await url(`${old}/web`)).toBeNull()
+    expect(await url(`${old}/mobile`)).toBe('https://mobile.example.com/')
+    expect(await url('local\u0000/old/tpa-two')).toBe('https://two.example.com/')
+  })
+
+  it('gives a project’s first tab its old address once, then keeps each tab’s own', async () => {
+    const store = new BrowserSettingsStore(profile)
+    await store.setFolderLastUrl(ONE, 'https://old.example.com/')
+    expect((await store.projectTab({ projectId: 'p1', tab: 'a', folder: ONE })).url).toBe(
+      'https://old.example.com/'
+    )
+    expect((await store.projectTab({ projectId: 'p1', tab: 'b', folder: ONE })).url).toBeNull()
+    await store.setProjectTabUrl('p1', 'b', 'https://b.example.com/')
+    await store.flush()
+    const reopened = new BrowserSettingsStore(profile)
+    const tab = async (id: string) =>
+      (await reopened.projectTab({ projectId: 'p1', tab: id, folder: ONE })).url
+    expect(await tab('a')).toBe('https://old.example.com/')
+    expect(await tab('b')).toBe('https://b.example.com/')
+    expect((await reopened.folder({ folder: ONE, adopt: null })).settings.lastUrl).toBeNull()
+    await reopened.removeProjectTab('p1', 'b')
+    expect(await tab('b')).toBeNull()
+    await reopened.prune(new Set(), new Set())
+    expect(await tab('a')).toBeNull()
+  })
+
+  it('gathers the favorites of folders inside a project once, but not another project’s', async () => {
+    const store = new BrowserSettingsStore(profile)
+    const own = 'local\u0000/code/tpa'
+    const web = 'local\u0000/code/tpa/web'
+    const mobile = 'local\u0000/code/tpa/mobile'
+    await store.addFolderFavorite(own, page('https://own.example.com/'))
+    await store.addFolderFavorite(web, page('https://web.example.com/'))
+    await store.addFolderFavorite(web, page('https://own.example.com/'))
+    await store.addFolderFavorite(mobile, page('https://mobile.example.com/'))
+    const urls = async (folder: string, gather?: readonly string[]) =>
+      (
+        await store.folder({ folder, adopt: null, ...(gather === undefined ? {} : { gather }) })
+      ).settings.favorites.map((favorite) => favorite.url)
+    expect(await urls(own, [mobile])).toEqual([
+      'https://own.example.com/',
+      'https://web.example.com/',
+    ])
+    expect(await urls(web)).toEqual([])
+    expect(await urls(mobile)).toEqual(['https://mobile.example.com/'])
+    const gathered = (await store.folder({ folder: own, adopt: null })).settings.favorites
+    const moved = gathered.find((favorite) => favorite.url === 'https://web.example.com/')
+    await store.removeFolderFavorite(own, moved?.id ?? '')
+    expect(await urls(own, [mobile])).toEqual(['https://own.example.com/'])
+  })
+
+  it('leaves both entries alone when their favorites would not fit together', async () => {
+    const many = Array.from({ length: BROWSER_FAVORITES_MAX }, (_, index) => ({
+      id: `old-${String(index)}`,
+      url: `https://old.example.com/${String(index)}`,
+      title: 'Old',
+      icon: null,
+    }))
+    writeVersionOne([{ projectId: 'p1', lastUrl: null, favorites: many }])
+    const store = new BrowserSettingsStore(profile)
+    await store.addFolderFavorite(ONE, page('https://new.example.com/'))
+    const read = await store.folder({ folder: ONE, adopt: 'p1' })
+    expect(read.settings.favorites.map((favorite) => favorite.url)).toEqual([
+      'https://new.example.com/',
+    ])
+    expect((await store.project('p1')).settings.favorites).toHaveLength(BROWSER_FAVORITES_MAX)
+    const target = 'local\u0000/new/one'
+    for (const favorite of many) await store.addFolderFavorite(target, page(favorite.url + 'x'))
+    expect(await store.relocate(ONE, target, () => false)).toBe('limit')
+    expect((await store.folder({ folder: ONE, adopt: null })).settings.favorites).toHaveLength(1)
+  })
+
+  it('treats a backslash as part of a name in a POSIX folder', () => {
+    expect(containsFolder('local\u0000/code/tpa', 'local\u0000/code/tpa\\archive')).toBe(false)
+    expect(containsFolder('local\u0000/code/tpa', 'local\u0000/code/tpa/archive')).toBe(true)
+    expect(containsFolder('local\u0000c:\\code\\tpa', 'local\u0000c:\\code\\tpa\\web')).toBe(true)
+  })
+
+  it('gives every project that shows a folder the same favorites and address', async () => {
+    const store = new BrowserSettingsStore(profile)
+    const added = await store.addFolderFavorite(ONE, page('https://shared.example.com/'))
+    expect(added.failure).toBeNull()
+    expect(await store.setFolderLastUrl(ONE, 'https://shared.example.com/next')).toBeNull()
+    await store.flush()
+    const reopened = new BrowserSettingsStore(profile)
+    const read = await reopened.folder({ folder: ONE, adopt: null })
+    expect(read.settings.lastUrl).toBe('https://shared.example.com/next')
+    expect(read.settings.favorites.map((favorite) => favorite.url)).toEqual([
+      'https://shared.example.com/',
+    ])
+    const favoriteId = read.settings.favorites[0]?.id ?? ''
+    expect(await reopened.folderFavorite(ONE, favoriteId)).toMatchObject({
+      url: 'https://shared.example.com/',
+    })
+    expect((await reopened.removeFolderFavorite(ONE, favoriteId)).favorites).toEqual([])
+    expect(await reopened.folder({ folder: TWO, adopt: null })).toEqual(EMPTY)
+  })
+
+  it('prunes only folders no project contains, and none without every project’s folder', async () => {
+    const store = new BrowserSettingsStore(profile)
+    const folders = [
+      'local\u0000/a',
+      'local\u0000/a/child',
+      'local\u0000/a/.claude/worktrees/x',
+      'local\u0000/abc',
+      'local\u0000/b/x',
+    ]
+    for (const folder of folders) {
+      await store.addFolderFavorite(folder, page('https://example.com/'))
+    }
+    expect(await store.prune(new Set(), new Set(), null)).toBeNull()
+    for (const folder of folders) {
+      expect((await store.folder({ folder, adopt: null })).settings.favorites).toHaveLength(1)
+    }
+    expect(await store.prune(new Set(), new Set(), ['local\u0000/a'])).toBeNull()
+    const reopened = new BrowserSettingsStore(profile)
+    const kept = []
+    for (const folder of folders) {
+      const read = await reopened.folder({ folder, adopt: null })
+      if (read.settings.favorites.length > 0) kept.push(folder)
+    }
+    expect(kept).toEqual([
+      'local\u0000/a',
+      'local\u0000/a/child',
+      'local\u0000/a/.claude/worktrees/x',
+    ])
+  })
+
+  it('lets favorites saved above the new budget shrink one at a time', async () => {
+    const prefix = 'data:image/png;base64,'
+    const icon = prefix + 'A'.repeat(BROWSER_ICON_MAX - prefix.length)
+    const favorites = Array.from({ length: 340 }, (_, index) => ({
+      id: `favorite-${String(index)}`,
+      ...page(`https://example.com/${String(index)}`),
+      icon,
+    }))
+    const projects = Array.from(
+      { length: Math.ceil(favorites.length / BROWSER_FAVORITES_MAX) },
+      (_, index) => ({
+        projectId: `project-${String(index)}`,
+        lastUrl: null,
+        favorites: favorites.slice(
+          index * BROWSER_FAVORITES_MAX,
+          (index + 1) * BROWSER_FAVORITES_MAX
+        ),
+      })
+    )
+    const bytes = Buffer.from(JSON.stringify({ version: 1, projects }))
+    expect(bytes.length).toBeGreaterThan(BROWSER_SETTINGS_FAVORITES_BUDGET)
+    expect(bytes.length).toBeLessThan(BROWSER_SETTINGS_MAX_BYTES)
+    mkdirSync(join(profile, 'browser'), { recursive: true })
+    writeFileSync(browserSettingsPath(profile), bytes)
+    const store = new BrowserSettingsStore(profile)
+    expect((await store.removeFavorite('project-0', 'favorite-0')).failure).toBeNull()
+    expect((await store.addFavorite('project-7', page('https://new.example.com/'))).failure).toBe(
+      'limit'
+    )
+  })
+
+  it('reads folders in a version 1 file as corrupt and keeps the file', async () => {
+    const text = JSON.stringify({
+      version: 1,
+      projects: [],
+      folders: [{ key: ONE, lastUrl: null, favorites: [] }],
+    })
+    mkdirSync(join(profile, 'browser'), { recursive: true })
+    writeFileSync(browserSettingsPath(profile), text, 'utf8')
+    const store = new BrowserSettingsStore(profile)
+    expect(await store.status()).toBe('corrupt')
+    await store.flush()
+    expect(readFileSync(browserSettingsPath(profile), 'utf8')).toBe(text)
   })
 })
 

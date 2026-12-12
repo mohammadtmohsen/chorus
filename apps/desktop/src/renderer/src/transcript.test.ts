@@ -1590,3 +1590,19 @@ describe('progress ticks logged before the adapter stopped writing them', () => 
     expect(full.busy).toBe(true)
   })
 })
+
+it('keeps a forwarded conversation’s parent when hydrating the transcript', () => {
+  const assignment = {
+    linked: true,
+    boundTaskId: null,
+    parent: { conversationId: 'origin', title: 'Release' },
+  }
+  const view = applyTranscriptState(EMPTY_VIEW, {
+    approvals: [],
+    questions: [],
+    working: [],
+    usageByActor: {},
+    assignment,
+  })
+  expect(view.assignment.parent).toEqual(assignment.parent)
+})

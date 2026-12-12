@@ -1,10 +1,20 @@
 /** @vitest-environment jsdom */
-import { cleanup, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import type { ComponentProps } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { Session, SessionCarry, SessionInfo } from './Session.js'
+import {
+  passTo,
+  selectedMessageIds,
+  type Session,
+  type SessionCarry,
+  type SessionInfo,
+} from './Session.js'
 import { SessionHost, type SessionHostProps } from './SessionHost.js'
 import { EMPTY_VIEW } from './transcript.js'
+import { PassageActions } from './PassageActions.js'
+import { PassageTargetDialog } from './PassageTargetDialog.js'
+
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }))
 
 type SessionProps = ComponentProps<typeof Session>
 
@@ -13,7 +23,8 @@ const { renders, focusPane } = vi.hoisted(() => ({
   focusPane: vi.fn(),
 }))
 
-vi.mock('./Session.js', () => ({
+vi.mock('./Session.js', async (original) => ({
+  ...(await original<Record<string, unknown>>()),
   Session: (props: SessionProps) => {
     renders.push(props)
     return null
@@ -155,5 +166,149 @@ describe('SessionHost', () => {
     const objective = (startIn.mock.calls.at(-1)?.[1] as { objective: string }).objective
     expect(objective).toBe('a'.repeat(1_999))
     expect(objective.length).toBeLessThanOrEqual(2_000)
+  })
+})
+
+describe('passing a finding', () => {
+  const conversation = { conversationId: 'source', title: 'Research', projectId: 'research' }
+  const directory = {
+    chats: [conversation, { conversationId: 'target', title: 'Release', projectId: 'mobile' }],
+    projects: [{ id: 'mobile', name: 'Mobile' }],
+  }
+
+  it('collects each selected message once in source-event order, even when replies finish out of order', () => {
+    const content = document.createElement('div')
+    content.innerHTML = ['first', 'middle', 'last']
+      .map(
+        (id) =>
+          `<p class="entry" data-kind="message" data-status="complete" data-actor="claude" data-event-id="${id}">${id}</p>`
+      )
+      .join('')
+    const range = document.createRange()
+    range.selectNodeContents(content)
+    expect(selectedMessageIds(content, range)).toEqual(['first', 'middle', 'last'])
+    const entries = content.querySelectorAll<HTMLElement>('.entry')
+    entries.item(0).dataset['eventSeq'] = '5'
+    entries.item(1).dataset['eventSeq'] = '3'
+    entries.item(2).dataset['eventSeq'] = '4'
+    expect(selectedMessageIds(content, range)).toEqual(['middle', 'last', 'first'])
+  })
+
+  it('shows Back only with an origin and offers actions only when enabled', () => {
+    const choose = vi.fn()
+    const { rerender, queryByRole, getByRole } = render(
+      <PassageActions className="quote-offer-action" onPass={undefined} parent={undefined} />
+    )
+    expect(queryByRole('button')).toBeNull()
+    rerender(<PassageActions className="quote-offer-action" onPass={choose} parent={undefined} />)
+    expect(queryByRole('button', { name: /backTo/ })).toBeNull()
+    fireEvent.click(getByRole('button', { name: 'conversation.sendTo' }))
+    expect(choose).toHaveBeenLastCalledWith()
+    rerender(
+      <PassageActions
+        className="quote-offer-action"
+        onPass={choose}
+        parent={{ conversationId: 'parent', title: null }}
+      />
+    )
+    fireEvent.click(getByRole('button', { name: 'conversation.backToOrigin' }))
+    expect(choose).toHaveBeenLastCalledWith('parent')
+  })
+
+  it('reveals an open destination and reports a saved passage if it is closed or closes', async () => {
+    const pass = vi.fn().mockResolvedValue({ projectId: 'mobile', title: 'Release', open: true })
+    const reveal = vi.fn().mockResolvedValue({ open: true })
+    vi.stubGlobal('chorus', { passPassage: pass, revealPassage: reveal })
+    try {
+      const passage = { sourceEventIds: ['one'], text: 'The fix is ready.', wholeReply: false }
+      expect(await passTo('source', 'dest', passage)).toBeNull()
+      expect(pass).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ...passage,
+          sourceConversationId: 'source',
+          conversationId: 'dest',
+          passId: expect.stringMatching(/^[\da-f-]{36}$/i),
+        })
+      )
+      expect(reveal).toHaveBeenLastCalledWith({ projectId: 'mobile', conversationId: 'dest' })
+      reveal.mockResolvedValueOnce({ open: false })
+      expect(await passTo('source', 'dest', passage)).toBe('Release')
+      pass.mockResolvedValueOnce({ projectId: 'mobile', title: 'Release', open: false })
+      expect(await passTo('source', 'dest', passage)).toBe('Release')
+      expect(reveal).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('lists only this project’s chats, local first, debounces the archive, and lets the keyboard choose or cancel', async () => {
+    vi.useFakeTimers()
+    const find = vi.fn().mockResolvedValue({
+      conversations: [
+        {
+          conversationId: 'archive',
+          projectId: 'mobile',
+          title: 'Release notes',
+          open: false,
+          updatedAt: 1,
+        },
+      ],
+      more: true,
+    })
+    vi.stubGlobal('chorus', {
+      findConversations: find,
+      setWorkbenchVisible: () => Promise.resolve({ stills: [] }),
+    })
+    const pick = vi.fn()
+    const close = vi.fn()
+    try {
+      const { getByRole, getAllByRole, queryByRole } = render(
+        <PassageTargetDialog
+          sourceId="source"
+          projectId="mobile"
+          directory={{
+            ...directory,
+            chats: [
+              ...directory.chats,
+              { conversationId: 'elsewhere', title: 'Release plan', projectId: 'chorus' },
+            ],
+          }}
+          onChoose={pick}
+          onClose={close}
+        />
+      )
+      const input = getByRole('combobox')
+      expect(getAllByRole('option')).toHaveLength(1)
+      expect(queryByRole('option', { name: 'Research' })).toBeNull()
+      fireEvent.change(input, { target: { value: 'rel' } })
+      await act(() => vi.advanceTimersByTimeAsync(199))
+      expect(find).not.toHaveBeenCalled()
+      await act(() => vi.advanceTimersByTimeAsync(1))
+      expect(find).toHaveBeenLastCalledWith({
+        query: 'rel',
+        page: 0,
+        excludeConversationId: 'source',
+      })
+      expect(getAllByRole('option').map((row) => row.textContent)).toEqual([
+        'Release',
+        'Release notes',
+      ])
+      fireEvent.keyDown(input, { key: 'ArrowDown' })
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(pick).toHaveBeenCalledWith('archive')
+      fireEvent.click(getByRole('button', { name: 'conversation.morePassageTargets' }))
+      await act(() => vi.advanceTimersByTimeAsync(1))
+      expect(find).toHaveBeenLastCalledWith({
+        query: 'rel',
+        page: 1,
+        excludeConversationId: 'source',
+      })
+      fireEvent.keyDown(input, { key: 'Escape' })
+      expect(close).toHaveBeenCalledOnce()
+    } finally {
+      cleanup()
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
   })
 })

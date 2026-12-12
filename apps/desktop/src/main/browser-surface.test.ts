@@ -368,6 +368,96 @@ describe('browser attachment', () => {
     await expect(pending).rejects.toThrow('shutting down')
     await expect(surfaces.attach(fakeOwner(), 'project')).rejects.toThrow('shutting down')
   })
+
+  it('opens each tab at its own address and shares the project’s favorites across its tabs', async () => {
+    const folder = 'local\u0000/code/tpa'
+    const mobile = 'local\u0000/code/tpa/mobile'
+    const reads: unknown[] = []
+    const favorite = { id: 'f1', url: 'https://app.example.com/', title: '', icon: null }
+    const removeProjectTab = vi.fn(() => Promise.resolve(null))
+    const settings = {
+      project: () => Promise.reject(new Error('a project entry was read')),
+      folder: (place: unknown) => {
+        reads.push(place)
+        return Promise.resolve({ status: 'ready', settings: { lastUrl: null, favorites: [] } })
+      },
+      projectTab: (place: { readonly tab: string }) =>
+        Promise.resolve({ status: 'ready', url: `https://${place.tab}.example.com/` }),
+      removeProjectTab,
+      addFolderFavorite: (key: string) =>
+        Promise.resolve({ favorites: key === folder ? [favorite] : [], failure: null }),
+      flush: () => Promise.resolve(null),
+    } as unknown as BrowserSettingsStore
+    const pushes: BrowserPush[] = []
+    const surfaces = new BrowserSurfaces({
+      settings,
+      place: () => Promise.resolve({ folder, others: [mobile] }),
+      vault: { flush: () => Promise.resolve() } as unknown as BrowserVault,
+      preloadPath: 'browser.js',
+      devtoolsPreloadPath: 'devtools.js',
+      mainOwner: () => null,
+      downloads: { expect: () => undefined },
+      deliver: (_owner, push) => {
+        pushes.push(push)
+      },
+    })
+    const owner = fakeOwner()
+    const first = await surfaces.attach(owner, 'tpa', 'a')
+    const second = await surfaces.attach(owner, 'tpa', 'b')
+    expect(reads).toEqual([
+      { folder, adopt: 'tpa', gather: [mobile] },
+      { folder, adopt: 'tpa', gather: [mobile] },
+    ])
+    expect(first.state.url).toBe('https://a.example.com/')
+    expect(second.state.url).toBe('https://b.example.com/')
+    const added = await surfaces.addFavorite(owner, first.browserId)
+    expect(added).toEqual({ favorites: [favorite], failure: null })
+    expect(
+      pushes.flatMap((push) => (push.kind === 'favorites' ? [push.browserId] : [])).sort()
+    ).toEqual([first.browserId, second.browserId].sort())
+    await surfaces.closeTab('tpa', 'b')
+    expect(removeProjectTab).toHaveBeenCalledExactlyOnceWith('tpa', 'b')
+  })
+
+  it('answers the tab its project focused last, and none before one is shown', async () => {
+    const settings = {
+      folder: () =>
+        Promise.resolve({ status: 'ready', settings: { lastUrl: null, favorites: [] } }),
+      projectTab: () => Promise.resolve({ status: 'ready', url: null }),
+      flush: () => Promise.resolve(null),
+    } as unknown as BrowserSettingsStore
+    const surfaces = new BrowserSurfaces({
+      settings,
+      place: () => Promise.resolve({ folder: 'local\u0000/code/tpa' }),
+      vault: { flush: () => Promise.resolve() } as unknown as BrowserVault,
+      preloadPath: 'browser.js',
+      devtoolsPreloadPath: 'devtools.js',
+      mainOwner: () => null,
+      downloads: { expect: () => undefined },
+      deliver: () => undefined,
+    })
+    const owner = fakeOwner()
+    const a = await surfaces.attach(owner, 'tpa', 'a')
+    const b = await surfaces.attach(owner, 'tpa', 'b')
+    expect(surfaces.focusedTab('tpa')).toBeNull()
+    const show = (browserId: string, revision: number, active: boolean) =>
+      surfaces.geometry(owner, {
+        browserId,
+        revision,
+        rect: RECT,
+        bodyOrigin: { x: 0, y: 0 },
+        active,
+        fullyVisible: true,
+      })
+    await show(b.browserId, 1, true)
+    expect(surfaces.focusedTab('tpa')).toBe('b')
+    await show(b.browserId, 2, false)
+    await show(a.browserId, 1, true)
+    expect(surfaces.focusedTab('tpa')).toBe('a')
+    await show(a.browserId, 2, false)
+    expect(surfaces.focusedTab('tpa')).toBe('a')
+    expect(surfaces.focusedTab('other')).toBeNull()
+  })
 })
 
 describe('live browser placement while scrolling', () => {

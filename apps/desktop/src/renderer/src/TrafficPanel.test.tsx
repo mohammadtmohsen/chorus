@@ -10,8 +10,8 @@ import type {
   TrafficRequest,
   TrafficState,
 } from '../../shared/traffic-ipc.js'
-import { TrafficPanel, runStatusText, type TrafficRunHost } from './TrafficPanel.js'
-import { useProjectRun, useTrafficLive } from './workspace/hooks.js'
+import { TrafficPanel, runStatusText } from './TrafficPanel.js'
+import { useProjectRuns, useTrafficLive } from './workspace/hooks.js'
 import { useWorkspaceStore } from './workspace/store.js'
 
 /**
@@ -117,9 +117,10 @@ afterEach(() => {
 
 const draw = async (configure: Chorus['configureTraffic']): Promise<HTMLInputElement> => {
   Object.assign(installed, bridge(configure))
-  const { container } = render(<TrafficPanel projectId="p1" terminals={[]} />)
+  const { baseElement: container } = render(<TrafficPanel projectId="p1" terminals={[]} />)
   /* The attach promise seeds every draft, so nothing is typed before it lands. */
   await act(() => Promise.resolve())
+  await openCaptureSettings(container)
   const field = container.querySelector<HTMLInputElement>('[data-traffic-field="origin"] input')
   if (field === null) throw new Error('the origin field is not drawn')
   return field
@@ -176,8 +177,9 @@ describe('a Traffic change refused because another project holds its folder', ()
       installed,
       bridge(() => Promise.resolve({ state: refused, failure: 'owned-elsewhere' }))
     )
-    const { container } = render(<TrafficPanel projectId="p1" terminals={[]} />)
+    const { baseElement: container } = render(<TrafficPanel projectId="p1" terminals={[]} />)
     await act(() => Promise.resolve())
+    await openCaptureSettings(container)
     const port = container.querySelector<HTMLInputElement>('[data-traffic-field="port"] input')
     if (port === null) throw new Error('the port field is not drawn')
 
@@ -244,14 +246,102 @@ describe('a refused change to Forward to', () => {
       installed,
       bridge(() => Promise.resolve({ state: state(), failure: 'capturing' }))
     )
-    const { container } = render(<TrafficPanel projectId="p1" terminals={[]} />)
+    const { baseElement: container } = render(<TrafficPanel projectId="p1" terminals={[]} />)
     await act(() => Promise.resolve())
+    await openCaptureSettings(container)
     const port = container.querySelector<HTMLInputElement>('[data-traffic-field="port"] input')
     if (port === null) throw new Error('the port field is not drawn')
 
     await commit(port, '39999')
     expect(port.value).toBe('30100')
     expect(hintFor(port).dataset['refused']).toBe('true')
+  })
+})
+
+describe('one folder shown in two projects', () => {
+  it('follows the other project while untouched, and saves on leaving only what was edited', async () => {
+    const listeners: ((push: TrafficPush) => void)[] = []
+    const configure = vi.fn<Chorus['configureTraffic']>(() =>
+      Promise.resolve({ state: state({ origin: 'http://127.0.0.1:4000' }), failure: null })
+    )
+    Object.assign(installed, bridge(configure), {
+      onTraffic: (listener: (push: TrafficPush) => void) => {
+        listeners.push(listener)
+        return () => undefined
+      },
+    })
+    const { baseElement: container } = render(<TrafficPanel projectId="p1" terminals={[]} />)
+    await act(() => Promise.resolve())
+    await openCaptureSettings(container)
+    const field = container.querySelector<HTMLInputElement>('[data-traffic-field="origin"] input')
+    if (field === null) throw new Error('the origin field is not drawn')
+    const push = (origin: string): void => {
+      act(() => {
+        for (const listener of listeners) {
+          listener({
+            kind: 'state',
+            projectId: 'p1',
+            subscriptionId: 'sub-p1',
+            state: state({ origin }),
+          })
+        }
+      })
+    }
+
+    fireEvent.blur(field)
+    push(TYPED)
+    expect(field.value).toBe(TYPED)
+    fireEvent.blur(field)
+    expect(configure).not.toHaveBeenCalled()
+
+    fireEvent.change(field, { target: { value: 'http://127.0.0.1:4000' } })
+    push('http://127.0.0.1:5000')
+    expect(field.value).toBe('http://127.0.0.1:4000')
+    fireEvent.blur(field)
+    await act(() => Promise.resolve())
+    expect(configure).toHaveBeenCalledTimes(1)
+    expect(configure).toHaveBeenCalledWith({
+      projectId: 'p1',
+      config: { origin: 'http://127.0.0.1:4000' },
+    })
+  })
+})
+
+describe('a Traffic field saved while you keep typing', () => {
+  it('keeps what was typed after the save, and saves it once the earlier one answers', async () => {
+    let answer: (value: Awaited<ReturnType<Chorus['configureTraffic']>>) => void = () => undefined
+    const configure = vi.fn<Chorus['configureTraffic']>(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve
+        })
+    )
+    const field = await draw(configure)
+    fireEvent.change(field, { target: { value: 'http://127.0.0.1:4000' } })
+    fireEvent.keyDown(field, { key: 'Enter' })
+    fireEvent.change(field, { target: { value: 'http://127.0.0.1:5000' } })
+    await act(async () => {
+      answer({ state: state({ origin: 'http://127.0.0.1:4000' }), failure: null })
+      await Promise.resolve()
+    })
+    expect(field.value).toBe('http://127.0.0.1:5000')
+    fireEvent.blur(field)
+    expect(configure).toHaveBeenCalledTimes(2)
+    expect(configure).toHaveBeenLastCalledWith({
+      projectId: 'p1',
+      config: { origin: 'http://127.0.0.1:5000' },
+    })
+  })
+
+  it('lets a save that failed be tried again', async () => {
+    const configure = vi.fn<Chorus['configureTraffic']>(() => Promise.reject(new Error('down')))
+    const field = await draw(configure)
+    fireEvent.change(field, { target: { value: 'http://127.0.0.1:4000' } })
+    fireEvent.blur(field)
+    await act(() => Promise.resolve())
+    fireEvent.blur(field)
+    await act(() => Promise.resolve())
+    expect(configure).toHaveBeenCalledTimes(2)
   })
 })
 
@@ -282,10 +372,12 @@ describe('hiding a project path prefix', () => {
     )
     await act(() => Promise.resolve())
 
+    await openCaptureSettings(container)
     const field = getByLabelText('traffic.hiddenPathPrefix')
-    expect(field.closest('.traffic-setup')).not.toBeNull()
+    expect(field.closest('[role="dialog"]')).not.toBeNull()
     expect(field).toHaveProperty('value', '')
     fireEvent.change(field, { target: { value: '/n' } })
+    await closeSettings()
     const cell = container.querySelector('.traffic-url')
     expect(cell?.textContent).toBe('/1')
     if (cell === null) throw new Error('the endpoint cell is not drawn')
@@ -304,11 +396,14 @@ describe('hiding a project path prefix', () => {
 
     rerender(<TrafficPanel projectId="p2" terminals={[]} />)
     await act(() => Promise.resolve())
+    await openCaptureSettings(container)
     expect(getByLabelText('traffic.hiddenPathPrefix')).toHaveProperty('value', '')
+    await closeSettings()
     expect(container.querySelector('.traffic-url')?.textContent).toBe('/n/2')
 
     rerender(<TrafficPanel projectId="p1" terminals={[]} />)
     await act(() => Promise.resolve())
+    await openCaptureSettings(container)
     const restored = getByLabelText('traffic.hiddenPathPrefix')
     expect(restored).toHaveProperty('value', '/n')
     expect(container.querySelector('.traffic-url')?.textContent).toBe('/1')
@@ -349,6 +444,16 @@ describe('picking a call', () => {
       })
     }
   }
+
+  it('keeps terminal output out of the API list and its search', async () => {
+    installWithPushes({ p1: [httpRow(1), { source: 'logcat', seq: 2, line: 'device online' }] })
+    const { container, getByLabelText } = render(<TrafficPanel projectId="p1" terminals={[]} />)
+    await act(() => Promise.resolve())
+    expect(container.querySelectorAll('.traffic-row')).toHaveLength(1)
+    expect(container.querySelector('.traffic-row')?.getAttribute('data-source')).toBe('http')
+    fireEvent.change(getByLabelText('traffic.search'), { target: { value: 'device online' } })
+    expect(container.textContent).toContain('traffic.noMatches')
+  })
 
   it('selects nothing until a call is picked, and a newer call leaves the pick alone', async () => {
     const emit = installWithPushes({ p1: [httpRow(1), httpRow(2)] })
@@ -554,7 +659,8 @@ const drawRun = async (
   over: Partial<TrafficState> = READY,
   detected: DetectedScriptsShape = DETECTED,
   replaced: Partial<Chorus> = {},
-  runHost?: TrafficRunHost
+  runHost?: HTMLElement | null,
+  repo?: string
 ) => {
   const calls = {
     startRun: vi.fn<Chorus['startRun']>(() => Promise.resolve(IDLE_RUN)),
@@ -594,13 +700,14 @@ const drawRun = async (
   const view = render(
     <TrafficPanel
       projectId="p1"
+      repo={repo}
       terminals={[]}
       run={run}
       {...(runHost === undefined ? {} : { runHost })}
     />
   )
   await act(() => Promise.resolve())
-  return { ...view, calls }
+  return { ...view, container: view.baseElement, calls }
 }
 
 const settle = async (): Promise<void> => {
@@ -618,6 +725,19 @@ const press = async (button: HTMLElement | null): Promise<void> => {
   if (button === null) throw new Error('the control is not drawn')
   fireEvent.click(button)
   await act(() => Promise.resolve())
+}
+
+const openCaptureSettings = async (container: HTMLElement): Promise<void> => {
+  await press(control(container, 'edit'))
+}
+
+const openCommandSettings = async (container: HTMLElement): Promise<void> => {
+  await openCaptureSettings(container)
+  await press(document.querySelector('[data-settings-tab="command"]'))
+}
+
+const closeSettings = async (): Promise<void> => {
+  await press(document.querySelector('.repository-settings-head button'))
 }
 
 const labelOf = (button: HTMLElement | null): string | null | undefined =>
@@ -647,9 +767,29 @@ const lastSaved = (calls: { configureRun: { mock: { calls: unknown[][] } } }): u
 describe('Run in Traffic', () => {
   it('keeps Start and Stop, and says why, where Run is not available', async () => {
     const { container } = await drawRun(runState({ available: false, commands: null }))
+    await openCaptureSettings(container)
     expect(container.querySelector('.run-controls')).toBeNull()
     expect(container.querySelector('.run-unavailable')?.textContent).toBe('run.unavailable')
-    expect(container.querySelector('.traffic-head .traffic-action[aria-pressed]')).not.toBeNull()
+    expect(
+      container.querySelector('.repository-settings-dialog .traffic-action[aria-pressed]')
+    ).not.toBeNull()
+  })
+
+  it('still offers Stop for a run going on in a repository it can no longer start', async () => {
+    const live = runState({
+      process: { kind: 'running', token: 1, active: DEV, pgid: 42 },
+      available: false,
+    })
+    const { container, calls } = await drawRun(live, READY, DETECTED, {}, undefined, 'mobile')
+    const stop = control(container, 'stop')
+    expect(stop?.textContent).toBe('run.stop')
+    act(() => {
+      stop?.click()
+    })
+    expect(calls.stopRun).toHaveBeenCalledWith({ projectId: 'p1', repo: 'mobile' })
+    cleanup()
+    const { container: idle } = await drawRun(runState({ available: false }))
+    expect(control(idle, 'stop')).toBeNull()
   })
 
   it('runs the saved default with no setup once a project is configured', async () => {
@@ -709,45 +849,32 @@ describe('Run in Traffic', () => {
     expect(calls.startRun).toHaveBeenCalledWith({ projectId: 'p1' })
   })
 
-  it('keeps Run, its status and Edit command inside Capture setup, with no menu or Capture only', async () => {
-    const { container } = await drawRun(runState())
-    const head = container.querySelector('.traffic-head')
-    const setup = container.querySelector('.traffic-setup .traffic-source-row')
-    expect(head?.querySelector('[data-run-action="run"]')).toBeNull()
-    expect(head?.querySelector('[data-run-action="edit"]')).toBeNull()
-    expect(setup?.querySelector('[data-run-action="run"]')).not.toBeNull()
-    expect(setup?.querySelector('[data-run-action="edit"]')).not.toBeNull()
-    expect(setup?.querySelector('.run-status')).not.toBeNull()
-    expect(head?.querySelector('details')).toBeNull()
-    expect(container.querySelector('[data-run-action="capture-only"]')).toBeNull()
-    expect(container.querySelector('[data-run-command]')).toBeNull()
-    expect(container.querySelector('[data-run-action="restart"]')).toBeNull()
-  })
-
-  it('opens and closes the command panel with Edit command, keeping what was applied', async () => {
-    const { container, calls } = await drawRun(runState())
+  it('opens Capture outside Traffic, edits the command for the same repo and restores focus', async () => {
+    const { container, calls } = await drawRun(runState(), READY, DETECTED, {}, undefined, 'web')
+    const traffic = container.querySelector('.traffic-panel')
     const edit = control(container, 'edit')
-    expect(edit?.getAttribute('aria-expanded')).toBe('false')
+    edit?.focus()
+    expect(traffic?.querySelector('[data-run-action], [data-traffic-field]')).toBeNull()
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
 
-    await press(edit)
-    await settle()
-    const panel = container.querySelector('.run-setup')
-    expect(edit?.getAttribute('aria-expanded')).toBe('true')
-    expect(panel?.id).not.toBe('')
-    expect(edit?.getAttribute('aria-controls')).toBe(panel?.id)
-    expect(control(container, 'save')).toBeNull()
-    expect(control(container, 'close')).toBeNull()
+    await openCaptureSettings(container)
+    const dialog = container.querySelector('[role="dialog"]')
+    expect(dialog?.id).toBe(edit?.getAttribute('aria-controls'))
+    expect(dialog?.querySelector('[data-traffic-field="origin"]')).not.toBeNull()
+    expect(traffic?.contains(dialog)).toBe(false)
+    expect(calls.detectRunScripts).not.toHaveBeenCalled()
 
+    await press(container.querySelector('[data-settings-tab="command"]'))
     await choose(container, 'script:dev:clean')
     await settle()
-    await press(edit)
-
-    expect(edit?.getAttribute('aria-expanded')).toBe('false')
-    expect(container.querySelector('.run-setup')).toBeNull()
-    expect(calls.configureRun).toHaveBeenCalledTimes(1)
-    expect(lastSaved(calls)).toEqual(
-      savedOnly('script:dev:clean', 'dev:clean', 'npm run dev:clean')
-    )
+    expect(calls.configureRun).toHaveBeenCalledWith({
+      projectId: 'p1',
+      repo: 'web',
+      commands: savedOnly('script:dev:clean', 'dev:clean', 'npm run dev:clean'),
+    })
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+    expect(document.activeElement).toBe(edit)
   })
 
   it('applies the detected default and the single variable at once, without running', async () => {
@@ -798,7 +925,7 @@ describe('Run in Traffic', () => {
 
   it('keeps one command chosen in one group, and saves each choice alone', async () => {
     const { container, calls } = await drawRun(runState())
-    await press(control(container, 'edit'))
+    await openCommandSettings(container)
     await settle()
 
     const names = new Set(
@@ -897,6 +1024,7 @@ describe('Run in Traffic', () => {
     expect(container.querySelectorAll('[data-run-action="stop"]')).toHaveLength(1)
     expect(labelOf(control(container, 'stop'))).toBe('run.stop')
     expect(control(container, 'restart')).toBeNull()
+    await openCaptureSettings(container)
     expect(
       [...container.querySelectorAll('.traffic-stopped')].map((each) => each.textContent)
     ).toContain('run.cleanupPending')
@@ -915,22 +1043,24 @@ describe('Run in Traffic', () => {
     expect(control(container, 'run')).toBeNull()
   })
 
-  it('shows Stop recording beside Run only while recording and not busy', async () => {
+  it('shows Stop recording in Capture only while recording and not busy', async () => {
     const recording = await drawRun(runState(), {
       capturing: true,
       envVar: 'EXPO_PUBLIC_API_BASE_URL',
     })
+    await openCaptureSettings(recording.container)
     await press(control(recording.container, 'stop-recording'))
     expect(recording.calls.stopRunRecording).toHaveBeenCalledWith({ projectId: 'p1' })
     recording.unmount()
 
     const quiet = await drawRun(runState())
+    await openCaptureSettings(quiet.container)
     expect(control(quiet.container, 'stop-recording')).toBeNull()
   })
 
   it('follows a command saved in another window into an open panel', async () => {
     const view = await drawRun(runState())
-    await press(control(view.container, 'edit'))
+    await openCommandSettings(view.container)
     await settle()
     expect(chosenIds(view.container)).toEqual(['script:dev'])
 
@@ -1183,8 +1313,8 @@ describe('a scan that answers late', () => {
       scans
     )
     await openSetupIn(container)
-    await press(control(container, 'edit'))
-    await press(control(container, 'edit'))
+    await closeSettings()
+    await openCommandSettings(container)
 
     scans.answers[0]?.({ ...DETECTED, variables: ['EXPO_PUBLIC_STALE'] })
     await settle()
@@ -1239,7 +1369,7 @@ describe('a scan that answers late', () => {
   it('keeps a saved command chosen while it was scanning', async () => {
     const scans = pendingScans()
     const { container } = await drawRun(runState(), READY, DETECTED, scans)
-    await press(control(container, 'edit'))
+    await openCommandSettings(container)
     await choose(container, 'script:dev:clean')
 
     scans.answers[0]?.(DETECTED)
@@ -1264,7 +1394,7 @@ describe('the run state a project row reads', () => {
           answer = resolve
         }),
     })
-    const { result } = renderHook(() => useProjectRun('p1'))
+    const { result } = renderHook(() => useProjectRuns('p1', [undefined]).get(undefined) ?? null)
 
     act(() => {
       listener({ projectId: 'p1', ...runState({ cleanupPending: true }) })
@@ -1273,6 +1403,71 @@ describe('the run state a project row reads', () => {
     await act(() => Promise.resolve())
 
     expect(result.current?.cleanupPending).toBe(true)
+  })
+
+  it('reads each folder once, keeps pushes ahead of reads, and ignores a removed repo’s reply', async () => {
+    type Target = string | undefined
+    const answers = new Map<Target, (state: RunState) => void>()
+    let listener: (push: RunPush) => void = () => undefined
+    const onRun = vi.fn((next: (push: RunPush) => void) => {
+      listener = next
+      return () => undefined
+    })
+    const read = vi.fn(
+      ({ repo }: { projectId: string; repo?: string }) =>
+        new Promise<RunState>((resolve) => {
+          answers.set(repo, resolve)
+        })
+    )
+    Object.assign(installed, { onRun, readRunState: read })
+    const { result, rerender } = renderHook(
+      ({ targets }: { targets: Target[] }) => useProjectRuns('p1', targets),
+      { initialProps: { targets: [undefined, '/web', '/mobile', '/web'] } }
+    )
+    expect(read.mock.calls.map(([request]) => request)).toEqual([
+      { projectId: 'p1' },
+      { projectId: 'p1', repo: '/web' },
+      { projectId: 'p1', repo: '/mobile' },
+    ])
+    rerender({ targets: ['/web', undefined] })
+    act(() => {
+      listener({ projectId: 'p1', repo: '/web', ...runState({ cleanupPending: true }) })
+      listener({ projectId: 'p1', repo: '/mobile', ...runState() })
+    })
+    answers.get('/mobile')?.(runState())
+    answers.get('/web')?.(runState())
+    answers.get(undefined)?.(runState())
+    await act(() => Promise.resolve())
+    expect(result.current.get('/web')?.cleanupPending).toBe(true)
+    expect(result.current.get(undefined)?.cleanupPending).toBe(false)
+    expect(result.current.has('/mobile')).toBe(false)
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(onRun).toHaveBeenCalledTimes(1)
+  })
+
+  it('retains a removed repository for Stop until its process and cleanup finish', async () => {
+    let listener: (push: RunPush) => void = () => undefined
+    Object.assign(installed, {
+      onRun: (next: (push: RunPush) => void) => {
+        listener = next
+        return () => undefined
+      },
+      readRunState: () => Promise.resolve(runState()),
+    })
+    const { result, rerender } = renderHook(
+      ({ targets }: { targets: (string | undefined)[] }) => useProjectRuns('p1', targets, true),
+      { initialProps: { targets: [undefined, '/web'] } }
+    )
+    await act(() => Promise.resolve())
+    act(() => {
+      listener({ projectId: 'p1', repo: '/web', ...runState({ cleanupPending: true }) })
+    })
+    rerender({ targets: [undefined] })
+    expect(result.current.get('/web')?.cleanupPending).toBe(true)
+    act(() => {
+      listener({ projectId: 'p1', repo: '/web', ...runState() })
+    })
+    expect(result.current.has('/web')).toBe(false)
   })
 
   it('ignores another project’s push, and forgets the last project when switched', () => {
@@ -1289,9 +1484,10 @@ describe('the run state a project row reads', () => {
           return new Promise<RunState>(() => undefined)
         },
       })
-      const { result, rerender } = renderHook(({ id }) => useProjectRun(id), {
-        initialProps: { id: 'p1' },
-      })
+      const { result, rerender } = renderHook(
+        ({ id }) => useProjectRuns(id, [undefined]).get(undefined) ?? null,
+        { initialProps: { id: 'p1' } }
+      )
 
       act(() => {
         listener({ projectId: 'p2', ...runState() })
@@ -1317,68 +1513,70 @@ describe('Run beside Notes', () => {
     for (const element of made.splice(0)) element.remove()
   })
 
-  const hostFor = (): { readonly host: TrafficRunHost; readonly element: HTMLDivElement } => {
+  const hostFor = (): HTMLDivElement => {
     const element = document.createElement('div')
     document.body.append(element)
     made.push(element)
-    return { host: { element, reveal: vi.fn<() => void>() }, element }
+    return element
   }
 
-  it('draws only Run/Stop beside Notes, and keeps the rest in Traffic', async () => {
-    const { host, element } = hostFor()
-    const { container, calls } = await drawRun(
+  it('offers Edit beside Run for projects without a repository box', async () => {
+    const element = hostFor()
+    const { container } = await drawRun(
       runState(),
       { capturing: true, envVar: 'EXPO_PUBLIC_API_BASE_URL' },
       DETECTED,
       {},
-      host
+      element
     )
-
-    expect(element.querySelector('[data-run-action="run"]')).not.toBeNull()
+    expect(control(element, 'run')).not.toBeNull()
     expect(element.querySelector('.run-capture-icon')?.textContent).toBe('⇄')
-    expect(element.querySelector('[data-run-action="edit"]')).toBeNull()
-    expect(container.querySelector('[data-run-action="run"]')).toBeNull()
-    expect(document.querySelectorAll('[data-run-action="run"]')).toHaveLength(1)
-    const setup = container.querySelector('.traffic-setup .traffic-source-row')
-    expect(setup?.querySelector('[data-run-action="edit"]')).not.toBeNull()
-    expect(setup?.querySelector('[data-run-action="stop-recording"]')).not.toBeNull()
-    expect(setup?.querySelector('.run-status')).not.toBeNull()
-
-    await press(element.querySelector<HTMLElement>('[data-run-action="run"]'))
-    expect(calls.startRun).toHaveBeenCalledWith({ projectId: 'p1' })
+    await openCaptureSettings(element)
+    const dialog = container.querySelector('[role="dialog"]')
+    expect(dialog?.querySelector('[data-run-action="stop-recording"]')).not.toBeNull()
+    expect(element.contains(dialog)).toBe(false)
+    expect(container.querySelector('.traffic-panel')?.contains(dialog)).toBe(false)
   })
 
   it('stops from beside Notes with stopRun alone', async () => {
-    const { host, element } = hostFor()
+    const element = hostFor()
     const { calls } = await drawRun(
       runState({ process: { kind: 'running', token: 1, active: DEV, pgid: 4 } }),
       READY,
       DETECTED,
       {},
-      host
+      element
     )
     await press(element.querySelector<HTMLElement>('[data-run-action="stop"]'))
     expect(calls.stopRun).toHaveBeenCalledWith({ projectId: 'p1' })
     expect(calls.stopTraffic).not.toHaveBeenCalled()
   })
 
-  it('opens missing setup in Traffic and asks for Traffic to be shown', async () => {
-    const { host, element } = hostFor()
-    const { container } = await drawRun(runState({ commands: null }), MISSING, DETECTED, {}, host)
+  it('opens missing setup directly on Command from the project header', async () => {
+    const element = hostFor()
+    const { container } = await drawRun(
+      runState({ commands: null }),
+      MISSING,
+      DETECTED,
+      {},
+      element
+    )
     await press(element.querySelector<HTMLElement>('[data-run-action="run"]'))
     await settle()
 
     expect(container.querySelector('.run-setup')).not.toBeNull()
     expect(element.querySelector('.run-setup')).toBeNull()
-    expect(host.reveal).toHaveBeenCalledTimes(1)
+    expect(
+      container.querySelector('[data-settings-tab="command"]')?.getAttribute('aria-selected')
+    ).toBe('true')
   })
 
   it('draws nothing until the host exists, then exactly one Run', async () => {
-    const { host, element } = hostFor()
-    const view = await drawRun(runState(), READY, DETECTED, {}, { ...host, element: null })
+    const element = hostFor()
+    const view = await drawRun(runState(), READY, DETECTED, {}, null)
     expect(document.querySelectorAll('[data-run-action="run"]')).toHaveLength(0)
 
-    view.rerender(<TrafficPanel projectId="p1" terminals={[]} run={runState()} runHost={host} />)
+    view.rerender(<TrafficPanel projectId="p1" terminals={[]} run={runState()} runHost={element} />)
     await act(() => Promise.resolve())
 
     expect(element.querySelectorAll('[data-run-action="run"]')).toHaveLength(1)
@@ -1390,7 +1588,7 @@ describe('replies that arrive late', () => {
   const unmanaged = runState({ available: false, commands: null })
 
   const toggleIn = (container: HTMLElement): HTMLButtonElement | null =>
-    container.querySelector<HTMLButtonElement>('.traffic-head [aria-pressed]')
+    container.querySelector<HTMLButtonElement>('.repository-settings-dialog button[aria-pressed]')
 
   const stoppedTexts = (container: HTMLElement): (string | null)[] =>
     [...container.querySelectorAll('.traffic-stopped')].map((each) => each.textContent)
@@ -1402,6 +1600,7 @@ describe('replies that arrive late', () => {
     const { container, calls } = await drawRun(unmanaged, { capturing: false }, DETECTED, {
       startTraffic,
     })
+    await openCaptureSettings(container)
     await press(toggleIn(container))
     await settle()
 
@@ -1412,6 +1611,7 @@ describe('replies that arrive late', () => {
 
   it('refuses capture while there is nowhere to forward to', async () => {
     const { container, calls } = await drawRun(unmanaged, { capturing: false, origin: null })
+    await openCaptureSettings(container)
     expect(toggleIn(container)?.disabled).toBe(true)
     expect(toggleIn(container)?.title).toBe('traffic.noOrigin')
     expect(calls.startTraffic).not.toHaveBeenCalled()
@@ -1422,6 +1622,7 @@ describe('replies that arrive late', () => {
       const pending = deferred<Awaited<ReturnType<Chorus['startTraffic']>>>()
       const startTraffic = vi.fn<Chorus['startTraffic']>(() => pending.promise)
       const view = await drawRun(unmanaged, { capturing: false }, DETECTED, { startTraffic })
+      await openCaptureSettings(view.container)
       await press(toggleIn(view.container))
 
       view.rerender(<TrafficPanel projectId="p2" terminals={[]} run={unmanaged} />)
@@ -1430,6 +1631,7 @@ describe('replies that arrive late', () => {
       else pending.reject(new Error('main went away'))
       await settle()
 
+      await openCaptureSettings(view.container)
       expect(toggleIn(view.container)?.getAttribute('aria-pressed'), ending).toBe('false')
       expect(stoppedTexts(view.container)).not.toContain('traffic.actionFailed')
       view.unmount()
@@ -1469,6 +1671,7 @@ describe('replies that arrive late', () => {
       .mockImplementationOnce(() => stale.promise)
       .mockImplementationOnce(() => fresh.promise)
     const view = await drawRun(unmanaged, { capturing: false }, DETECTED, { startTraffic })
+    await openCaptureSettings(view.container)
     await press(toggleIn(view.container))
 
     for (const projectId of ['p2', 'p1']) {
@@ -1477,6 +1680,7 @@ describe('replies that arrive late', () => {
     }
     stale.resolve({ state: state({ capturing: true }) })
     await settle()
+    await openCaptureSettings(view.container)
     expect(toggleIn(view.container)?.getAttribute('aria-pressed')).toBe('false')
 
     await press(toggleIn(view.container))
@@ -1510,7 +1714,7 @@ describe('choosing a command applies it at once', () => {
   it('saves the last of two choices made while the first was still saving', async () => {
     const sync = held()
     const view = await drawRun(runState(), READY, DETECTED, { configureRun: sync.configureRun })
-    await press(control(view.container, 'edit'))
+    await openCommandSettings(view.container)
     await settle()
 
     await choose(view.container, 'script:dev:clean')
@@ -1543,7 +1747,7 @@ describe('choosing a command applies it at once', () => {
   it('puts the saved command back and says so when a choice is refused', async () => {
     const sync = held()
     const view = await drawRun(runState(), READY, DETECTED, { configureRun: sync.configureRun })
-    await press(control(view.container, 'edit'))
+    await openCommandSettings(view.container)
     await settle()
 
     await choose(view.container, 'script:lint')
@@ -1564,7 +1768,7 @@ describe('choosing a command applies it at once', () => {
   it('never runs while a choice is saving', async () => {
     const sync = held()
     const view = await drawRun(runState(), READY, DETECTED, { configureRun: sync.configureRun })
-    await press(control(view.container, 'edit'))
+    await openCommandSettings(view.container)
     await settle()
     await choose(view.container, 'script:lint')
 
@@ -1576,11 +1780,11 @@ describe('choosing a command applies it at once', () => {
   it('keeps a choice saving across closing and reopening the panel', async () => {
     const sync = held()
     const view = await drawRun(runState(), READY, DETECTED, { configureRun: sync.configureRun })
-    await press(control(view.container, 'edit'))
+    await openCommandSettings(view.container)
     await settle()
     await choose(view.container, 'script:lint')
-    await press(control(view.container, 'edit'))
-    await press(control(view.container, 'edit'))
+    await closeSettings()
+    await openCommandSettings(view.container)
     await settle()
 
     expect(chosenIds(view.container)).toEqual(['script:lint'])
@@ -1609,8 +1813,8 @@ describe('choosing a command applies it at once', () => {
     expect(labelOf(control(view.container, 'run'))).toBe('run.run')
     expect(view.container.querySelector('[role="alert"]')?.textContent).toBe('run.saveFailed')
 
-    await press(control(view.container, 'edit'))
-    await press(control(view.container, 'edit'))
+    await closeSettings()
+    await openCommandSettings(view.container)
     await settle()
     expect(chosenIds(view.container)).toEqual(['script:dev'])
   })
@@ -1618,23 +1822,37 @@ describe('choosing a command applies it at once', () => {
   it('keeps a single saved choice across closing and reopening before any push', async () => {
     const sync = held()
     const view = await drawRun(runState(), READY, DETECTED, { configureRun: sync.configureRun })
-    await press(control(view.container, 'edit'))
+    await openCommandSettings(view.container)
     await settle()
     await choose(view.container, 'script:lint')
     sync.answers[0]?.resolve(reply(savedOnly('script:lint', 'lint', 'npm run lint')))
     await settle()
 
-    await press(control(view.container, 'edit'))
-    await press(control(view.container, 'edit'))
+    await closeSettings()
+    await openCommandSettings(view.container)
     await settle()
     expect(chosenIds(view.container)).toEqual(['script:lint'])
     expect(sync.configureRun).toHaveBeenCalledTimes(1)
   })
 
+  it('updates the saved custom command under its original id', async () => {
+    const commands = savedOnly('custom:1', 'Web', 'pnpm dev')
+    const view = await drawRun(runState({ commands }), READY, DETECTED, {}, undefined, 'web')
+    await openCommandSettings(view.container)
+    expect(fieldValue(view.container, 'custom-command')).toBe('pnpm dev')
+    typeInto(view.container, 'custom-command', 'pnpm dev --host')
+    await press(control(view.container, 'add'))
+    expect(view.calls.configureRun).toHaveBeenLastCalledWith({
+      projectId: 'p1',
+      repo: 'web',
+      commands: savedOnly('custom:1', 'Web', 'pnpm dev --host'),
+    })
+  })
+
   it('shows and sends what another window saved under the same id', async () => {
     const before = savedOnly('custom:1', 'Expo', 'npx expo start')
     const view = await drawRun(runState({ commands: before }))
-    await press(control(view.container, 'edit'))
+    await openCommandSettings(view.container)
     await settle()
     const code = (): string | null | undefined =>
       view.container.querySelector('[data-run-choice="custom:1"] code')?.textContent
@@ -1675,8 +1893,8 @@ describe('choosing a command applies it at once', () => {
       <TrafficPanel projectId="p1" terminals={[]} run={runState({ commands: other })} />
     )
     await act(() => Promise.resolve())
-    await press(control(view.container, 'edit'))
-    await press(control(view.container, 'edit'))
+    await closeSettings()
+    await openCommandSettings(view.container)
     await settle()
 
     expect(chosenIds(view.container)).toEqual(['custom:1'])
@@ -1688,7 +1906,7 @@ describe('choosing a command applies it at once', () => {
   it('falls back to what another window saved while a refused choice was saving', async () => {
     const sync = held()
     const view = await drawRun(runState(), READY, DETECTED, { configureRun: sync.configureRun })
-    await press(control(view.container, 'edit'))
+    await openCommandSettings(view.container)
     await settle()
     await choose(view.container, 'script:lint')
 
@@ -1711,7 +1929,7 @@ describe('choosing a command applies it at once', () => {
   it('drops a choice’s answer once the panel has moved to another project', async () => {
     const sync = held()
     const view = await drawRun(runState(), READY, DETECTED, { configureRun: sync.configureRun })
-    await press(control(view.container, 'edit'))
+    await openCommandSettings(view.container)
     await settle()
     await choose(view.container, 'script:lint')
     expect(sync.configureRun.mock.calls[0]?.[0].projectId).toBe('p1')
@@ -1723,7 +1941,7 @@ describe('choosing a command applies it at once', () => {
 
     expect(view.container.querySelector('[role="alert"]')).toBeNull()
     expect(control(view.container, 'run')?.disabled).toBe(false)
-    await press(control(view.container, 'edit'))
+    await openCommandSettings(view.container)
     await settle()
     await choose(view.container, 'script:dev:clean')
     expect(sync.configureRun.mock.calls.at(-1)?.[0].projectId).toBe('p2')

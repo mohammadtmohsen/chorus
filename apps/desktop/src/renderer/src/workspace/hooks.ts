@@ -11,11 +11,14 @@ import {
   type RefObject,
 } from 'react'
 import { useShallow } from 'zustand/react/shallow'
+import { onHostReconnected } from '../host-actions.js'
+import { canStopRun } from '../run-status.js'
 import { isAgentId, type AgentId } from '@chorus/shared'
 import { withBackgroundWork, type SessionRowState } from './session-row.js'
 import {
   CLOSED_TERMINAL_PANEL,
   CONSOLE_WIDTH,
+  REPOSITORY_WIDTH,
   type ConversationArrangement,
   type DevtoolsPanelState,
   type GitPanelState,
@@ -88,6 +91,13 @@ function selectActions(state: WorkspaceStore): WorkspaceActions {
     replaceConversation,
     setEditorWidthFraction,
     setConsoleWidth,
+    setRepositoryWidth,
+    openBrowserTab,
+    closeBrowserTab,
+    focusBrowserTab,
+    setBrowserTabTitle,
+    selectRepo,
+    relocateRepos,
     setDevtoolsWidth,
     setDevtoolsCollapsed,
     setGitWidth,
@@ -165,6 +175,13 @@ function selectActions(state: WorkspaceStore): WorkspaceActions {
     replaceConversation,
     setEditorWidthFraction,
     setConsoleWidth,
+    setRepositoryWidth,
+    openBrowserTab,
+    closeBrowserTab,
+    focusBrowserTab,
+    setBrowserTabTitle,
+    selectRepo,
+    relocateRepos,
     setDevtoolsWidth,
     setDevtoolsCollapsed,
     setGitWidth,
@@ -325,6 +342,12 @@ export function useGitPanel(projectId: string | null): GitPanelState {
   )
 }
 
+export function useSelectedRepo(projectId: string | null): string | undefined {
+  return useWorkspaceStore((state) =>
+    projectId === null ? undefined : state.selectedRepos[projectId]
+  )
+}
+
 export function useCollapsedBrowsers(): Readonly<Record<string, boolean>> {
   return useWorkspaceStore((state) => state.collapsedBrowsers)
 }
@@ -343,6 +366,18 @@ export function useConsoleWidth(projectId: string | null): number {
   )
 }
 
+export function useBrowserTabs() {
+  return useWorkspaceStore((state) => state.browserTabs)
+}
+
+export function useRepositoryWidth(projectId: string | null): number {
+  return useWorkspaceStore((state) =>
+    projectId === null
+      ? REPOSITORY_WIDTH.default
+      : (state.repositoryWidths[projectId] ?? REPOSITORY_WIDTH.default)
+  )
+}
+
 export function useRowScrollOffset(projectId: string | null): number {
   return useWorkspaceStore((state) => (projectId === null ? 0 : (state.rowScroll[projectId] ?? 0)))
 }
@@ -355,31 +390,86 @@ export function useProjectTerminalPane(projectId: string | null): ProjectTermina
   )
 }
 
-export function useProjectRun(projectId: string | null): RunState | null {
-  const [run, setRun] = useState<{ readonly projectId: string; readonly state: RunState } | null>(
-    null
-  )
+type RunTarget = string | undefined
+export type ProjectRuns = ReadonlyMap<RunTarget, RunState | null>
+const EMPTY_RUNS: ProjectRuns = new Map()
+
+export function useProjectRuns(
+  projectId: string | null,
+  targets: readonly RunTarget[],
+  retainLiveRepos = false
+): ProjectRuns {
+  const [frame, setFrame] = useState<{ projectId: string; states: ProjectRuns } | null>(null)
+  const syncTargets = useRef<((next: readonly RunTarget[]) => void) | null>(null)
+
   useEffect(() => {
     if (projectId === null) return undefined
-    let mounted = true
-    let pushed = false
-    const stop = window.chorus.onRun((push) => {
-      if (push.projectId !== projectId || push.repo !== undefined) return
-      pushed = true
-      setRun({ projectId, state: push })
-    })
-    void window.chorus
-      .readRunState({ projectId })
-      .then((read) => {
-        if (mounted && !pushed) setRun({ projectId, state: read })
-      })
-      .catch(() => undefined)
-    return () => {
-      mounted = false
-      stop()
+    const requests = new Map<RunTarget, symbol | null>()
+    const states = new Map<RunTarget, RunState | null>()
+    let wanted = new Set<RunTarget>()
+    const publish = (): void => {
+      setFrame({ projectId, states: new Map(states) })
     }
-  }, [projectId])
-  return run !== null && run.projectId === projectId ? run.state : null
+    const keepLive = (repo: RunTarget, state: RunState | null | undefined): boolean =>
+      retainLiveRepos && repo !== undefined && canStopRun(state)
+    const update = (repo: RunTarget, state: RunState | null): void => {
+      if (wanted.has(repo) || keepLive(repo, state)) {
+        requests.set(repo, null)
+        states.set(repo, state)
+      } else {
+        requests.delete(repo)
+        states.delete(repo)
+      }
+      publish()
+    }
+    const read = (repo: RunTarget): void => {
+      const ticket = Symbol()
+      requests.set(repo, ticket)
+      const settle = (state: RunState | null): void => {
+        if (requests.get(repo) !== ticket) return
+        update(repo, state)
+      }
+      void window.chorus
+        .readRunState({ projectId, ...(repo === undefined ? {} : { repo }) })
+        .then(settle, () => {
+          settle(null)
+        })
+    }
+    const stop = window.chorus.onRun((push) => {
+      if (push.projectId !== projectId) return
+      if (requests.has(push.repo) || keepLive(push.repo, push)) update(push.repo, push)
+    })
+    const stopReconnect = onHostReconnected(() => {
+      for (const repo of requests.keys()) read(repo)
+    })
+    syncTargets.current = (next) => {
+      wanted = new Set(next)
+      const previousSize = states.size
+      for (const repo of requests.keys()) {
+        if (!wanted.has(repo) && !keepLive(repo, states.get(repo))) {
+          requests.delete(repo)
+          states.delete(repo)
+        }
+      }
+      if (states.size !== previousSize) publish()
+      for (const repo of wanted) {
+        if (!requests.has(repo)) read(repo)
+      }
+    }
+    setFrame({ projectId, states: EMPTY_RUNS })
+    return () => {
+      syncTargets.current = null
+      requests.clear()
+      stop()
+      stopReconnect()
+    }
+  }, [projectId, retainLiveRepos])
+
+  useEffect(() => {
+    syncTargets.current?.(targets)
+  }, [projectId, retainLiveRepos, targets])
+
+  return frame !== null && frame.projectId === projectId ? frame.states : EMPTY_RUNS
 }
 
 export function useProjectRepos(projectId: string | null): ReposState | null {
@@ -521,10 +611,14 @@ export function useTrafficLive(projectId: string | null): boolean {
  * `session.conversationId` to mark the active tile — silently stopped matching
  * anything. A wrong name survives a re-key in a way a wrong type does not.
  */
+export function activeProjectOf(state: WorkspaceStore): string | null {
+  return state.focusedPaneId === null
+    ? null
+    : (state.panes[state.focusedPaneId]?.activeTabId ?? null)
+}
+
 export function useActiveProjectId(): string | null {
-  return useWorkspaceStore((state) =>
-    state.focusedPaneId === null ? null : (state.panes[state.focusedPaneId]?.activeTabId ?? null)
-  )
+  return useWorkspaceStore(activeProjectOf)
 }
 
 /**
@@ -538,16 +632,17 @@ export function useActiveProjectId(): string | null {
  * rather than reaching past it, since "no conversation to send to" is a state
  * the panel draws rather than an error.
  */
+export function focusedConversationOf(state: WorkspaceStore): string | null {
+  const projectId = activeProjectOf(state)
+  if (projectId === null) return null
+  const arrangement = state.conversationGroups[projectId]
+  const groupId = arrangement?.focusedPaneId ?? null
+  if (groupId === null) return null
+  return arrangement?.panes[groupId]?.activeTabId ?? null
+}
+
 export function useFocusedConversationId(): string | null {
-  return useWorkspaceStore((state) => {
-    if (state.focusedPaneId === null) return null
-    const projectId = state.panes[state.focusedPaneId]?.activeTabId ?? null
-    if (projectId === null) return null
-    const arrangement = state.conversationGroups[projectId]
-    const groupId = arrangement?.focusedPaneId ?? null
-    if (groupId === null) return null
-    return arrangement?.panes[groupId]?.activeTabId ?? null
-  })
+  return useWorkspaceStore(focusedConversationOf)
 }
 
 /** Which pane holds a session's tab, or null when it is running off screen. */
@@ -663,6 +758,33 @@ export function useSessionRowState(conversationId: string): SessionRowState {
  * working in two different conversations of one project is two voices, and the
  * tile's dot needs to know it cannot name one of them.
  */
+export interface WaitingConversation {
+  readonly conversationId: string
+  readonly state: 'approval' | 'question'
+}
+
+export function useWaitingConversation(
+  conversationIds: readonly string[]
+): WaitingConversation | null {
+  const key = conversationIds.join(',')
+  const flat = useWorkspaceStore(
+    useShallow((state: WorkspaceStore) => {
+      const ids = key === '' ? [] : key.split(',')
+      const approval = ids.find((id) => (state.pulses[id]?.approvalIds.length ?? 0) > 0)
+      if (approval !== undefined) return { conversationId: approval, state: 'approval' as const }
+      const question = ids.find((id) => (state.pulses[id]?.questionIds.length ?? 0) > 0)
+      return question === undefined
+        ? { conversationId: '', state: 'none' as const }
+        : { conversationId: question, state: 'question' as const }
+    })
+  )
+  return useMemo(
+    () =>
+      flat.state === 'none' ? null : { conversationId: flat.conversationId, state: flat.state },
+    [flat.conversationId, flat.state]
+  )
+}
+
 export function useProjectRowState(conversationIds: readonly string[]): SessionRowState {
   const key = conversationIds.join(',')
   const flat = useWorkspaceStore(

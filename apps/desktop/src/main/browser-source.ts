@@ -12,6 +12,7 @@ export interface CdpTransport {
 export interface BrowserSource {
   readonly id: string
   readonly projectId: string | null
+  readonly tab?: string | null
   readonly owner: ShellClient
   readonly transport: CdpTransport
   url(): string

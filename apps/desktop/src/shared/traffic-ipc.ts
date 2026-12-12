@@ -52,7 +52,9 @@ export const TrafficLegacy = z.object({
 })
 export type TrafficLegacy = z.infer<typeof TrafficLegacy>
 
-export const TRAFFIC_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
+export const TERMINAL_ENV_RECORD = 'CHORUS_TERMINAL_ENV'
+
+export const TRAFFIC_ENV_NAME = new RegExp(`^(?!${TERMINAL_ENV_RECORD}$)[A-Za-z_][A-Za-z0-9_]*$`)
 
 const TRAFFIC_IPV4 =
   /^(?:(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)$/

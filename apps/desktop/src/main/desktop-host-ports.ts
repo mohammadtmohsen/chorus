@@ -29,7 +29,6 @@ import {
 import {
   closeWorkbenchProject,
   prepareWorkbenchProjectClose,
-  refreshWorkbenchTerminalEnv,
   reopenWorkbenchProject,
   requestWorkbenchAskDiff,
   requestWorkbenchEdit,
@@ -41,7 +40,7 @@ import {
 interface DesktopHostCalls {
   readonly windowFor: (role: WindowRole) => BrowserWindow | null
   readonly consoles: () => BrowserConsoles | null
-  readonly refreshTerminalEnv: () => Promise<void>
+  readonly focusedTab: (projectId: string) => string | null
 }
 
 const ObjectParams = z.record(z.string(), z.unknown())
@@ -179,10 +178,6 @@ export async function answerEngineHostCall(
         message: messages.extension.editorUnavailable,
       }
     }
-    case 'editor.refreshTerminalEnv':
-      await deps.refreshTerminalEnv()
-      refreshWorkbenchTerminalEnv()
-      return true
     case 'editor.reopenProject':
       reopenWorkbenchProject(EditorPlace.parse(params['place']))
       return true
@@ -211,15 +206,19 @@ export async function answerEngineHostCall(
       if (consoles === null) throw new Error(messages.extension.channelRefused)
       if (method === 'console.read') {
         const { projectId, request: read } = ConsoleReadHostParams.parse(request)
-        return consoles.read(projectId, {
-          count: read.count,
-          skip: read.skip,
-          ...(read.levels === undefined ? {} : { levels: read.levels }),
-        })
+        return consoles.read(
+          projectId,
+          {
+            count: read.count,
+            skip: read.skip,
+            ...(read.levels === undefined ? {} : { levels: read.levels }),
+          },
+          deps.focusedTab(projectId)
+        )
       }
       if (method === 'console.run') {
         const { projectId, request: run } = ConsoleRunHostParams.parse(request)
-        return await consoles.run(projectId, run)
+        return await consoles.run(projectId, run, deps.focusedTab(projectId))
       }
       consoles.dispose(request.projectId)
       return true

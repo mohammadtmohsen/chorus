@@ -297,6 +297,8 @@ describe('what the state says', () => {
       available: true,
       devPort: null,
       devPortSuggestion: 32_005,
+      app: null,
+      origin: 'http://10.0.0.5:8080',
     })
   })
 
@@ -339,7 +341,15 @@ describe('telling every window', () => {
     expect(saved).toEqual([['p2', commands]])
     expect(answered).toMatchObject({ commands, available: true })
     expect(pushes(main)).toEqual([
-      { projectId: 'p2', ...IDLE, commands, available: true, ...NO_DEV_PORT },
+      {
+        projectId: 'p2',
+        ...IDLE,
+        commands,
+        available: true,
+        ...NO_DEV_PORT,
+        app: null,
+        origin: null,
+      },
     ])
     expect(pushes(owner)).toEqual(pushes(main))
     expect(pushes(other)).toEqual([])
@@ -372,7 +382,15 @@ describe('telling every window', () => {
 
     expect(pushes(main)).toHaveLength(1)
     expect(pushes(own)).toEqual([
-      { projectId: 'p1', ...IDLE, commands: COMMANDS, available: true, ...NO_DEV_PORT },
+      {
+        projectId: 'p1',
+        ...IDLE,
+        commands: COMMANDS,
+        available: true,
+        ...NO_DEV_PORT,
+        app: null,
+        origin: 'http://10.0.0.5:8080',
+      },
     ])
     expect(pushes(other)).toEqual([])
   })
@@ -450,6 +468,8 @@ describe('a repository named in the request', () => {
         commands: null,
         available: true,
         ...NO_DEV_PORT,
+        app: null,
+        origin: null,
       },
     ])
   })

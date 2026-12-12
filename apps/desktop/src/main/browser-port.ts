@@ -38,6 +38,6 @@ export type BrowserSurfacePort = WithShellOwner<
   >,
   true
 > &
-  Pick<BrowserSurfaces, 'shutdown'>
+  Pick<BrowserSurfaces, 'shutdown' | 'closeTab'>
 
 export type BrowserDownloadPort = WithShellOwner<Pick<BrowserDownloads, 'list' | 'act'>>

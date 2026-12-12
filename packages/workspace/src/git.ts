@@ -102,6 +102,65 @@ export async function readTopLevel(options: GitOptions): Promise<string | null> 
   return top === '' ? null : top
 }
 
+export interface WorktreeEntry {
+  readonly path: string
+  readonly bare: boolean
+  readonly prunable: boolean
+}
+
+export function parseWorktrees(text: string): WorktreeEntry[] {
+  const entries: WorktreeEntry[] = []
+  let current: { path: string; bare: boolean; prunable: boolean } | null = null
+  for (const field of text.split('\0')) {
+    if (field.startsWith('worktree ')) {
+      if (current !== null) entries.push(current)
+      current = { path: field.slice('worktree '.length), bare: false, prunable: false }
+    } else if (field === '') {
+      if (current !== null) entries.push(current)
+      current = null
+    } else if (current !== null && field === 'bare') {
+      current.bare = true
+    } else if (current !== null && (field === 'prunable' || field.startsWith('prunable '))) {
+      current.prunable = true
+    }
+  }
+  if (current !== null) entries.push(current)
+  return entries
+}
+
+export async function readWorktrees(options: GitOptions): Promise<WorktreeEntry[] | null> {
+  const result = await git(options, ['worktree', 'list', '--porcelain', '-z'])
+  return result.ok ? parseWorktrees(result.value) : null
+}
+
+export async function readIncludedFiles(options: GitOptions): Promise<string[] | null> {
+  const listed = await git(options, [
+    'ls-files',
+    '-z',
+    '--others',
+    '--ignored',
+    '--exclude-from=.worktreeinclude',
+  ])
+  const ignored = await git(options, [
+    'ls-files',
+    '-z',
+    '--others',
+    '--ignored',
+    '--exclude-standard',
+    '--directory',
+  ])
+  if (!listed.ok || !ignored.ok) return null
+  const entries = ignored.value.split('\0').filter((entry) => entry !== '')
+  const files = new Set(entries.filter((entry) => !entry.endsWith('/')))
+  const folders = entries.filter((entry) => entry.endsWith('/'))
+  return listed.value
+    .split('\0')
+    .filter(
+      (path) =>
+        path !== '' && (files.has(path) || folders.some((folder) => path.startsWith(folder)))
+    )
+}
+
 export interface StatusOptions extends GitOptions {
   readonly optionalLocks?: boolean
 }

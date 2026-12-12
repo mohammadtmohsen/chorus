@@ -1,64 +1,25 @@
-import { TRAFFIC_ENV_NAME } from '../../../shared/traffic-ipc.js'
-import type { WorkbenchTerminalEnv } from '../../../shared/workbench-ipc.js'
+import { TERMINAL_ENV_RECORD, TRAFFIC_ENV_NAME } from '../../../shared/traffic-ipc.js'
+import {
+  TERMINAL_ENV_CWDS_MAX,
+  TERMINAL_ENV_DEADLINE_MS,
+  type WorkbenchTerminalEnv,
+} from '../../../shared/workbench-ipc.js'
 
-export type TerminalEnvMemory = Readonly<Record<string, string | null>>
+export type TerminalEnvLists = readonly (readonly WorkbenchTerminalEnv[])[]
 
-export interface OwnedTerminalEnv {
-  readonly env: WorkbenchTerminalEnv
-  readonly shadowed: { readonly present: boolean; readonly value: string | null }
-}
+export type TerminalEnvironment = Readonly<Record<string, string | null | undefined>>
 
-export interface TerminalEnvTarget {
-  readonly read: (key: string) => TerminalEnvMemory | undefined
-  readonly write: (key: string, memory: TerminalEnvMemory | undefined) => Promise<void>
-  readonly watch: (listener: (affects: (key: string) => boolean) => void) => void
-  readonly fail: (error: unknown) => void
-}
-
-const TERMINAL_ENV_KEYS = [
-  'terminal.integrated.env.osx',
-  'terminal.integrated.env.linux',
-  'terminal.integrated.env.windows',
-] as const
-
-const sameEnv = (a: WorkbenchTerminalEnv | null, b: WorkbenchTerminalEnv | null): boolean =>
-  a?.name === b?.name && a?.value === b?.value
-
-const sameMemory = (
-  a: TerminalEnvMemory | undefined,
-  b: TerminalEnvMemory | undefined
-): boolean => {
-  const left = a ?? {}
-  const right = b ?? {}
-  const names = Object.keys(left)
-  return (
-    names.length === Object.keys(right).length &&
-    names.every((name) => Object.hasOwn(right, name) && right[name] === left[name])
-  )
-}
-
-export function overlayTerminalEnv(
-  memory: TerminalEnvMemory | undefined,
-  owned: OwnedTerminalEnv | null,
-  next: WorkbenchTerminalEnv | null
-): { readonly memory: TerminalEnvMemory | undefined; readonly owned: OwnedTerminalEnv | null } {
-  const releasing = owned !== null && memory?.[owned.env.name] === owned.env.value ? owned : null
-  const entries: Record<string, string | null> = Object.fromEntries(
-    Object.entries(memory ?? {}).filter(([name]) => name !== releasing?.env.name)
-  )
-  if (releasing?.shadowed.present === true) entries[releasing.env.name] = releasing.shadowed.value
-  if (next === null) {
-    return { memory: Object.keys(entries).length === 0 ? undefined : entries, owned: null }
-  }
-  const present = Object.hasOwn(entries, next.name)
-  const shadowed = { present, value: present ? (entries[next.name] ?? null) : null }
-  return { memory: { ...entries, [next.name]: next.value }, owned: { env: next, shadowed } }
-}
+const MARKER_VERSION = 1
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
 const isList = (value: unknown): value is readonly unknown[] => Array.isArray(value)
+
+const isString = (value: unknown): value is string => typeof value === 'string'
+
+const isStringOrNull = (value: unknown): value is string | null =>
+  value === null || typeof value === 'string'
 
 const parseJson = (raw: string): unknown => {
   try {
@@ -110,46 +71,141 @@ export function parseIssuedTerminalEnv(raw: string | undefined): readonly Workbe
   return issued
 }
 
-export function serializeIssuedTerminalEnv(issued: readonly WorkbenchTerminalEnv[]): string {
-  return JSON.stringify({
-    version: ISSUED_VERSION,
-    pairs: issued.map(({ name, value }) => ({ name, value })),
-  })
+interface TerminalEnvMarker {
+  readonly applied: ReadonlyMap<string, string>
+  readonly before: ReadonlyMap<string, string | null>
 }
 
-export function retainIssuedTerminalEnv(
-  issued: readonly WorkbenchTerminalEnv[],
-  cleaned: boolean,
-  current: WorkbenchTerminalEnv | null
-): readonly WorkbenchTerminalEnv[] {
-  const kept = cleaned ? [] : issued
-  return current === null ? kept : issueTerminalEnv(kept, current)
+const markerEntries = <T>(
+  value: unknown,
+  accepts: (item: unknown) => item is T
+): ReadonlyMap<string, T> | null => {
+  if (!isRecord(value)) return null
+  const entries = new Map<string, T>()
+  for (const [name, item] of Object.entries(value)) {
+    if (!TRAFFIC_ENV_NAME.test(name) || !accepts(item)) return null
+    entries.set(name, item)
+  }
+  return entries
+}
+
+const decoded = (raw: string): string | undefined => {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return undefined
+  }
+}
+
+const readMarker = (raw: unknown): TerminalEnvMarker | null => {
+  const text = typeof raw === 'string' ? decoded(raw) : undefined
+  const parsed = text === undefined ? undefined : parseJson(text)
+  if (!isRecord(parsed) || parsed['v'] !== MARKER_VERSION) return null
+  const applied = markerEntries(parsed['applied'], isString)
+  const before = markerEntries(parsed['before'], isStringOrNull)
+  return applied === null || before === null ? null : { applied, before }
+}
+
+const writeMarker = (
+  applied: readonly WorkbenchTerminalEnv[],
+  before: ReadonlyMap<string, string | null>
+): string =>
+  encodeURIComponent(
+    JSON.stringify({
+      v: MARKER_VERSION,
+      applied: Object.fromEntries(applied.map(({ name, value }) => [name, value])),
+      before: Object.fromEntries(before),
+    })
+  )
+
+const earlierValue = (
+  own: string | null | undefined,
+  inherited: string | null | undefined
+): string | null | undefined => (own !== undefined ? own : (inherited ?? undefined))
+
+export function withTerminalVariables(
+  env: TerminalEnvironment | undefined,
+  variables: readonly WorkbenchTerminalEnv[],
+  inherited?: TerminalEnvironment
+): Record<string, string | null | undefined> | undefined {
+  const marker = readMarker(env?.[TERMINAL_ENV_RECORD])
+  if (variables.length === 0 && marker === null) return undefined
+  const next = new Map<string, string | null | undefined>(Object.entries(env ?? {}))
+  next.delete(TERMINAL_ENV_RECORD)
+  if (marker !== null) {
+    for (const [name, value] of marker.applied) {
+      if (next.get(name) !== value) continue
+      const earlier = marker.before.get(name)
+      if (earlier === undefined) next.delete(name)
+      else next.set(name, earlier)
+    }
+  }
+  if (variables.length > 0) {
+    const before = new Map<string, string | null>()
+    for (const { name } of variables) {
+      const value = earlierValue(next.get(name), inherited?.[name])
+      if (value !== undefined) before.set(name, value)
+    }
+    for (const { name, value } of variables) next.set(name, value)
+    next.set(TERMINAL_ENV_RECORD, writeMarker(variables, before))
+  }
+  return Object.fromEntries(next)
+}
+
+const processEnvironment = (env: TerminalEnvironment): Record<string, string> =>
+  Object.fromEntries(
+    Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+  )
+
+const isEnvironment = (value: unknown): value is Record<string, string | null> =>
+  isRecord(value) && Object.values(value).every(isStringOrNull)
+
+const savedCwd = (terminal: unknown): string | null => {
+  const details = isRecord(terminal) ? terminal['processDetails'] : undefined
+  const cwd = isRecord(details) ? details['cwd'] : undefined
+  return typeof cwd === 'string' && cwd !== '' ? cwd : null
+}
+
+export function savedTerminalCwds(raw: string | undefined): readonly (string | null)[] | null {
+  const parsed = raw === undefined ? undefined : parseJson(raw)
+  if (!isRecord(parsed) || parsed['version'] !== 1) return null
+  const state = parsed['state']
+  return isList(state) ? state.map(savedCwd) : null
 }
 
 export function reviveTerminalEnv(
   raw: string | undefined,
   issued: readonly WorkbenchTerminalEnv[],
-  current: WorkbenchTerminalEnv | null
+  given: TerminalEnvLists
 ): { readonly raw: string | undefined; readonly cleaned: boolean } {
-  const parsed = raw === undefined ? undefined : parseJson(raw)
+  if (raw === undefined) return { raw, cleaned: true }
+  const parsed = parseJson(raw)
   if (!isRecord(parsed) || parsed['version'] !== 1) return { raw, cleaned: false }
   const revived = parsed['state']
   if (!isList(revived)) return { raw, cleaned: false }
   let complete = true
   let changed = false
   const state: unknown[] = []
-  for (const terminal of revived) {
+  for (const [index, terminal] of revived.entries()) {
     const launch = isRecord(terminal) ? terminal['processLaunchConfig'] : undefined
     const variables = isRecord(launch) ? launch['env'] : undefined
-    if (!isRecord(terminal) || !isRecord(launch) || !isRecord(variables)) {
+    if (!isRecord(terminal) || !isRecord(launch) || !isEnvironment(variables)) {
       complete = false
       state.push(terminal)
       continue
     }
-    const next: Record<string, unknown> = Object.fromEntries(
-      Object.entries(variables).filter(([name, value]) => !wasIssued(issued, name, value))
-    )
-    if (current !== null) next[current.name] = current.value
+    const record = variables[TERMINAL_ENV_RECORD]
+    if (record !== undefined && readMarker(record) === null) {
+      state.push(terminal)
+      continue
+    }
+    const base =
+      record === undefined
+        ? Object.fromEntries(
+            Object.entries(variables).filter(([name, value]) => !wasIssued(issued, name, value))
+          )
+        : variables
+    const next = processEnvironment(withTerminalVariables(base, given[index] ?? []) ?? base)
     if (sameEntries(variables, next)) {
       state.push(terminal)
       continue
@@ -160,85 +216,76 @@ export function reviveTerminalEnv(
   return { raw: changed ? JSON.stringify({ ...parsed, state }) : raw, cleaned: complete }
 }
 
-let wanted: WorkbenchTerminalEnv | null = null
-let target: TerminalEnvTarget | null = null
-let issue: ((env: WorkbenchTerminalEnv) => void) | null = null
-let pushCount = 0
-let scheduled = false
-let applying = false
-const owned = new Map<string, OwnedTerminalEnv>()
-
-function liveOwner(key: string, memory: TerminalEnvMemory | undefined): OwnedTerminalEnv | null {
-  const held = owned.get(key)
-  if (held === undefined) return null
-  const { name, value } = held.env
-  if (memory !== undefined && Object.hasOwn(memory, name) && memory[name] === value) return held
-  owned.delete(key)
-  return null
+export function cwdPath(cwd: string | { readonly path: string } | undefined): string | null {
+  if (cwd === undefined) return null
+  const path = typeof cwd === 'string' ? cwd : cwd.path
+  return path === '' ? null : path
 }
 
-function apply(): void {
-  const bound = target
-  if (bound === null) return
-  applying = true
-  try {
-    for (const key of TERMINAL_ENV_KEYS) {
-      const memory = bound.read(key)
-      const held = liveOwner(key, memory)
-      if (sameEnv(held?.env ?? null, wanted)) continue
-      const next = overlayTerminalEnv(memory, held, wanted)
-      void bound.write(key, next.memory).catch(bound.fail)
-      if (!sameMemory(bound.read(key), next.memory)) continue
-      if (next.owned === null) owned.delete(key)
-      else owned.set(key, next.owned)
-    }
-  } finally {
-    applying = false
+export function configuredCwd(value: unknown, root: string | undefined): string | null {
+  if (typeof value !== 'string' || value === '' || value.includes('${')) return null
+  if (value.startsWith('/')) return value
+  return root === undefined ? null : `${root.replace(/\/+$/, '')}/${value}`
+}
+
+const withinDeadline = <T>(work: Promise<T>, deadline: number): Promise<T | null> =>
+  new Promise((resolve) => {
+    const timer = setTimeout(
+      () => {
+        resolve(null)
+      },
+      Math.max(0, deadline - Date.now())
+    )
+    work.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      () => {
+        clearTimeout(timer)
+        resolve(null)
+      }
+    )
+  })
+
+export async function terminalEnvAt(
+  cwds: readonly (string | null)[]
+): Promise<TerminalEnvLists | null> {
+  const unique = [...new Set(cwds)]
+  const batches: (string | null)[][] = []
+  for (let start = 0; start < unique.length; start += TERMINAL_ENV_CWDS_MAX) {
+    batches.push(unique.slice(start, start + TERMINAL_ENV_CWDS_MAX))
   }
-}
-
-function schedule(): void {
-  if (scheduled) return
-  scheduled = true
-  queueMicrotask(() => {
-    scheduled = false
-    apply()
-  })
-}
-
-function receive(env: WorkbenchTerminalEnv | null): void {
-  wanted = env
-  if (env !== null) issue?.(env)
-  apply()
-}
-
-export function currentTerminalEnv(): WorkbenchTerminalEnv | null {
-  return wanted
-}
-
-export function bindIssuedTerminalEnv(record: (env: WorkbenchTerminalEnv) => void): void {
-  issue = record
-  if (wanted !== null) record(wanted)
-}
-
-export async function seedTerminalEnv(): Promise<void> {
-  window.chorusWorkbench.onTerminalEnvChanged((env) => {
-    pushCount += 1
-    receive(env)
-  })
-  const before = pushCount
-  try {
-    const env = await window.chorusWorkbench.terminalEnv()
-    if (pushCount === before) receive(env)
-  } catch {
-    return
+  if (batches.length === 0) batches.push([])
+  const deadline = Date.now() + TERMINAL_ENV_DEADLINE_MS
+  const answers = new Map<string | null, readonly WorkbenchTerminalEnv[]>()
+  for (const batch of batches) {
+    if (Date.now() >= deadline) return null
+    const lists = await withinDeadline(
+      Promise.resolve().then(() => window.chorusWorkbench.terminalEnv(batch, deadline)),
+      deadline
+    )
+    if (lists === null) return null
+    for (const [index, cwd] of batch.entries()) answers.set(cwd, lists[index] ?? [])
   }
+  return cwds.map((cwd) => answers.get(cwd) ?? [])
 }
 
-export function bindTerminalEnv(next: TerminalEnvTarget): void {
-  target = next
-  next.watch((affects) => {
-    if (!applying && TERMINAL_ENV_KEYS.some((key) => affects(key))) schedule()
-  })
-  apply()
+export async function prepareTerminalEnv(): Promise<void> {
+  await terminalEnvAt([])
+}
+
+export async function launchVariables(
+  cwd: string | null
+): Promise<readonly WorkbenchTerminalEnv[]> {
+  return (await terminalEnvAt([cwd]))?.[0] ?? []
+}
+
+export function inheritedTerminalEnv(value: unknown): TerminalEnvironment | undefined {
+  if (!isRecord(value)) return undefined
+  return Object.fromEntries(
+    Object.entries(value).filter((entry): entry is [string, string | null] =>
+      isStringOrNull(entry[1])
+    )
+  )
 }

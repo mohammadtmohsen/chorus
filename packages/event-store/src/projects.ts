@@ -1,7 +1,12 @@
 import { newProjectId, type ProjectId } from '@chorus/shared'
 import { z } from 'zod'
 import type { Database } from './port.js'
-import { RepoSettingsStore, type RepoFolder, type RepoPortRole } from './repos.js'
+import {
+  RepoSettingsStore,
+  type RepoFolder,
+  type RepoPortRole,
+  type WorktreeSetup,
+} from './repos.js'
 
 /**
  * The Project, and why it is not in the event log.
@@ -494,6 +499,15 @@ function lastSegmentOf(path: string): string {
   return trimmed.slice(cut + 1)
 }
 
+function relativeKeyOf(parent: string, key: string): string | null {
+  const separators = parent.startsWith('/') ? ['/'] : ['/', '\\']
+  for (const separator of separators) {
+    const prefix = parent.endsWith(separator) ? parent : `${parent}${separator}`
+    if (key.startsWith(prefix) && key.length > prefix.length) return key.slice(prefix.length)
+  }
+  return null
+}
+
 function childRootOf(parentRoot: string, name: string): string {
   const posix = parentRoot.startsWith('/')
   const separator = posix || parentRoot.includes('/') ? '/' : '\\'
@@ -772,13 +786,16 @@ export class ProjectStore {
 
     const move = this.db.transaction((): void => {
       const existing = this.db
-        .prepare(`SELECT id, host, canonical_key FROM projects WHERE id = @projectId`)
-        .get({ projectId }) as { id: string; host: string; canonical_key: string } | undefined
+        .prepare(
+          `SELECT id, host, canonical_key, canonical_root FROM projects WHERE id = @projectId`
+        )
+        .get({ projectId }) as
+        { id: string; host: string; canonical_key: string; canonical_root: string } | undefined
       if (existing === undefined) throw new UnknownProjectError(projectId)
       const host = existing.host
       const children = this.childFolders(host, existing.canonical_key).map((child) => ({
         key: child,
-        held: this.projectAt(host, child) !== null,
+        held: this.heldByAnother(host, child, projectId),
       }))
 
       const clash = this.db
@@ -809,7 +826,7 @@ export class ProjectStore {
         })
       const to = { key, root: parsed.canonicalRoot }
       const fromKey = existing.canonical_key
-      if (fromKey !== key && this.containedByAnother(host, fromKey, projectId)) {
+      if (fromKey !== key && this.heldByAnother(host, fromKey, projectId)) {
         this.repos.copy(host, fromKey, to)
       } else {
         this.repos.move(host, fromKey, to)
@@ -817,10 +834,12 @@ export class ProjectStore {
       if (fromKey === key) return
       for (const child of children) {
         if (child.key === key) continue
-        const root = childRootOf(
-          parsed.canonicalRoot,
-          lastSegmentOf(this.repos.rootOf(host, child.key) ?? child.key)
-        )
+        const stored = this.repos.rootOf(host, child.key)
+        const rest =
+          (stored === null ? null : relativeKeyOf(existing.canonical_root, stored)) ??
+          relativeKeyOf(fromKey, child.key) ??
+          lastSegmentOf(stored ?? child.key)
+        const root = childRootOf(parsed.canonicalRoot, rest)
         const target = { key: this.keyFor(root), root }
         if (child.held) this.repos.copy(host, child.key, target)
         else this.repos.move(host, child.key, target)
@@ -1082,6 +1101,54 @@ export class ProjectStore {
       .run({ assignedProjectId })
   }
 
+  worktreeSetup(folder: Pick<RepoFolder, 'host' | 'key'>): WorktreeSetup | null {
+    return this.repos.setupReady() ? this.repos.setupOf(folder.host, folder.key) : null
+  }
+
+  seedWorktree(main: RepoFolder, worktree: RepoFolder, now: number, devFrom: number): boolean {
+    if (!this.repos.setupReady()) return false
+    const run = this.db.transaction((): boolean => {
+      if (this.repos.setupOf(worktree.host, worktree.key).seededAt !== null) return false
+      this.repos.seed(main.host, main.key, worktree)
+      if (this.trafficOwnershipUnknown()) return false
+      const mainTraffic = this.repos.portOf(main.host, main.key, 'traffic')
+      if (
+        mainTraffic !== null &&
+        this.repos.portOf(worktree.host, worktree.key, 'traffic') === null &&
+        !this.trafficOwnershipUnknown()
+      ) {
+        try {
+          this.repos.setPort(worktree, 'traffic', this.nextFolderTrafficPort(mainTraffic))
+        } catch (error) {
+          if (!(error instanceof NoFreeTrafficPortError)) throw error
+        }
+      }
+      if (this.repos.portOf(worktree.host, worktree.key, 'dev') === null) {
+        const dev = this.nextFreePort(devFrom)
+        if (dev !== null) this.repos.setPort(worktree, 'dev', dev)
+      }
+      this.repos.markSetup(worktree.host, worktree.key, 'seeded_at', now)
+      return true
+    })
+    return run()
+  }
+
+  markWorktreeFiles(worktree: Pick<RepoFolder, 'host' | 'key'>, now: number): void {
+    if (this.repos.setupReady()) {
+      this.repos.markSetup(worktree.host, worktree.key, 'files_copied_at', now)
+    }
+  }
+
+  startWorktreeInstall(worktree: Pick<RepoFolder, 'host' | 'key'>, now: number): boolean {
+    if (!this.repos.setupReady()) return false
+    const run = this.db.transaction((): boolean => {
+      if (this.repos.setupOf(worktree.host, worktree.key).installStartedAt !== null) return false
+      this.repos.markSetup(worktree.host, worktree.key, 'install_started_at', now)
+      return true
+    })
+    return run()
+  }
+
   nextTrafficPort(projectId: string, from: number): number {
     this.require(projectId)
     return this.nextFolderTrafficPort(from)
@@ -1162,20 +1229,21 @@ export class ProjectStore {
     return { host: row.host, key: row.canonical_key, root: row.canonical_root }
   }
 
-  private containedByAnother(host: string, key: string, projectId: string): boolean {
+  private heldByAnother(host: string, key: string, projectId: string): boolean {
+    const rows = this.db
+      .prepare(`SELECT canonical_key FROM projects WHERE host = @host AND id <> @projectId`)
+      .all({ host, projectId }) as { canonical_key: string }[]
     const parent = parentKeyOf(key)
-    if (parent === null) return false
-    const row = this.db
-      .prepare(
-        `SELECT 1 AS found FROM projects
-          WHERE host = @host AND canonical_key = @parent AND id <> @projectId`
-      )
-      .get({ host, parent, projectId })
-    return row !== undefined
+    return rows.some(
+      (row) =>
+        row.canonical_key === key ||
+        row.canonical_key === parent ||
+        relativeKeyOf(row.canonical_key, key) !== null
+    )
   }
 
   private childFolders(host: string, key: string): string[] {
-    return this.repos.keysOn(host).filter((each) => parentKeyOf(each) === key)
+    return this.repos.keysOn(host).filter((each) => relativeKeyOf(key, each) !== null)
   }
 
   private projectAt(host: string, key: string): ProjectId | null {
@@ -1237,14 +1305,13 @@ export class ProjectStore {
         .get({ projectId }) as { host: string; canonical_key: string } | undefined
       if (folder === undefined) return false
       this.db.prepare(`DELETE FROM projects WHERE id = @projectId`).run({ projectId })
-      if (
-        this.projectAt(folder.host, folder.canonical_key) === null &&
-        !this.containedByAnother(folder.host, folder.canonical_key, projectId)
-      ) {
+      if (!this.heldByAnother(folder.host, folder.canonical_key, projectId)) {
         this.repos.forget(folder.host, folder.canonical_key)
       }
       for (const child of this.childFolders(folder.host, folder.canonical_key)) {
-        if (this.projectAt(folder.host, child) === null) this.repos.forget(folder.host, child)
+        if (!this.heldByAnother(folder.host, child, projectId)) {
+          this.repos.forget(folder.host, child)
+        }
       }
       return true
     })

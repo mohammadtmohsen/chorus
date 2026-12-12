@@ -56,7 +56,30 @@ export interface ChangedFile {
   readonly omittedLines?: number
 }
 
+export interface MessagePassage {
+  readonly sourceTitle: string
+  readonly text: string
+  readonly verified: boolean
+}
+
+function messagePassages(value: unknown): MessagePassage[] {
+  if (!Array.isArray(value)) return []
+  return value.filter(
+    (item: unknown): item is MessagePassage =>
+      item !== null &&
+      typeof item === 'object' &&
+      'sourceTitle' in item &&
+      typeof item.sourceTitle === 'string' &&
+      'text' in item &&
+      typeof item.text === 'string' &&
+      'verified' in item &&
+      typeof item.verified === 'boolean'
+  )
+}
+
 export interface TranscriptMessage {
+  readonly sourceSeq?: number
+  readonly passages?: readonly MessagePassage[]
   readonly key: string
   readonly actor: TranscriptEvent['actor']
   readonly kind: 'message' | 'reasoning' | 'command' | 'notice' | 'handoff' | 'tool' | 'changes'
@@ -627,14 +650,7 @@ export function applyTranscriptState(
     spend,
     usageByActor: { ...state.usageByActor },
     ...(state.task === undefined ? {} : { task: state.task, taskSyncedEpoch: view.taskEpoch }),
-    ...(state.assignment === undefined
-      ? {}
-      : {
-          assignment: {
-            linked: state.assignment.linked,
-            boundTaskId: state.assignment.boundTaskId,
-          },
-        }),
+    ...(state.assignment === undefined ? {} : { assignment: state.assignment }),
   }
 }
 
@@ -835,8 +851,11 @@ function apply(view: Mutable, event: TranscriptEvent): void {
       return
     }
 
-    case 'user.message':
+    case 'user.message': {
+      const passages = messagePassages(p['passages'])
       view.messages.push({
+        sourceSeq: event.seq,
+        ...(passages.length === 0 ? {} : { passages }),
         key:
           p['mode'] === 'discussion'
             ? `${DISCUSSION_USER_PREFIX}${event.id}`
@@ -851,6 +870,7 @@ function apply(view: Mutable, event: TranscriptEvent): void {
         status: 'complete',
       })
       return
+    }
 
     case 'agent.message.delta':
       appendStreamed(view, event, 'message', str('itemRef'), str('text'))
@@ -875,6 +895,7 @@ function apply(view: Mutable, event: TranscriptEvent): void {
       const message: TranscriptMessage = {
         key,
         eventId: event.id,
+        sourceSeq: event.seq,
         /*
          * The streamed row's time, not this event's.
          *

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { beforeEach, describe, expect, it } from 'vitest'
@@ -13,6 +13,28 @@ let env: NodeJS.ProcessEnv
 function init(path: string): void {
   mkdirSync(path, { recursive: true })
   execFileSync('git', ['init', '-b', 'main', path], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+}
+
+function commit(path: string): void {
+  execFileSync('git', ['commit', '--allow-empty', '-m', 'first'], {
+    cwd: path,
+    env: {
+      ...env,
+      GIT_AUTHOR_NAME: 'Fixture',
+      GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+      GIT_COMMITTER_NAME: 'Fixture',
+      GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+}
+
+function worktree(main: string, path: string, branch: string): void {
+  execFileSync('git', ['worktree', 'add', '-b', branch, path], {
+    cwd: main,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
 }
 
 beforeEach(() => {
@@ -65,6 +87,7 @@ describe('discoverRepos', () => {
       rootInWorkTree: false,
       root: null,
       checkouts: [],
+      worktrees: [],
       repos: [],
     })
   })
@@ -143,5 +166,31 @@ describe('discoverRepos', () => {
     const found = await discoverRepos(root, keyOf)
     expect(found.shape).toBe('multi')
     expect(found.repos.map((repo) => repo.name)).toEqual(['web', 'web--x'])
+    expect(found.repos.map((repo) => repo.worktreeOf)).toEqual([null, web])
+  })
+
+  it('lists a single checkout’s worktrees under its root, after it, and nothing outside', async () => {
+    const root = join(base, 'single')
+    init(root)
+    commit(root)
+    worktree(root, join(root, '.claude', 'worktrees', 'feature'), 'feature')
+    worktree(root, join(base, 'outside-tree'), 'outside')
+    const found = await discoverRepos(root, keyOf)
+    expect(found.shape).toBe('single')
+    expect(found.repos.map((repo) => [repo.name, repo.worktreeOf])).toEqual([
+      ['single', null],
+      ['feature', root],
+    ])
+  })
+
+  it('drops a worktree git reports as prunable', async () => {
+    const root = join(base, 'pruned')
+    init(root)
+    commit(root)
+    const gone = join(root, 'gone')
+    worktree(root, gone, 'gone')
+    rmSync(gone, { recursive: true, force: true })
+    const found = await discoverRepos(root, keyOf)
+    expect(found.repos.map((repo) => repo.name)).toEqual(['pruned'])
   })
 })

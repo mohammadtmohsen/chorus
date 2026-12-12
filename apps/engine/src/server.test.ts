@@ -19,7 +19,10 @@ import { encodeFrame, FrameReader } from './wire.js'
 import {
   CLIENT_CAPABILITIES,
   PROTOCOL_VERSION,
+  REPO_CONSOLES_CAPABILITY,
+  REPOS_CAPABILITY,
   ServerMessage,
+  TERMINAL_ENV_CAPABILITY,
   type ClientMessage,
   type EngineDescriptor,
   type Hello,
@@ -160,7 +163,7 @@ const connect = async (id?: string, workspace?: string, build?: string): Promise
   await client.welcome
   return client
 }
-const refused = async (): Promise<Client> => {
+const refused = async (capabilities: readonly string[] | null = null): Promise<Client> => {
   const descriptor = engine.descriptor
   const older = new Client(
     descriptor,
@@ -170,7 +173,7 @@ const refused = async (): Promise<Client> => {
     descriptor.token,
     false,
     { client: { kind: 'vscode' }, role: { kind: 'main' } },
-    null
+    capabilities
   )
   clients.push(older)
   await vi.waitFor(() => {
@@ -711,6 +714,80 @@ describe('engine socket and runtime', () => {
     await older.request({ kind: 'status', id: randomUUID() })
     expect(older.received.some((message) => message.kind === 'welcome')).toBe(false)
     expect((await connect()).received.some((message) => message.kind === 'welcome')).toBe(true)
+  })
+
+  it('refuses a window that asks for editor terminal variables the old way, even while busy', async () => {
+    const first = await connect()
+    const started = await room(first, 'project')
+    await first.invoke('conversation:send', {
+      conversationId: started.conversationId,
+      text: '@claude wait',
+    })
+    session(started.conversationId)?.emit({ type: 'turn.started', turnRef: 'busy' })
+    await vi.waitFor(() => {
+      expect(engine.runtime.activeWork().busy).toBe(true)
+    })
+    const older = await refused([REPOS_CAPABILITY])
+    await older.request({ kind: 'status', id: randomUUID() })
+    expect(older.received.some((message) => message.kind === 'welcome')).toBe(false)
+  })
+
+  it('refuses a window that would drop the repository of an agent’s console read', async () => {
+    const older = await refused([REPOS_CAPABILITY, TERMINAL_ENV_CAPABILITY])
+    await older.request({ kind: 'status', id: randomUUID() })
+    expect(older.received.some((message) => message.kind === 'welcome')).toBe(false)
+  })
+
+  it('refuses a window from the last build without passage support', async () => {
+    const older = await refused([
+      REPOS_CAPABILITY,
+      TERMINAL_ENV_CAPABILITY,
+      REPO_CONSOLES_CAPABILITY,
+    ])
+    await older.request({ kind: 'status', id: randomUUID() })
+    expect(older.received.some((message) => message.kind === 'welcome')).toBe(false)
+  })
+
+  it('advertises and handles a send carrying passages through the engine', async () => {
+    const client = await connect()
+    expect(await client.invoke('app:getInfo', undefined)).toMatchObject({
+      capabilities: { passages: true },
+    })
+    const source = await room(client, 'research')
+    const target = IPC_CONTRACT['conversation:begin'].response.parse(
+      await client.invoke('conversation:begin', { projectId: source.projectId })
+    )
+    await client.invoke('conversation:awaitStart', { conversationId: target.conversationId })
+    const event = engine.runtime.store.append({
+      conversationId: source.conversationId,
+      actor: 'claude',
+      payload: { type: 'agent.message.completed', itemRef: 'reply', text: 'Use the mobile fix.' },
+    })
+    if (event === null) throw new Error('Missing source reply')
+    const passId = randomUUID()
+    await client.invoke('conversation:passPassage', {
+      passId,
+      sourceConversationId: source.conversationId,
+      sourceEventIds: [event.id],
+      text: 'Use the mobile fix.',
+      wholeReply: true,
+      conversationId: target.conversationId,
+    })
+    const message = {
+      conversationId: target.conversationId,
+      text: '@claude Continue.',
+      passageIds: [passId],
+    }
+    expect(await client.invoke('conversation:sendWithPassages', message)).toEqual({
+      targets: ['claude'],
+    })
+    expect(await client.invoke('conversation:sendWithPassages', message)).toEqual({
+      targets: [],
+      stale: true,
+    })
+    expect(
+      await client.invoke('conversation:passages', { conversationId: target.conversationId })
+    ).toEqual({ passages: [] })
   })
 
   it('does not let a window refused only for lacking repositories shut it down', async () => {

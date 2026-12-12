@@ -47,6 +47,7 @@ export const RunProcessShape = z.discriminatedUnion('kind', [
     token: z.number().int(),
     active: RunCommandShape,
     pgid: z.number().int(),
+    ready: z.boolean().optional(),
   }),
   z.object({ kind: z.literal('stopping'), token: z.number().int(), active: RunCommandShape }),
   z.object({
@@ -77,12 +78,20 @@ export const DevPortRefusalShape = z.object({
 })
 export type DevPortRefusal = z.infer<typeof DevPortRefusalShape>
 
+export const RunAppShape = z.object({
+  kind: z.enum(['web', 'mobile']),
+  deviceUrl: z.string().max(2048).nullable(),
+})
+export type RunApp = z.infer<typeof RunAppShape>
+
 export const RunStateShape = RunSnapshotShape.extend({
   commands: RunCommandsShape.nullable(),
   available: z.boolean(),
   devPort: z.number().int().nullable().optional(),
   devPortSuggestion: z.number().int().nullable().optional(),
   devPortRefused: DevPortRefusalShape.optional(),
+  app: RunAppShape.nullable().optional(),
+  origin: z.string().max(2048).nullable().optional(),
 })
 export type RunState = z.infer<typeof RunStateShape>
 

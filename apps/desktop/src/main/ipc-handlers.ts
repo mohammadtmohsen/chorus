@@ -13,6 +13,7 @@ import {
   ATTENTION_PUSH_CHANNEL,
   CONTEXT_PUSH_CHANNEL,
   CONVERSATION_NOTE_PUSH_CHANNEL,
+  CONVERSATION_PASSAGES_PUSH_CHANNEL,
   ConversationNoteJournalRequest,
   ConversationNoteJournalResponse,
   EVENTS_PUSH_CHANNEL,
@@ -272,15 +273,29 @@ export function buildHandlers(runtime: ChorusRuntime, ports: IpcHost): IpcHandle
       runtime.awaitStart(request.conversationId),
 
     'conversation:send': async (request: IpcRequest<'conversation:send'>) => {
-      const { targets } = await runtime.send(
+      const { targets, stale } = await runtime.send(
         request.conversationId,
         request.text,
         request.intent,
-        request.mode
+        request.mode,
+        request.passageIds
       )
       // Copied out of the readonly domain type; the IPC boundary is plain JSON.
-      return { targets: [...targets] }
+      return { targets: [...targets], ...(stale === true ? { stale } : {}) }
     },
+
+    'conversation:passPassage': (request: IpcRequest<'conversation:passPassage'>) =>
+      Promise.resolve(runtime.passPassage(request)),
+    'conversation:passages': (request: IpcRequest<'conversation:passages'>) =>
+      Promise.resolve(runtime.readPassages(request.conversationId)),
+    'conversation:dismissPassage': (request: IpcRequest<'conversation:dismissPassage'>) =>
+      Promise.resolve({ ok: runtime.dismissPassage(request.conversationId, request.passageId) }),
+    'conversation:find': (request: IpcRequest<'conversation:find'>) =>
+      Promise.resolve(runtime.findConversations(request)),
+    'conversation:revealPassage': (request: IpcRequest<'conversation:revealPassage'>) =>
+      Promise.resolve({
+        open: runtime.isConversationOpen(request.projectId, request.conversationId),
+      }),
 
     'conversation:interrupt': async (request: { conversationId: string }) => {
       await runtime.interrupt(request.conversationId)
@@ -430,10 +445,8 @@ export function buildHandlers(runtime: ChorusRuntime, ports: IpcHost): IpcHandle
       return Promise.resolve(OK)
     },
 
-    'workbench:terminalEnvFor': (request: IpcRequest<'workbench:terminalEnvFor'>) =>
-      request.ensure === true
-        ? runtime.ensureTerminalEnv(request.place)
-        : Promise.resolve(runtime.terminalEnvFor(request.place)),
+    'workbench:terminalEnvAt': (request: IpcRequest<'workbench:terminalEnvAt'>) =>
+      runtime.terminalEnvAt(request.place, request.cwds),
 
     'project:rename': (request: { projectId: string; name: string }) =>
       Promise.resolve(runtime.renameProject(request.projectId, request.name)),
@@ -1084,6 +1097,7 @@ function toTranscriptState(
           assignment: {
             linked: state.assignment.linked,
             boundTaskId: state.assignment.boundTaskId,
+            ...(state.assignment.parent === undefined ? {} : { parent: state.assignment.parent }),
           },
         }),
     usageByActor: { ...state.usageByActor },
@@ -1201,6 +1215,17 @@ export function forwardTasksToRenderer(runtime: ChorusRuntime, ports: ShellDeliv
   runtime.onTasksReported((push) => {
     for (const window of ports.clients()) {
       if (!window.isGone()) window.send(TASKS_PUSH_CHANNEL, push)
+    }
+  })
+}
+
+export function forwardPassagesToRenderer(
+  runtime: ChorusRuntime,
+  ports: ShellDelivery
+): () => void {
+  return runtime.onPassagesChanged((push) => {
+    for (const window of ports.clients()) {
+      if (!window.isGone()) window.send(CONVERSATION_PASSAGES_PUSH_CHANNEL, push)
     }
   })
 }

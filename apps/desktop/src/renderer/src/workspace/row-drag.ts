@@ -4,13 +4,14 @@ import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerE
 import {
   BOX_WIDTH,
   CONSOLE_WIDTH,
+  REPOSITORY_WIDTH,
   DEVTOOLS_WIDTH,
   EDITOR_WIDTH,
   GIT_WIDTH,
   PROJECT_TERMINAL_WIDTH,
   TRAFFIC_WIDTH,
 } from '../../../shared/workspace-layout.js'
-import { continuousRowBridge } from '../host-resources.js'
+import { continuousRowBridge, rowWheelDistance } from '../host-resources.js'
 import { horizontalRowWheel } from './viewport.js'
 import { clampEditorWidth, pushDivider } from './layout.js'
 
@@ -99,7 +100,7 @@ export function routeRowWheel(row: HTMLElement, paneId: string, touch: () => voi
       return
     }
     if (continuousRowBridge()?.wheel(paneId, delta) === true) return
-    row.scrollLeft += delta
+    row.scrollLeft += rowWheelDistance(delta)
   }
   const onScroll = (): void => {
     continuousRowBridge()?.rowMoved(paneId)
@@ -187,9 +188,11 @@ export interface RowWidths {
   readonly console: number | null
   readonly devtools: number | null
   readonly git: number | null
+  readonly repos: number | null
 }
 
-type RowItemKind = 'box' | 'traffic' | 'terminal' | 'console' | 'devtools' | 'git' | 'fixed'
+type RowItemKind =
+  'box' | 'traffic' | 'terminal' | 'console' | 'devtools' | 'git' | 'repos' | 'fixed'
 
 interface RowItems {
   readonly kinds: readonly RowItemKind[]
@@ -208,6 +211,7 @@ function rowItemKind(element: Element): RowItemKind {
   if (element.classList.contains('project-terminal-box')) return 'terminal'
   if (element.classList.contains('devtools-box')) return 'devtools'
   if (element.classList.contains('git-box')) return 'git'
+  if (element.classList.contains('repository-box')) return 'repos'
   return 'fixed'
 }
 
@@ -230,6 +234,7 @@ function rowItems(sash: HTMLElement): RowItems | null {
     if (kind === 'console') return CONSOLE_WIDTH.min
     if (kind === 'devtools') return DEVTOOLS_WIDTH.min
     if (kind === 'git') return GIT_WIDTH.min
+    if (kind === 'repos') return REPOSITORY_WIDTH.min
     return frozen[at] ?? 0
   })
   const index = children.slice(0, children.indexOf(sash)).filter((child) => !isSash(child)).length
@@ -242,6 +247,7 @@ function rowWidths(items: RowItems, pushed: readonly number[]): RowWidths {
   const consoleAt = items.kinds.indexOf('console')
   const devtoolsAt = items.kinds.indexOf('devtools')
   const gitAt = items.kinds.indexOf('git')
+  const reposAt = items.kinds.indexOf('repos')
   return {
     boxes: pushed.filter((_, at) => items.kinds[at] === 'box'),
     traffic: trafficAt < 0 ? null : (pushed[trafficAt] ?? null),
@@ -249,6 +255,7 @@ function rowWidths(items: RowItems, pushed: readonly number[]): RowWidths {
     console: consoleAt < 0 ? null : (pushed[consoleAt] ?? null),
     devtools: devtoolsAt < 0 ? null : (pushed[devtoolsAt] ?? null),
     git: gitAt < 0 ? null : (pushed[gitAt] ?? null),
+    repos: reposAt < 0 ? null : (pushed[reposAt] ?? null),
   }
 }
 

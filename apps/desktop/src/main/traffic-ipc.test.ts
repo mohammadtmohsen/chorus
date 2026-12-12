@@ -403,6 +403,41 @@ describe('traffic ipc subscriptions', () => {
     expect(pushes(sent)).toEqual([])
     expect(deliveredTo(second.sent)).toEqual([surviving])
   })
+
+  it('opens nothing for a window that closed while its repository was being found', async () => {
+    const { sender } = fakeWindow(9)
+    const client = electronShellClient(sender as unknown as WebContents)
+    let ipc: InstanceType<typeof TrafficIpc> | null = null
+    ipc = new TrafficIpc(
+      {
+        registry: {
+          subscribe: () => () => undefined,
+          open: () => ({ captureId: CAPTURE, seq: 0, rows: [] }),
+          state: () => state,
+        } as never,
+        repos: {
+          resolveOpen: () => {
+            ipc?.releaseShell(client)
+            return Promise.resolve({
+              kind: 'repo' as const,
+              repo: { id: '/p/web', root: '/p/web', name: 'web', worktreeOf: null },
+              atRoot: false,
+              projectRoot: '/p',
+            })
+          },
+        },
+        isAdopted: () => true,
+        legacy: () => legacy,
+        decideLegacy: () => undefined,
+      },
+      electronIpcRegistrar
+    )
+    ipc.registerShell(client, { kind: 'main' })
+    const event = { sender, senderFrame: sender['senderFrame'] }
+    await expect(
+      call('traffic:attach', event, { projectId: PROJECT, repo: '/p/web' })
+    ).rejects.toThrow('not this shell’s')
+  })
 })
 
 describe('manual capture beside a managed run', () => {

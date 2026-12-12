@@ -5,7 +5,14 @@ import { WindowRole } from '../../desktop/src/shared/detached-window-ipc.js'
 
 export const PROTOCOL_VERSION = 3
 export const REPOS_CAPABILITY = 'repos'
-export const CLIENT_CAPABILITIES: readonly string[] = [REPOS_CAPABILITY]
+export const TERMINAL_ENV_CAPABILITY = 'terminal-env-at'
+export const REPO_CONSOLES_CAPABILITY = 'repo-consoles'
+export const CLIENT_CAPABILITIES: readonly string[] = [
+  REPOS_CAPABILITY,
+  TERMINAL_ENV_CAPABILITY,
+  REPO_CONSOLES_CAPABILITY,
+  'passages',
+]
 export const MAX_FRAME_BYTES = 64 * 1024 * 1024
 export const PERSON_PACED_CHANNELS: ReadonlySet<string> = new Set([
   'project:adopt',

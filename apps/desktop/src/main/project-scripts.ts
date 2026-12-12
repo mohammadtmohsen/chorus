@@ -121,11 +121,46 @@ function scriptNames(manifest: Record<string, unknown> | null): string[] {
     .map(([name]) => name)
 }
 
-function declaresExpo(manifest: Record<string, unknown> | null): boolean {
+function declares(manifest: Record<string, unknown> | null, name: string): boolean {
   return ['dependencies', 'devDependencies'].some((field) => {
     const dependencies = manifest?.[field]
-    return isRecord(dependencies) && Object.hasOwn(dependencies, 'expo')
+    return isRecord(dependencies) && Object.hasOwn(dependencies, name)
   })
+}
+
+function declaresExpo(manifest: Record<string, unknown> | null): boolean {
+  return declares(manifest, 'expo')
+}
+
+async function expoScheme(root: string): Promise<string | null> {
+  const text = await readBounded(join(root, 'app.json'), PACKAGE_JSON_LIMIT)
+  if (text === null) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return null
+  }
+  const expo = isRecord(parsed) ? parsed['expo'] : null
+  const scheme = isRecord(expo) ? expo['scheme'] : null
+  const first = Array.isArray(scheme) ? (scheme as unknown[])[0] : scheme
+  return typeof first === 'string' && /^[a-z][a-z0-9+.-]*$/i.test(first) ? first : null
+}
+
+export interface DetectedApp {
+  readonly expo: boolean
+  readonly devClient: boolean
+  readonly scheme: string | null
+}
+
+export async function detectApp(root: string): Promise<DetectedApp> {
+  const manifest = await readManifest(root)
+  if (!declaresExpo(manifest)) return { expo: false, devClient: false, scheme: null }
+  return {
+    expo: true,
+    devClient: declares(manifest, 'expo-dev-client'),
+    scheme: await expoScheme(root),
+  }
 }
 
 async function presentLockfiles(

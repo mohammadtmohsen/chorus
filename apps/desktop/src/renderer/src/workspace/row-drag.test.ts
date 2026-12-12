@@ -200,6 +200,7 @@ describe('dragging a row divider', () => {
         console: null,
         devtools: null,
         git: null,
+        repos: null,
       },
       {
         boxes: [500, 500],
@@ -208,6 +209,7 @@ describe('dragging a row divider', () => {
         console: null,
         devtools: null,
         git: null,
+        repos: null,
       },
     ])
     expect(commits).toBe(1)
@@ -235,7 +237,15 @@ describe('dragging a row divider', () => {
     release(divider)
 
     expect(applied).toEqual([
-      { boxes: [500], traffic: 540, terminal: null, console: null, devtools: null, git: null },
+      {
+        boxes: [500],
+        traffic: 540,
+        terminal: null,
+        console: null,
+        devtools: null,
+        git: null,
+        repos: null,
+      },
     ])
   })
 })
@@ -265,7 +275,15 @@ describe('the run terminal pane in the row', () => {
     release(divider)
 
     expect(applied).toEqual([
-      { boxes: [500], traffic: 500, terminal: 680, console: null, devtools: null, git: null },
+      {
+        boxes: [500],
+        traffic: 500,
+        terminal: 680,
+        console: null,
+        devtools: null,
+        git: null,
+        repos: null,
+      },
     ])
   })
 
@@ -293,7 +311,15 @@ describe('the run terminal pane in the row', () => {
     )
 
     expect(applied).toEqual([
-      { boxes: [], traffic: 840, terminal: 640, console: null, devtools: null, git: null },
+      {
+        boxes: [],
+        traffic: 840,
+        terminal: 640,
+        console: null,
+        devtools: null,
+        git: null,
+        repos: null,
+      },
     ])
   })
 
@@ -319,7 +345,15 @@ describe('the run terminal pane in the row', () => {
     release(divider)
 
     expect(applied).toEqual([
-      { boxes: [box], traffic: 800, terminal, console: null, devtools: null, git: null },
+      {
+        boxes: [box],
+        traffic: 800,
+        terminal,
+        console: null,
+        devtools: null,
+        git: null,
+        repos: null,
+      },
     ])
   })
 })
@@ -362,8 +396,24 @@ describe('nudging a row divider from the keyboard', () => {
     stepRow(left.event, apply)
 
     expect(applied).toEqual([
-      { boxes: [708], traffic: 800, terminal: null, console: null, devtools: null, git: null },
-      { boxes: [660], traffic: 800, terminal: null, console: null, devtools: null, git: null },
+      {
+        boxes: [708],
+        traffic: 800,
+        terminal: null,
+        console: null,
+        devtools: null,
+        git: null,
+        repos: null,
+      },
+      {
+        boxes: [660],
+        traffic: 800,
+        terminal: null,
+        console: null,
+        devtools: null,
+        git: null,
+        repos: null,
+      },
     ])
     expect(right.prevented()).toBe(true)
     expect(left.prevented()).toBe(true)
@@ -385,7 +435,15 @@ describe('nudging a row divider from the keyboard', () => {
     })
 
     expect(applied).toEqual([
-      { boxes: [500], traffic: 540, terminal: null, console: null, devtools: null, git: null },
+      {
+        boxes: [500],
+        traffic: 540,
+        terminal: null,
+        console: null,
+        devtools: null,
+        git: null,
+        repos: null,
+      },
     ])
   })
 
@@ -426,11 +484,11 @@ describe('swiping along the row', () => {
 
     expect(swipe(transcript, { deltaX: 60, deltaY: 4 }).defaultPrevented).toBe(true)
     expect(swipe(transcript, { deltaY: 30, shiftKey: true }).defaultPrevented).toBe(true)
-    expect(scroller.scrollLeft).toBe(90)
+    expect(scroller.scrollLeft).toBe(180)
 
     expect(swipe(transcript, { deltaY: 80 }).defaultPrevented).toBe(false)
     expect(swipe(transcript, { deltaX: 60, ctrlKey: true }).defaultPrevented).toBe(false)
-    expect(scroller.scrollLeft).toBe(90)
+    expect(scroller.scrollLeft).toBe(180)
     stop()
   })
 
@@ -449,7 +507,7 @@ describe('swiping along the row', () => {
     swipe(request, { deltaX: 50 })
     swipe(code, { deltaX: 70 })
 
-    expect(scroller.scrollLeft).toBe(120)
+    expect(scroller.scrollLeft).toBe(240)
     expect(panes.scrollLeft).toBe(0)
     expect(code.scrollLeft).toBe(0)
     expect(reachedInside).toBe(0)
@@ -497,7 +555,7 @@ describe('swiping along the row', () => {
 
       expect(atEnd.scrollLeft).toBe(600)
       expect(atStart.scrollLeft).toBe(0)
-      expect(scroller.scrollLeft).toBe(470)
+      expect(scroller.scrollLeft).toBe(440)
       stop()
     })
 
@@ -510,7 +568,7 @@ describe('swiping along the row', () => {
       swipe(tabs, { deltaY: 20, shiftKey: true })
 
       expect(tabs.scrollLeft).toBe(0)
-      expect(scroller.scrollLeft).toBe(70)
+      expect(scroller.scrollLeft).toBe(140)
       stop()
     })
 

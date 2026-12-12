@@ -1,7 +1,8 @@
 import { testHostPorts } from './test-host-ports.js'
 import type { AgentAdapter } from '@chorus/agent-protocol'
-import { FakeAdapter, type FakeAgentSession } from '@chorus/orchestrator'
+import { ConversationService, FakeAdapter, type FakeAgentSession } from '@chorus/orchestrator'
 import { AGENT_IDS, Logger, newApprovalId, newUserInputId, type AgentId } from '@chorus/shared'
+import { randomUUID } from 'node:crypto'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1571,5 +1572,226 @@ describe('Chat request provenance', () => {
     const round = statuses().filter((status) => status.agentId === 'claude')
     expect(round.map((status) => status.phase)).toEqual(['waiting', 'error'])
     expect(round.every((status) => status.from === 'codex')).toBe(true)
+  })
+})
+
+describe('passing context between chats', () => {
+  const source = 'mobile-research'
+  const reply = 'The **mobile fix** is ready. Ask @codex for details.'
+
+  function openProject(): string {
+    const active = runtime.activeSessions().find((chat) => chat.conversationId === conversationId)
+    if (active === undefined) throw new Error('Missing open chat')
+    return active.projectId
+  }
+
+  function research() {
+    runtime.store.append({
+      conversationId: source,
+      actor: 'user',
+      payload: { type: 'conversation.created', projectId: openProject(), title: 'Mobile research' },
+    })
+    const event = runtime.store.append({
+      conversationId: source,
+      actor: 'claude',
+      payload: { type: 'agent.message.completed', itemRef: 'mobile-fix', text: reply },
+    })
+    if (event === null) throw new Error('Missing research reply')
+    return {
+      passId: randomUUID(),
+      sourceConversationId: source,
+      sourceEventIds: [event.id] as [string],
+      text: 'A whole reply comes from the log.',
+      wholeReply: true,
+      conversationId,
+    }
+  }
+
+  it('attributes a stored reply, a rendered selection and a user-supplied selection', () => {
+    const whole = research()
+    const selection = {
+      ...whole,
+      passId: randomUUID(),
+      text: 'The mobile fix is ready.',
+      wholeReply: false,
+    }
+    const supplied = { ...selection, passId: randomUUID(), text: 'The tests finished.' }
+    const changed = vi.fn()
+    const unsubscribe = runtime.onPassagesChanged(changed)
+    expect(runtime.passPassage(whole).open).toBe(true)
+    runtime.passPassage(whole)
+    runtime.passPassage(selection)
+    runtime.passPassage(supplied)
+    expect(changed).toHaveBeenCalledTimes(3)
+    expect(runtime.store.pendingPassage(conversationId, whole.passId)).toMatchObject({
+      verified: true,
+      text: reply,
+    })
+    expect(runtime.store.pendingPassage(conversationId, selection.passId)).toMatchObject({
+      verified: true,
+      text: selection.text,
+    })
+    expect(runtime.store.pendingPassage(conversationId, supplied.passId)).toMatchObject({
+      verified: false,
+      text: supplied.text,
+    })
+    expect(runtime.dismissPassage(conversationId, supplied.passId)).toBe(true)
+    expect(runtime.dismissPassage(conversationId, supplied.passId)).toBe(false)
+    expect(changed).toHaveBeenCalledTimes(4)
+    unsubscribe()
+  })
+
+  it('refuses asides, a missing source or destination, the same chat, another project and unrelated events', () => {
+    const request = research()
+    runtime.store.append({
+      conversationId: 'aside',
+      actor: 'user',
+      payload: {
+        type: 'conversation.created',
+        projectId: openProject(),
+        title: 'Side question',
+        aside: { parentId: source, sourceEventId: request.sourceEventIds[0], purpose: 'question' },
+      },
+    })
+    runtime.store.append({
+      conversationId: 'elsewhere',
+      actor: 'user',
+      payload: { type: 'conversation.created', projectId: 'chorus', title: 'Another project' },
+    })
+    for (const overrides of [
+      { conversationId: 'aside' },
+      { sourceConversationId: 'aside' },
+      { sourceConversationId: 'missing' },
+      { conversationId: 'missing' },
+      { conversationId: source },
+      { conversationId: 'elsewhere' },
+      { sourceEventIds: ['unrelated'] },
+    ]) {
+      expect(() => runtime.passPassage({ ...request, ...overrides })).toThrow()
+    }
+    expect(runtime.readPassages(conversationId).passages).toEqual([])
+  })
+
+  it('stores a passage for a closed chat without opening it', () => {
+    const request = research()
+    const event = runtime.store.append({
+      conversationId,
+      actor: 'user',
+      payload: { type: 'user.message', text: 'Use the release checklist' },
+    })
+    if (event === null) throw new Error('Missing source message')
+    expect(
+      runtime.passPassage({
+        ...request,
+        sourceConversationId: conversationId,
+        sourceEventIds: [event.id],
+        conversationId: source,
+        text: 'release checklist',
+        wholeReply: false,
+      })
+    ).toEqual({ projectId: openProject(), title: 'Mobile research', open: false })
+    expect(runtime.isConversationOpen(openProject(), source)).toBe(false)
+    expect(runtime.readPassages(source).passages).toHaveLength(1)
+  })
+
+  it('searches only the source chat’s project', () => {
+    research()
+    runtime.store.append({
+      conversationId: 'elsewhere-search',
+      actor: 'user',
+      payload: { type: 'conversation.created', projectId: 'chorus', title: 'Mobile research' },
+    })
+    const found = runtime.findConversations({
+      query: 'Mobile research',
+      page: 0,
+      excludeConversationId: conversationId,
+    })
+    expect(found.conversations.map((chat) => chat.conversationId)).toEqual([source])
+    expect(
+      runtime.findConversations({ query: 'Mobile', page: 0, excludeConversationId: 'missing' })
+    ).toEqual({ conversations: [], more: false })
+  })
+
+  it('can find and reopen an older destination after 200 newer chats were created', async () => {
+    const active = runtime.activeSessions().find((chat) => chat.conversationId === conversationId)
+    if (active === undefined) throw new Error('Missing open chat')
+    const { projectId } = active
+    const target = randomUUID()
+    runtime.store.append(
+      {
+        conversationId: target,
+        actor: 'user',
+        payload: { type: 'conversation.created', projectId, title: 'Archived hotfix' },
+      },
+      1
+    )
+    for (let i = 0; i < 201; i++) {
+      runtime.store.append(
+        {
+          conversationId: randomUUID(),
+          actor: 'user',
+          payload: { type: 'conversation.created', projectId, title: 'Newer chat' },
+        },
+        2
+      )
+    }
+    const request = research()
+    expect(runtime.passPassage({ ...request, conversationId: target }).open).toBe(false)
+    expect(runtime.findConversations({ query: 'Archived hotfix', page: 0 }).conversations).toEqual([
+      expect.objectContaining({ conversationId: target, open: false }),
+    ])
+    expect((await runtime.reopenConversation(target)).conversationId).toBe(target)
+    expect(runtime.readPassages(target).passages.map((head) => head.passageId)).toEqual([
+      request.passId,
+    ])
+  })
+
+  it('routes on typed text and delivers the same attributed passage in recovery', async () => {
+    const request = research()
+    runtime.passPassage(request)
+    const delivery = vi.spyOn(ConversationService.prototype, 'deliver')
+    try {
+      const ids = [request.passId]
+      const send = () =>
+        runtime.send(conversationId, '@claude Review the release.', undefined, 'work', ids)
+      expect(await send()).toEqual({ targets: ['claude'] })
+      const attributed = 'From the chat “Mobile research”'
+      const prompt = primarySession(conversationId, 'claude').sent.at(-1)?.text
+      expect(prompt).toContain(attributed)
+      expect(prompt).toContain(reply)
+      const recovery = delivery.mock.calls.at(-1)?.[1]
+      expect(recovery).toContain(attributed)
+      expect(recovery).toContain(reply)
+      expect(primarySession(conversationId, 'codex').sent).toHaveLength(0)
+      expect(await send()).toEqual({ targets: [], stale: true })
+      expect(delivery).toHaveBeenCalledTimes(1)
+    } finally {
+      delivery.mockRestore()
+    }
+  })
+
+  it.each(['ask', 'discussion'] as const)('includes a passed reply in %s mode', async (mode) => {
+    const { adapter } = await working('claude')
+    const request = research()
+    runtime.passPassage(request)
+    const answer = await runtime.send(conversationId, '@claude What changed?', undefined, mode, [
+      request.passId,
+    ])
+    expect(answer.targets).toEqual(['claude'])
+    await vi.waitFor(() => {
+      const reader = mode === 'ask' ? adapter.forked.at(-1)?.session : discussions('claude').at(-1)
+      expect(reader?.sent.at(-1)?.text).toContain(reply)
+    })
+  })
+
+  it('keeps selected passages pending for Status and Stop', async () => {
+    const request = research()
+    runtime.passPassage(request)
+    for (const text of ['@claude /status', '@claude /stop']) {
+      await runtime.send(conversationId, text, undefined, 'auto', [request.passId])
+      expect(runtime.readPassages(conversationId).passages.map((head) => head.passageId)).toEqual([
+        request.passId,
+      ])
+    }
   })
 })

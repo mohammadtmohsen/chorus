@@ -19,15 +19,19 @@ import {
   CLOSED_TERMINAL_PANEL,
   DEVTOOLS_WIDTH,
   GIT_WIDTH,
+  BROWSER_TABS_MAX,
+  BROWSER_TAB_TITLE_MAX,
   PROJECT_TERMINAL_WIDTH,
   TRAFFIC_WIDTH,
   WEB_TAB_NAME_MAX,
   WEB_TABS_MAX,
   WorkspaceSnapshot,
+  type ProjectLayoutSlice,
 } from '../../../shared/workspace-layout.js'
 import {
   activateTab,
   clampConsoleWidth,
+  clampRepositoryWidth,
   clampDevtoolsWidth,
   clampEditorWidthFraction,
   clampGitWidth,
@@ -251,7 +255,8 @@ export interface WorkspaceActions {
         string,
         { readonly approvalIds: readonly string[]; readonly questionIds: readonly string[] }
       >
-    >
+    >,
+    adoptedProjectIds?: readonly string[]
   ) => void
   /** Opens a **project** tab. Conversations live inside one; they are not tabs. */
   openProject: (projectId: string, paneId?: string) => void
@@ -354,6 +359,13 @@ export interface WorkspaceActions {
   replaceConversation: (projectId: string, previousId: string, nextId: string) => boolean
   setEditorWidthFraction: (projectId: string, fraction: number) => void
   setConsoleWidth: (projectId: string, width: number) => void
+  setRepositoryWidth: (projectId: string, width: number) => void
+  openBrowserTab: (projectId: string) => string | null
+  closeBrowserTab: (projectId: string, tabId: string) => void
+  focusBrowserTab: (projectId: string, tabId: string) => void
+  setBrowserTabTitle: (projectId: string, tabId: string, title: string) => void
+  selectRepo: (projectId: string, repo: string | null) => void
+  relocateRepos: (projectId: string, from: string, to: string) => void
   setDevtoolsWidth: (projectId: string, width: number) => void
   setDevtoolsCollapsed: (projectId: string, collapsed: boolean) => void
   setGitWidth: (projectId: string, width: number) => void
@@ -508,6 +520,50 @@ function activateTerminalTab(panel: TerminalPanelState, id: string): TerminalPan
   return { ...panel, activeId: id }
 }
 
+export function movedRepo(from: string, to: string): (repo: string) => string {
+  const before = from.slice(from.indexOf('\u0000') + 1)
+  const after = to.slice(to.indexOf('\u0000') + 1)
+  const under = (folder: string, repo: string): boolean =>
+    ['/', '\\'].some((separator) =>
+      repo.startsWith(folder.endsWith(separator) ? folder : `${folder}${separator}`)
+    )
+  const inward = under(before, after)
+  return (repo) => {
+    if (inward && (repo === after || under(after, repo))) return repo
+    if (repo === before) return after
+    for (const separator of ['/', '\\']) {
+      const prefix = before.endsWith(separator) ? before : `${before}${separator}`
+      if (!repo.startsWith(prefix)) continue
+      const base = after.endsWith(separator) ? after : `${after}${separator}`
+      return `${base}${repo.slice(prefix.length)}`
+    }
+    return repo
+  }
+}
+
+export function relocatedSlice(
+  slice: ProjectLayoutSlice,
+  from: string,
+  to: string
+): ProjectLayoutSlice {
+  const moved = movedRepo(from, to)
+  const terminal = slice.projectTerminal
+  return {
+    ...slice,
+    ...(slice.selectedRepo === undefined ? {} : { selectedRepo: moved(slice.selectedRepo) }),
+    ...(terminal === undefined
+      ? {}
+      : {
+          projectTerminal: {
+            ...terminal,
+            shells: terminal.shells.map((shell) =>
+              shell.repo === undefined ? shell : { ...shell, repo: moved(shell.repo) }
+            ),
+          },
+        }),
+  }
+}
+
 function snapshot(state: WorkspaceStore): WorkspaceSnapshot {
   return {
     layout: state.layout,
@@ -525,6 +581,9 @@ function snapshot(state: WorkspaceStore): WorkspaceSnapshot {
     rowScroll: state.rowScroll,
     editorWidthFractions: state.editorWidthFractions,
     consoleWidths: state.consoleWidths,
+    repositoryWidths: state.repositoryWidths,
+    browserTabs: state.browserTabs,
+    selectedRepos: state.selectedRepos,
     terminals: state.terminals,
     globalTerminal: state.globalTerminal,
     webTabs: state.webTabs,
@@ -780,12 +839,13 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
         projectIds,
         unreadByConversation = {},
         conversationsByProject = {},
-        pendingByConversation = {}
+        pendingByConversation = {},
+        adoptedProjectIds = []
       ) => {
         const repaired = reconcileWorkspace(
           saved,
           conversationIds,
-          projectIds,
+          saved === null ? projectIds : [...projectIds, ...adoptedProjectIds],
           conversationsByProject
         )
         set({
@@ -1137,10 +1197,103 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
           editorWidthFractions: { ...state.editorWidthFractions, [projectId]: fraction },
         }))
       },
+      selectRepo: (projectId, repo) => {
+        if ((get().selectedRepos[projectId] ?? null) === repo) return
+        set((state) => {
+          const rest = Object.fromEntries(
+            Object.entries(state.selectedRepos).filter(([id]) => id !== projectId)
+          )
+          return { selectedRepos: repo === null ? rest : { ...rest, [projectId]: repo } }
+        })
+      },
+      relocateRepos: (projectId, from, to) => {
+        const moved = movedRepo(from, to)
+        set((state) => {
+          const selected = state.selectedRepos[projectId]
+          const terminal = state.projectTerminals[projectId]
+          return {
+            selectedRepos:
+              selected === undefined
+                ? state.selectedRepos
+                : { ...state.selectedRepos, [projectId]: moved(selected) },
+            projectTerminals:
+              terminal === undefined
+                ? state.projectTerminals
+                : {
+                    ...state.projectTerminals,
+                    [projectId]: {
+                      ...terminal,
+                      shells: terminal.shells.map((shell) =>
+                        shell.repo === undefined ? shell : { ...shell, repo: moved(shell.repo) }
+                      ),
+                    },
+                  },
+          }
+        })
+      },
       setConsoleWidth: (projectId, value) => {
         const width = clampConsoleWidth(value)
         if (get().consoleWidths[projectId] === width) return
         set((state) => ({ consoleWidths: { ...state.consoleWidths, [projectId]: width } }))
+      },
+      setRepositoryWidth: (projectId, value) => {
+        const width = clampRepositoryWidth(value)
+        if (get().repositoryWidths[projectId] === width) return
+        set((state) => ({ repositoryWidths: { ...state.repositoryWidths, [projectId]: width } }))
+      },
+      openBrowserTab: (projectId) => {
+        const current = get().browserTabs[projectId]?.tabs ?? []
+        if (current.length >= BROWSER_TABS_MAX) return null
+        const id = crypto.randomUUID()
+        set((state) => ({
+          browserTabs: {
+            ...state.browserTabs,
+            [projectId]: { tabs: [...current, { id }], activeId: id },
+          },
+        }))
+        return id
+      },
+      closeBrowserTab: (projectId, tabId) => {
+        const current = get().browserTabs[projectId]
+        if (current === undefined) return
+        const at = current.tabs.findIndex((tab) => tab.id === tabId)
+        if (at < 0) return
+        const tabs = current.tabs.filter((tab) => tab.id !== tabId)
+        const fresh = tabs.length === 0 ? crypto.randomUUID() : null
+        const next =
+          fresh !== null
+            ? { tabs: [{ id: fresh }], activeId: fresh }
+            : {
+                tabs,
+                activeId:
+                  current.activeId === tabId
+                    ? ((tabs[at] ?? tabs[at - 1])?.id ?? null)
+                    : current.activeId,
+              }
+        set((state) => ({ browserTabs: { ...state.browserTabs, [projectId]: next } }))
+      },
+      focusBrowserTab: (projectId, tabId) => {
+        const current = get().browserTabs[projectId]
+        if (current === undefined || current.activeId === tabId) return
+        if (!current.tabs.some((tab) => tab.id === tabId)) return
+        set((state) => ({
+          browserTabs: { ...state.browserTabs, [projectId]: { ...current, activeId: tabId } },
+        }))
+      },
+      setBrowserTabTitle: (projectId, tabId, value) => {
+        const current = get().browserTabs[projectId]
+        const title = value.slice(0, BROWSER_TAB_TITLE_MAX)
+        const tab = current?.tabs.find((each) => each.id === tabId)
+        if (current === undefined || tab === undefined || tab.title === title) return
+        set((state) => ({
+          browserTabs: {
+            ...state.browserTabs,
+            [projectId]: {
+              ...current,
+              tabs: current.tabs.map((each) => (each.id === tabId ? { ...each, title } : each)),
+            },
+          },
+        }))
       },
       setDevtoolsWidth: (projectId, value) => {
         set((state) => {
@@ -1314,6 +1467,9 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
             ),
             consoleWidths: Object.fromEntries(
               Object.entries(state.consoleWidths).filter(([id]) => id !== projectId)
+            ),
+            repositoryWidths: Object.fromEntries(
+              Object.entries(state.repositoryWidths).filter(([id]) => id !== projectId)
             ),
             trafficPanels: {
               ...state.trafficPanels,

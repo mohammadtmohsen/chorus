@@ -207,7 +207,10 @@ export class EngineBrowsers {
     })
     this.port = {
       webReady: () => ({ ok: true }),
-      attach: (owner, projectId) => this.attach(owner as EnginePeer, projectId),
+      attach: (owner, projectId, tab) => {
+        if (tab !== undefined) throw new Error(messages.extension.browserUnavailable)
+        return this.attach(owner as EnginePeer, projectId)
+      },
       attachWebTab: () => {
         throw new Error(messages.extension.browserUnavailable)
       },
@@ -271,6 +274,7 @@ export class EngineBrowsers {
         this.release(owner)
       },
       shutdown: () => this.close(),
+      closeTab: () => Promise.resolve({ ok: true as const }),
     }
   }
 

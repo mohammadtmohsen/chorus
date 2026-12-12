@@ -8,6 +8,8 @@ import { MarkdownView } from './MarkdownView.js'
 import { offersToAct } from './offer.js'
 import type { TranscriptMessage } from './transcript.js'
 import { splitTrailingPaths } from './attach.js'
+import { PassageActions } from './PassageActions.js'
+import type { TranscriptAssignment } from '../../shared/ipc.js'
 import { SentAttachments } from './SentAttachments.js'
 import { useTypewriter } from './useTypewriter.js'
 import { isDiscussion, isLiveReply } from '../../shared/live-message.js'
@@ -560,6 +562,8 @@ export const Entry = memo(function Entry({
   onExplain,
   onGo,
   onForward,
+  onPass,
+  passParent,
   answersThinking = false,
   final = false,
   held = false,
@@ -606,6 +610,8 @@ export const Entry = memo(function Entry({
    */
   onGo?: ((message: TranscriptMessage) => void) | undefined
   onForward?: ((message: TranscriptMessage) => void) | undefined
+  onPass?: ((message: TranscriptMessage, target?: string) => void) | undefined
+  passParent?: TranscriptAssignment['parent']
   /** This reply follows the agent's own thinking, so it is worth marking as the answer. */
   answersThinking?: boolean
   /** The answer the finished turn arrived at, as opposed to the work it did. */
@@ -774,6 +780,7 @@ export const Entry = memo(function Entry({
       data-event-id={message.eventId}
       data-actor={message.actor}
       data-kind={message.kind}
+      data-event-seq={message.sourceSeq}
       data-status={message.status}
       data-grouped={grouped ? 'true' : undefined}
       /*
@@ -1019,6 +1026,19 @@ export const Entry = memo(function Entry({
               path down inside one would be editing it.
             */}
             <MarkdownView source={sent.body} shortenCode onOpenFile={onOpenFile} />
+            {message.passages?.map((passage, index) => (
+              <figure className="entry-passage" key={index} data-verified={passage.verified}>
+                <figcaption>
+                  {t(
+                    passage.verified ? 'conversation.passageFrom' : 'conversation.passageUserFrom',
+                    { title: passage.sourceTitle }
+                  )}
+                </figcaption>
+                <blockquote>
+                  <MarkdownView source={passage.text} shortenCode onOpenFile={onOpenFile} />
+                </blockquote>
+              </figure>
+            ))}
             <SentAttachments paths={sent.paths} />
           </Clamped>
         ) : (
@@ -1111,13 +1131,16 @@ export const Entry = memo(function Entry({
               {onExplain !== undefined && (
                 <button
                   type="button"
-                  className="entry-action"
+                  className="entry-action entry-action--icon"
                   data-entry-action="explain"
                   onClick={(e) => {
                     onExplain(message, e.currentTarget.getBoundingClientRect())
                   }}
                 >
                   {t('conversation.explainSimply')}
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M9 18h6M10 22h4M15 14c.2-1 .7-1.7 1.5-2.5A6 6 0 1 0 7.5 11.5C8.3 12.3 8.8 13 9 14" />
+                  </svg>
                 </button>
               )}
               {/*
@@ -1130,8 +1153,34 @@ export const Entry = memo(function Entry({
                 answered.
               */}
             </span>
-            {forwardable && (
+            {forwardable && onPass !== undefined && (
               <span className="entry-actions-end">
+                <PassageActions
+                  className="entry-action entry-action--icon"
+                  parent={passParent}
+                  part="send"
+                  icons
+                  onPass={(target) => {
+                    onPass(message, target)
+                  }}
+                />
+              </span>
+            )}
+            {forwardable && (
+              <span className="entry-actions-row">
+                <PassageActions
+                  className="entry-action entry-action--icon entry-action--back"
+                  parent={passParent}
+                  part="back"
+                  icons
+                  onPass={
+                    onPass === undefined
+                      ? undefined
+                      : (target) => {
+                          onPass(message, target)
+                        }
+                  }
+                />
                 <button
                   type="button"
                   className="entry-action entry-action--forward"

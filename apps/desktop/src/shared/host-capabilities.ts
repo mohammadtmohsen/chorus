@@ -2,6 +2,7 @@ import { z } from 'zod'
 
 export const HostCapabilities = z.object({
   drive: z.boolean(),
+  passages: z.boolean().optional(),
   embeddedEditor: z.boolean(),
   nativeBrowserViews: z.boolean(),
   streamedBrowser: z.boolean(),

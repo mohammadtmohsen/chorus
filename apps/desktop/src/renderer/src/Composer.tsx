@@ -162,6 +162,8 @@ export interface ComposerProps {
    * already reduced from the log, so recall survives a restart and a reopened
    * conversation for free — and there is no second list to fall out of step.
    */
+  readonly passageIds?: readonly string[] | undefined
+  readonly onPassagesStale?: (() => void) | undefined
   readonly history: readonly string[]
   readonly report: { current: ComposerState }
   readonly onError: (error: unknown) => void
@@ -201,6 +203,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(
     const { conversationId, participants, starting } = props
     const restarting = props.restarting === true
     const preparing = starting || restarting
+    const passageSend = useRef(false)
+    const [sendingPassages, setSendingPassages] = useState(false)
     const preparationLabel = restarting ? 'conversation.restarting' : 'conversation.agentsStarting'
     const noteLabel =
       props.note?.load === 'failed'
@@ -973,7 +977,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(
     const { onError, onSending, onSendFailed } = props
 
     const send = useCallback(() => {
-      if (preparing) return
+      if (preparing || passageSend.current) return
       /*
        * The paths join the message on the way out, not while you are writing it.
        *
@@ -992,8 +996,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(
        * would attach the wrong lines to the question, which is worse than
        * attaching none.
        */
+      const action = liveMessageAction(task, messageMode, props.busy)
+      const ids = action === 'stop' || action === 'status' ? [] : [...(props.passageIds ?? [])]
+      const submittedRevision = rev.current
       const compose = async (): Promise<string> => {
-        const action = liveMessageAction(task, messageMode, props.busy)
         if (action === 'stop' || action === 'status') return task
         if (!ideAttached) return task
         const snapshot = await window.chorus.ideSnapshot({ conversationId })
@@ -1048,19 +1054,34 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(
       }
 
       // You just spoke; you want to see the answer.
+      if (ids.length > 0) {
+        passageSend.current = true
+        setSendingPassages(true)
+      }
       onSending()
       compose()
         .then(async (body) => {
           // Cleared only once the context is in hand, so a failed snapshot leaves
           // the draft and its attachments exactly as they were.
-          writeDraft('')
-          setAttached([])
-          await window.chorus.sendMessage({
+          if (ids.length === 0) {
+            writeDraft('')
+            setAttached([])
+          }
+          const answer = await window.chorus.sendMessage({
             conversationId,
             text: withAttachments(body),
             ...(pair === null ? {} : { intent: 'collaborate' as const }),
             mode: messageMode,
+            ...(ids.length === 0 ? {} : { passageIds: ids }),
           })
+          if (ids.length > 0) {
+            if (answer.stale === true) {
+              props.onPassagesStale?.()
+              throw new Error(t('conversation.passagesStale'))
+            }
+            if (submittedRevision === rev.current) writeDraft('')
+            setAttached((current) => current.filter((item) => !attached.includes(item)))
+          }
         })
         .catch((error: unknown) => {
           // Nothing is coming: the message never left, so the row would be
@@ -1068,7 +1089,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(
           onSendFailed()
           onError(error)
         })
+        .finally(() => {
+          if (ids.length > 0) {
+            passageSend.current = false
+            setSendingPassages(false)
+          }
+        })
     }, [
+      props.passageIds,
+      props.onPassagesStale,
+      writeDraft,
       preparing,
       conversationId,
       task,
@@ -1785,7 +1815,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(
                         ? t('live.sendGuide')
                         : t('conversation.send')
               }
-              disabled={!showStop && (preparing || !hasDraft || participants.length === 0)}
+              disabled={
+                !showStop &&
+                (preparing || sendingPassages || !hasDraft || participants.length === 0)
+              }
               onClick={
                 showStop
                   ? () => {

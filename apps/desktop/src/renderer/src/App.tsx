@@ -1,4 +1,4 @@
-import { hostReconnected, onHostProjectAdopted } from './host-actions.js'
+import { hostReconnected, onHostProjectAdopted, onHostReconnected } from './host-actions.js'
 import { diagnosticStaging } from './diagnostic-staging.js'
 import { useHostCapabilities } from './host-context.js'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -28,6 +28,7 @@ import type { NoteSize } from './noteSize.js'
 import { ConfirmEndSession } from './ConfirmEndSession.js'
 import {
   pulseWorking,
+  relocatedSlice,
   sameWorkspaceSnapshot,
   useWorkspaceStore,
   workspaceSnapshot,
@@ -48,6 +49,7 @@ import { measureTabGeometry, resolveTarget } from './workspace/useTabDrag.js'
 import { reorderSessions } from './workspace/session-row.js'
 import { NOTE_SIZE } from '../../shared/workspace-layout.js'
 import { setRunningPlatform } from './shortcuts.js'
+import { activeProjectOf, focusedConversationOf } from './workspace/hooks.js'
 
 /**
  * How long to sit on read-watermarks before writing them down.
@@ -57,18 +59,34 @@ import { setRunningPlatform } from './shortcuts.js'
  * worst case is a card that says one unread instead of none.
  */
 const SEEN_DEBOUNCE_MS = 1_000
-type StartupRead =
-  | 'info'
-  | 'probes'
-  | 'profiles'
-  | 'projects'
-  | 'appNote'
-  | 'settings'
-  | 'restore'
+type StartupRead = 'info' | 'probes' | 'profiles' | 'projects' | 'appNote' | 'settings' | 'restore'
 type StartupStage = 'grace' | 'connecting' | 'slow' | 'ready'
 
 export function App({ role }: { readonly role: WindowRole }): React.JSX.Element {
   const capabilities = useHostCapabilities()
+  const [passagesEnabled, setPassagesEnabled] = useState(false)
+  const capabilityVersion = useRef(0)
+  const [revealFocus, setRevealFocus] = useState<string | null>(null)
+  const clearRevealFocus = useCallback(() => {
+    setRevealFocus(null)
+  }, [])
+  useEffect(() => {
+    const unsubscribe = onHostReconnected(() => {
+      const version = ++capabilityVersion.current
+      setPassagesEnabled(false)
+      void window.chorus
+        .getAppInfo()
+        .then((info) => {
+          if (version === capabilityVersion.current)
+            setPassagesEnabled(info.capabilities.passages === true)
+        })
+        .catch(() => undefined)
+    })
+    return () => {
+      capabilityVersion.current += 1
+      unsubscribe()
+    }
+  }, [])
   const { t } = useTranslation()
   const [appVersion, setAppVersion] = useState<string | null>(null)
   /** Where "no folder" resolves to, so a card can say which it is looking at. */
@@ -110,6 +128,15 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
   const [explainLanguage, setExplainLanguage] = useState('')
   const [sessions, setSessions] = useState<SessionInfo[]>([])
   const sessionsRef = useRef<SessionInfo[]>([])
+  const passageDirectory = useCallback(() => {
+    const detached = useWorkspaceStore.getState().detached
+    const chats = sessionsRef.current.filter((chat) =>
+      role.kind === 'detached'
+        ? chat.projectId === role.projectId
+        : detached[chat.projectId] === undefined
+    )
+    return { chats, projects }
+  }, [projects, role])
   useEffect(
     () =>
       window.chorus.onDiagnostic((diagnostic) => {
@@ -129,6 +156,8 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
   /** So the opening session of a launch is opened once, and only on a launch. */
   const autoStarted = useRef(false)
   const carries = useRef(new Map<string, SessionCarry>())
+  const projectFolders = useRef(new Map<string, string>())
+  const relocations = useRef(new Map<string, { readonly from: string; readonly to: string }[]>())
   const closingChats = useRef(new Map<string, Promise<void>>())
   const closingProjects = useRef(new Map<string, Promise<void>>())
   const closingWindows = useRef(new Map<string, Promise<void>>())
@@ -339,7 +368,13 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
           ].map((session) => session.conversationId)
           updateSessions((current) => [...current, ...returning])
           useWorkspaceStore.setState((state) => {
-            const slice = layout ?? sliceOf(state, projectId)
+            const slice =
+              layout === null
+                ? sliceOf(state, projectId)
+                : (relocations.current.get(projectId) ?? []).reduce(
+                    (kept, move) => relocatedSlice(kept, move.from, move.to),
+                    layout
+                  )
             return mergeSlice(workspaceSnapshot(state), projectId, {
               ...slice,
               conversationGroups:
@@ -541,6 +576,7 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
         if (role.kind === 'main') useWorkspaceStore.getState().openProject(projectId)
         useWorkspaceStore.getState().adoptConversation(projectId, conversationId)
         useWorkspaceStore.getState().showConversation(projectId, conversationId)
+        setRevealFocus(conversationId)
       }),
     [role.kind]
   )
@@ -768,6 +804,8 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
 
   useEffect(() => {
     const succeeded = new Set<StartupRead>()
+    let adoptedProjectIds: string[] | undefined
+    let pendingRestore: IpcResponse<'conversation:restore'> | undefined
     const ready = (): boolean => succeeded.has('projects') && succeeded.has('restore')
     let generation = 0
     let grace: ReturnType<typeof setTimeout> | undefined
@@ -820,10 +858,13 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
           }
         }
       }
+      const infoVersion = capabilityVersion.current
       void read(
         'info',
         () => window.chorus.getAppInfo(),
-        ({ appVersion: version, home: where, platform }) => {
+        ({ appVersion: version, home: where, platform, capabilities: engineCapabilities }) => {
+          if (infoVersion === capabilityVersion.current)
+            setPassagesEnabled(engineCapabilities.passages === true)
           setAppVersion(version)
           setHome(where)
           // Held at module scope in `shortcuts.ts` rather than in state: the
@@ -846,7 +887,11 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
       void read(
         'projects',
         () => window.chorus.listProjects({}),
-        ({ projects: listed }) => setProjects(listed)
+        ({ projects: listed }) => {
+          adoptedProjectIds = listed.map((project) => project.id)
+          setProjects(listed)
+          hydrateIfReady()
+        }
       )
       void read('appNote', () => window.chorus.getAppNote({}), setAppNote)
       void read(
@@ -909,7 +954,13 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
                       : applyDetachedEntries(restored.workspace, entries),
                 }
               })
-      void read('restore', reopen, ({ sessions: reopened, workspace }) => {
+      void read('restore', reopen, (restored) => {
+        pendingRestore = restored
+        hydrateIfReady()
+      })
+      function hydrateIfReady(): void {
+        if (pendingRestore === undefined || adoptedProjectIds === undefined) return
+        const { sessions: reopened, workspace } = pendingRestore
         /*
          * Merged out here, and the store written after — C-048.
          *
@@ -987,7 +1038,8 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
                   questionIds: session.pendingQuestionIds,
                 },
               ])
-            )
+            ),
+            adoptedProjectIds
           )
           /*
            * Plan mode, seeded after the hydrate that clears it.
@@ -1009,7 +1061,8 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
            */
           updateSessions(() => merged)
         }
-      })
+        pendingRestore = undefined
+      }
     }
     retryStartup.current = startAttempt
     startAttempt()
@@ -1468,6 +1521,44 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
       void bringBackProject(projectId).catch(fail(setError))
     },
     [bringBackProject]
+  )
+
+  const decisionReturn = useRef<{
+    readonly conversationId: string
+    readonly projectId: string
+    readonly previous: string | null
+  } | null>(null)
+  const openDecision = useCallback(
+    (projectId: string, conversationId: string) => {
+      const store = useWorkspaceStore.getState()
+      const fromProject = activeProjectOf(store)
+      const fromConversation = focusedConversationOf(store)
+      decisionReturn.current =
+        fromProject === null || fromConversation === conversationId
+          ? null
+          : { conversationId, projectId: fromProject, previous: fromConversation }
+      showProject(projectId)
+      store.adoptConversation(projectId, conversationId)
+      store.showConversation(projectId, conversationId)
+    },
+    [showProject]
+  )
+  useEffect(
+    () =>
+      useWorkspaceStore.subscribe((state) => {
+        const back = decisionReturn.current
+        if (back === null) return
+        const pulse = state.pulses[back.conversationId]
+        if ((pulse?.approvalIds.length ?? 0) > 0 || (pulse?.questionIds.length ?? 0) > 0) return
+        decisionReturn.current = null
+        if (focusedConversationOf(state) !== back.conversationId) return
+        queueMicrotask(() => {
+          const store = useWorkspaceStore.getState()
+          store.openProject(back.projectId)
+          if (back.previous !== null) store.showConversation(back.projectId, back.previous)
+        })
+      }),
+    []
   )
 
   const detachProject = useCallback(
@@ -1934,6 +2025,23 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
   }, [persistLayout])
 
   useEffect(() => {
+    let moved = false
+    for (const project of projects) {
+      if (project.folder === undefined) continue
+      const before = projectFolders.current.get(project.id)
+      projectFolders.current.set(project.id, project.folder)
+      if (before === undefined || before === project.folder) continue
+      useWorkspaceStore.getState().relocateRepos(project.id, before, project.folder)
+      relocations.current.set(project.id, [
+        ...(relocations.current.get(project.id) ?? []),
+        { from: before, to: project.folder },
+      ])
+      moved = true
+    }
+    if (moved) commitLayout()
+  }, [projects, commitLayout])
+
+  useEffect(() => {
     if (!capabilities.detachedWindows || role.kind !== 'main') return undefined
     return window.chorus.onProjectSlice(({ projectId, slice }) => {
       useWorkspaceStore.setState((state) => mergeSlice(workspaceSnapshot(state), projectId, slice))
@@ -2236,6 +2344,8 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
       key={session.conversationId}
       session={session}
       active={focused}
+      passageDirectory={passagesEnabled ? passageDirectory : undefined}
+      onRevealFocus={revealFocus === session.conversationId ? clearRevealFocus : undefined}
       paneId={paneId}
       startIn={startIn}
       carry={carries.current.get(session.conversationId)}
@@ -2338,6 +2448,7 @@ export function App({ role }: { readonly role: WindowRole }): React.JSX.Element 
         onForgetProject={forgetProject}
         projects={projects}
         onOpenProject={showProject}
+        onOpenDecision={openDecision}
         home={home}
         onChooseProfile={applyProfile}
         renderSession={renderSession}
