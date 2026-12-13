@@ -61,8 +61,6 @@ export interface QuickConnectIds {
   arrowId: string
 }
 
-type LocalPoint = ExcalidrawElbowArrowElement['points'][number]
-
 export const QUICK_CONNECT_DIRECTIONS: readonly QuickConnectDirection[] = [
   'up',
   'right',
@@ -120,8 +118,9 @@ export const boxOf = (element: ExcalidrawElement): SceneBox => {
   if (element.angle === 0) {
     return { x: element.x, y: element.y, width: element.width, height: element.height }
   }
-  const cos = Math.abs(Math.cos(element.angle))
-  const sin = Math.abs(Math.sin(element.angle))
+  const angle = Number(element.angle)
+  const cos = Math.abs(Math.cos(angle))
+  const sin = Math.abs(Math.sin(angle))
   const width = element.width * cos + element.height * sin
   const height = element.width * sin + element.height * cos
   return {
@@ -478,9 +477,9 @@ const elbowArrow = ({
   now: number
 }): ExcalidrawElbowArrowElement => {
   const origin = route[0] ?? start.point
-  const points = route.map((p) => [p.x - origin.x, p.y - origin.y] as LocalPoint)
-  const xs = points.map(([x]) => x)
-  const ys = points.map(([, y]) => y)
+  const offsets = route.map((p): [number, number] => [p.x - origin.x, p.y - origin.y])
+  const xs = offsets.map(([x]) => x)
+  const ys = offsets.map(([, y]) => y)
   return {
     id,
     type: 'arrow',
@@ -508,7 +507,7 @@ const elbowArrow = ({
     updated: now,
     link: null,
     locked: false,
-    points,
+    points: offsets,
     lastCommittedPoint: null,
     startBinding: { elementId: source.id, focus: 0, gap: 0, fixedPoint: start.fixedPoint },
     endBinding: { elementId: targetId, focus: 0, gap: 0, fixedPoint: end.fixedPoint },
@@ -544,7 +543,6 @@ export const buildQuickConnect = ({
     y: plan.slot.y,
     width: plan.slot.width,
     height: plan.slot.height,
-    angle: source.angle,
     strokeColor: source.strokeColor,
     backgroundColor: source.backgroundColor,
     fillStyle: source.fillStyle,
@@ -571,6 +569,7 @@ export const buildQuickConnect = ({
       ? {
           ...shared,
           type: 'text',
+          angle: source.angle,
           fontSize: source.fontSize,
           fontFamily: source.fontFamily,
           text: '',
@@ -581,7 +580,7 @@ export const buildQuickConnect = ({
           autoResize: source.autoResize,
           lineHeight: source.lineHeight,
         }
-      : { ...shared, type: source.type }
+      : { ...shared, type: source.type, angle: source.angle }
 
   const arrow = elbowArrow({
     id: arrowId,

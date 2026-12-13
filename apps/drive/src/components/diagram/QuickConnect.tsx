@@ -615,7 +615,7 @@ export const QuickConnect = ({ api, mod, hostRef }: Props) => {
               direction === dir || dragView?.direction === dir
                 ? 'bg-primary/20 text-primary'
                 : 'text-primary/45 hover:text-primary',
-              dragging && dragView?.direction !== dir && 'invisible'
+              dragging && dragView.direction !== dir && 'invisible'
             )}
             style={{
               left: center.x - ARROW_BUTTON_PX / 2,
@@ -645,13 +645,13 @@ export const QuickConnect = ({ api, mod, hostRef }: Props) => {
             }}
             onPointerMove={(event) => {
               const drag = dragRef.current
-              if (!drag || drag.pointerId !== event.pointerId || !hasDragged(drag, event)) return
+              if (drag?.pointerId !== event.pointerId || !hasDragged(drag, event)) return
               drag.moved = true
               setDragView({ direction: drag.direction, point: dropPointAt(event) })
             }}
             onPointerUp={(event) => {
               const drag = dragRef.current
-              if (!drag || drag.pointerId !== event.pointerId) return
+              if (drag?.pointerId !== event.pointerId) return
               cancelDrag()
               if (hasDragged(drag, event)) {
                 const point = dropPointAt(event)
