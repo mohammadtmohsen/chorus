@@ -122,7 +122,15 @@ const HubDiagramInner = ({
   bare,
   quickConnect,
 }: InnerProps) => {
-  const { Excalidraw, MainMenu, THEME, hashElementsVersion, restore, serializeAsJSON } = mod
+  const {
+    Excalidraw,
+    MainMenu,
+    FONT_FAMILY,
+    THEME,
+    hashElementsVersion,
+    restore,
+    serializeAsJSON,
+  } = mod
 
   const hostRef = useRef<HTMLDivElement | null>(null)
   const apiRef = useRef<ExcalidrawImperativeAPI | null>(null)
@@ -159,6 +167,9 @@ const HubDiagramInner = ({
     }
     if (!savedAppState || !('currentItemBackgroundColor' in savedAppState)) {
       nextAppState.currentItemBackgroundColor = '#ffffff'
+    }
+    if (!savedAppState || !('currentItemFontFamily' in savedAppState)) {
+      nextAppState.currentItemFontFamily = FONT_FAMILY.Nunito
     }
     if (nextAppState.viewBackgroundColor === '#1a1a2e' || !nextAppState.viewBackgroundColor) {
       nextAppState.viewBackgroundColor = '#ffffff'
