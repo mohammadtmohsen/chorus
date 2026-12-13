@@ -149,7 +149,11 @@
     "saveRetry": "{{message}} — click to retry"
   },
   "diagram": {
-    "loadingDiagramEngine": "Loading diagram engine…"
+    "loadingDiagramEngine": "Loading diagram engine…",
+    "quickConnectUp": "Add a connected shape above",
+    "quickConnectRight": "Add a connected shape to the right",
+    "quickConnectDown": "Add a connected shape below",
+    "quickConnectLeft": "Add a connected shape to the left"
   },
   "toolbar": {
     "moreTools": "More tools",

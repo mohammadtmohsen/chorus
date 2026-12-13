@@ -48,6 +48,7 @@ export const DiagramEditorScreen = ({ file, onSave, onDirty, embedded }: EditorC
         scene={(file.inlineContent as HubDiagramScene | null | undefined) ?? null}
         onSceneChange={handleSceneChange}
         onDirty={handleDirty}
+        quickConnect={!embedded}
       />
     </EditorShell>
   )

@@ -11,6 +11,7 @@ import type {
   BinaryFiles,
 } from '@excalidraw/excalidraw/types'
 import type { OrderedExcalidrawElement } from '@excalidraw/excalidraw/element/types'
+import { QuickConnect } from '@/components/diagram/QuickConnect'
 
 export interface HubDiagramScene {
   type?: string
@@ -28,6 +29,7 @@ export interface HubDiagramProps {
   viewOnly?: boolean
   height?: number | undefined
   bare?: boolean
+  quickConnect?: boolean
 }
 
 const SAVE_DEBOUNCE_MS = 1000
@@ -43,6 +45,7 @@ export const HubDiagram = ({
   viewOnly = false,
   height,
   bare = false,
+  quickConnect = false,
 }: HubDiagramProps) => {
   const { t: translate } = useTranslation()
   const [mod, setMod] = useState<ExcaliModule | null>(null)
@@ -85,6 +88,7 @@ export const HubDiagram = ({
           onDirty={onDirty}
           viewOnly={viewOnly}
           bare={bare}
+          quickConnect={quickConnect}
         />
       ) : loadError ? (
         <div className="absolute inset-0 flex items-center justify-center bg-background/80 px-3 text-center text-sm text-danger">
@@ -106,12 +110,23 @@ interface InnerProps {
   onDirty: HubDiagramProps['onDirty']
   viewOnly: boolean
   bare: boolean
+  quickConnect: boolean
 }
 
-const HubDiagramInner = ({ mod, scene, onSceneChange, onDirty, viewOnly, bare }: InnerProps) => {
+const HubDiagramInner = ({
+  mod,
+  scene,
+  onSceneChange,
+  onDirty,
+  viewOnly,
+  bare,
+  quickConnect,
+}: InnerProps) => {
   const { Excalidraw, MainMenu, THEME, hashElementsVersion, restore, serializeAsJSON } = mod
 
+  const hostRef = useRef<HTMLDivElement | null>(null)
   const apiRef = useRef<ExcalidrawImperativeAPI | null>(null)
+  const [excalidrawApi, setExcalidrawApi] = useState<ExcalidrawImperativeAPI | null>(null)
   const saveTimerRef = useRef<number | null>(null)
   const lastVersionRef = useRef<number>(-1)
   const onSceneChangeRef = useRef(onSceneChange)
@@ -199,6 +214,7 @@ const HubDiagramInner = ({ mod, scene, onSceneChange, onDirty, viewOnly, bare }:
 
   const handleApi = useCallback((api: ExcalidrawImperativeAPI) => {
     apiRef.current = api
+    setExcalidrawApi(api)
   }, [])
 
   useEffect(() => {
@@ -235,7 +251,7 @@ const HubDiagramInner = ({ mod, scene, onSceneChange, onDirty, viewOnly, bare }:
       }
 
   return (
-    <div className="absolute inset-0" data-hub-theme="dark">
+    <div ref={hostRef} className="absolute inset-0" data-hub-theme="dark">
       <Excalidraw
         initialData={initialData}
         onChange={handleChange}
@@ -260,6 +276,9 @@ const HubDiagramInner = ({ mod, scene, onSceneChange, onDirty, viewOnly, bare }:
           </MainMenu>
         )}
       </Excalidraw>
+      {quickConnect && excalidrawApi ? (
+        <QuickConnect api={excalidrawApi} mod={mod} hostRef={hostRef} />
+      ) : null}
     </div>
   )
 }
