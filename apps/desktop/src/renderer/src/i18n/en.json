@@ -537,6 +537,45 @@
     "cancelled": "The task was closed before its agents were ready. Try again.",
     "context": "Task: {{objective}}"
   },
+  "contextMeter": {
+    "menu": "Context usage and compaction",
+    "percent": "Context {{percent}}%",
+    "empty": "Context —",
+    "stale": "Context {{percent}}% (last known)",
+    "projectLastKnown": "Last known usage for the fullest session. Its latest reading is unavailable.",
+    "usage": "{{percent}}% used",
+    "lastKnown": "{{percent}}% used (last known)",
+    "unavailable": "Usage unavailable",
+    "mark": "Auto-compact at {{percent}}%",
+    "compactAgent": "Compact {{agent}}",
+    "announcement": "{{agent}} · {{detail}}",
+    "separator": " · ",
+    "compacting": "Compacting…",
+    "interrupted": "Compaction was interrupted.",
+    "result": "Last compact {{before}}% → {{after}}%",
+    "measured": "After compaction {{after}}%",
+    "notMeasured": "Usage was not reported after compacting.",
+    "missingResult": "Couldn’t confirm the compaction result. {{message}}",
+    "failed": "Compaction failed: {{message}}"
+  },
+  "contextAction": {
+    "recover": "Recover {{agent}}",
+    "recovering": "Starting {{agent}} with fresh context…",
+    "recovered": "{{agent}} started with fresh context. Your next message to it carries the recent history.",
+    "failed": "Recovery failed: {{message}}",
+    "refusal": {
+      "unsupported": "This agent cannot do that.",
+      "unavailable": "The agent's session has ended. Close and reopen the conversation to continue.",
+      "notOpen": "This conversation is not open.",
+      "closing": "The conversation is closing.",
+      "notParticipant": "This agent is not in the conversation.",
+      "busy": "The agent is still working. Try again when it is idle.",
+      "pendingDecision": "Answer the agent's pending approval or question first.",
+      "recovering": "The agent is already restarting.",
+      "notOverflowed": "The agent's context is no longer over its limit.",
+      "stale": "A newer overflow replaced this one. Use the latest notice."
+    }
+  },
   "notice": {
     "engineRestartRequired": "Chorus needs to restart after an update. Running work will continue until it is finished.",
     "code": {
@@ -546,7 +585,11 @@
       "contextCarried": "This task starts from a snapshot of the previous conversation. Agents receive relevant excerpts and can look up the original history.",
       "nearCompaction": "The context window is nearly full — the agent compacts at the mark. A new conversation starts clean.",
       "projectToolsUnavailable": "This Codex version refused Chorus's project tools, so this agent cannot read the project's terminal or traffic, or use its Browser Console.",
-      "projectToolsUnconfirmed": "Codex cannot be given Chorus's project tools when a conversation is continued or branched. This agent can read the project's terminal and traffic, and use its Browser Console, only if its thread was first started with those tools. If it cannot, start a new conversation."
+      "projectToolsUnconfirmed": "Codex cannot be given Chorus's project tools when a conversation is continued or branched. This agent can read the project's terminal and traffic, and use its Browser Console, only if its thread was first started with those tools. If it cannot, start a new conversation.",
+      "contextOverflow": "The agent's context is too large to accept another message. Recovering starts it with fresh context in this conversation and gives it the recent history with your next message.",
+      "compactionFailed": "The agent could not compact its context.",
+      "compactionUnconfirmed": "Compaction was unconfirmed when the command finished.",
+      "contextUsageUnavailable": "The agent did not report its context usage after compacting, so the meter still shows the last reading."
     },
     "omitted": "{{bytes}} bytes omitted — the output was too large to keep",
     "detail": "Details",

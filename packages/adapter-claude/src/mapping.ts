@@ -5,6 +5,8 @@ import {
   type AgentEvent,
   type ApprovalRequest,
   type BackgroundTask,
+  type ContextUsage,
+  type Notice,
   type NoticeSource,
   type UsageWindow,
   type UserInputRequest,
@@ -60,6 +62,8 @@ export interface MapContext {
   readonly usageSoFar?: { inputTokens: number; outputTokens: number }
 }
 
+type NoticeCode = NonNullable<Notice['code']>
+
 /** Structurally what we need, without importing the SDK's full message union. */
 interface SdkMessageLike {
   type: string
@@ -71,7 +75,12 @@ interface SdkMessageLike {
   isReplay?: boolean
   shouldQuery?: boolean
   session_id?: string
-  message?: { id?: string; content?: unknown[] }
+  message?: { id?: string; model?: string; content?: unknown }
+  error?: string
+  terminal_reason?: string
+  compact_result?: string
+  compact_error?: string
+  compact_metadata?: { trigger?: string }
   event?: {
     type?: string
     delta?: { type?: string; text?: string; thinking?: string }
@@ -118,6 +127,11 @@ interface ContentBlock {
   tool_use_id?: string
   content?: unknown
   is_error?: boolean
+}
+
+function contentBlocks(msg: SdkMessageLike): ContentBlock[] {
+  const content = msg.message?.content
+  return Array.isArray(content) ? (content as ContentBlock[]) : []
 }
 
 /**
@@ -183,7 +197,7 @@ export function opensTurn(msg: SdkMessageLike): boolean {
   if (msg.isReplay === true) return false
   if (msg.type === 'assistant' || msg.type === 'stream_event') return true
   if (msg.type !== 'user' || msg.shouldQuery === false) return false
-  const blocks = (msg.message?.content ?? []) as ContentBlock[]
+  const blocks = contentBlocks(msg)
   return blocks.some((block) => block.type === 'tool_result')
 }
 
@@ -365,8 +379,14 @@ function clampDetail(detail: string): { detail: string; omitted: number } {
  */
 function notice(
   base: Omit<AgentEvent, 'type'> & { seq: number },
-  fields: { level: 'info' | 'warn' | 'error'; source: NoticeSource; text: string; detail?: string }
-): AgentEvent {
+  fields: {
+    level: 'info' | 'warn' | 'error'
+    source: NoticeSource
+    text: string
+    detail?: string
+    code?: NoticeCode
+  }
+): Notice {
   const redacted =
     fields.detail === undefined || fields.detail === '' ? undefined : redactText(fields.detail).text
   const clamped = redacted === undefined ? undefined : clampDetail(redacted)
@@ -376,6 +396,7 @@ function notice(
     level: fields.level,
     source: fields.source,
     text: fields.text,
+    ...(fields.code === undefined ? {} : { code: fields.code }),
     ...(clamped === undefined ? {} : { detail: clamped.detail }),
     ...(clamped === undefined || clamped.omitted === 0
       ? {}
@@ -654,7 +675,7 @@ function mapAssistant(
   base: { agentId: AgentId; at: number; raw: unknown },
   ctx: MapContext
 ): AgentEvent[] {
-  const blocks = (msg.message?.content ?? []) as ContentBlock[]
+  const blocks = contentBlocks(msg)
   const events: AgentEvent[] = []
 
   /*
@@ -889,7 +910,7 @@ function mapToolResults(
 ): AgentEvent[] {
   const known = ctx.bashToolIds ?? new Set<string>()
   const events: AgentEvent[] = []
-  const blocks = (msg.message?.content ?? []) as ContentBlock[]
+  const blocks = contentBlocks(msg)
 
   /*
    * `tool_use_result` is one field on the message, so attaching it is only
@@ -1111,7 +1132,7 @@ function readResultText(content: unknown): string {
 export function trackBashTools(msg: SdkMessageLike, current: ReadonlySet<string>): Set<string> {
   const next = new Set(current)
   if (msg.type !== 'assistant') return next
-  for (const block of (msg.message?.content ?? []) as ContentBlock[]) {
+  for (const block of contentBlocks(msg)) {
     if (block.type === 'tool_use' && block.name === 'Bash' && block.id !== undefined) {
       next.add(block.id)
     }
@@ -1184,7 +1205,7 @@ export function mapPlanUsage(usage: unknown, base: Omit<AgentEvent, 'type'>): Ag
  * `maxTokens` rather than `rawMaxTokens`: the former is the ceiling the agent
  * actually compacts against, which is the question being asked.
  */
-export function mapContextUsage(usage: unknown, base: Omit<AgentEvent, 'type'>): AgentEvent[] {
+export function mapContextUsage(usage: unknown, base: Omit<AgentEvent, 'type'>): ContextUsage[] {
   const info = usage as
     | {
         totalTokens?: unknown
@@ -1195,7 +1216,10 @@ export function mapContextUsage(usage: unknown, base: Omit<AgentEvent, 'type'>):
     | undefined
   const used = typeof info?.totalTokens === 'number' ? info.totalTokens : null
   const max = typeof info?.maxTokens === 'number' ? info.maxTokens : null
-  if (used === null || max === null || max <= 0 || used < 0) return []
+  if (
+    used === null || max === null || !Number.isFinite(used) || !Number.isFinite(max) ||
+    max <= 0 || used < 0
+  ) return []
 
   const threshold =
     typeof info?.autoCompactThreshold === 'number' && info.autoCompactThreshold > 0
@@ -1353,6 +1377,66 @@ function describeFailure(subtype: string): string {
       // usage limit arrives as.
       return 'The turn ended without an answer — the account may be over its usage limit.'
   }
+}
+
+const PROMPT_TOO_LONG = 'Prompt is too long'
+
+export function reportsPromptOverflow(msg: SdkMessageLike): boolean {
+  if (msg.type === 'result') return msg.terminal_reason === 'prompt_too_long'
+  if (msg.type !== 'assistant' || msg.parent_tool_use_id !== null) return false
+  if (msg.error !== 'invalid_request' || msg.message?.model !== '<synthetic>') return false
+  const blocks = contentBlocks(msg)
+  const text = blocks
+    .filter((b) => b.type === 'text')
+    .map((b) => b.text ?? '')
+    .join('')
+  return text === PROMPT_TOO_LONG
+}
+
+export type CompactionSignal = 'compacted' | { readonly failed: string } | null
+
+export function compactionSignal(msg: SdkMessageLike): CompactionSignal {
+  if (msg.type !== 'system') return null
+  if (msg.subtype === 'compact_boundary') {
+    return msg.compact_metadata?.trigger === 'manual' ? 'compacted' : null
+  }
+  if (msg.subtype !== 'status') return null
+  if (msg.compact_result === 'success') return 'compacted'
+  if (msg.compact_result === 'failed') return { failed: msg.compact_error ?? '' }
+  return null
+}
+
+export function mapCompactionOutcome(
+  commandFailure: string | null,
+  result: SdkMessageLike,
+  base: { readonly agentId: AgentId; readonly at: number; readonly seq: number }
+): Notice {
+  const reported = Array.isArray(result.errors)
+    ? result.errors.filter((e): e is string => typeof e === 'string')
+    : []
+  const failed =
+    commandFailure !== null ||
+    result.is_error === true ||
+    (result.subtype !== undefined && result.subtype !== 'success')
+  const detail = firstNonEmpty(commandFailure ?? undefined, reported.join('; '), result.result)
+  return notice(
+    { ...base, raw: result },
+    {
+      level: failed ? 'error' : 'warn',
+      source: 'system',
+      text: '',
+      code: failed ? 'compactionFailed' : 'compactionUnconfirmed',
+      ...(detail === undefined ? {} : { detail }),
+    }
+  )
+}
+
+export function codedNotice(
+  base: { readonly agentId: AgentId; readonly at: number; readonly seq: number },
+  code: NoticeCode,
+  level: 'info' | 'warn' | 'error'
+): AgentEvent {
+  return notice(base, { level, source: 'system', text: '', code })
 }
 
 /**

@@ -918,6 +918,7 @@ export interface ProjectWeight {
   readonly tokens: number
   readonly percent: number | null
   readonly markPercent: number | null
+  readonly lastKnown?: true
 }
 
 export function useProjectWeight(conversationIds: readonly string[]): ProjectWeight {
@@ -927,18 +928,25 @@ export function useProjectWeight(conversationIds: readonly string[]): ProjectWei
       let tokens = 0
       let percent: number | null = null
       let markPercent: number | null = null
+      let lastKnown = false
       for (const id of key === '' ? [] : key.split(',')) {
         const pulse = state.pulses[id]
         if (pulse === undefined) continue
         tokens += pulse.tokens
-        for (const reading of Object.values(pulse.contextByActor)) {
-          percent = percent === null ? reading.percent : Math.max(percent, reading.percent)
+        for (const [actor, reading] of Object.entries(pulse.contextByActor)) {
+          const unavailable = pulse.contextUnavailableByActor?.[actor] === true
+          if (percent === null || reading.percent > percent) {
+            percent = reading.percent
+            lastKnown = unavailable
+          } else if (reading.percent === percent && !unavailable) {
+            lastKnown = false
+          }
           if (reading.markPercent === null) continue
           markPercent =
             markPercent === null ? reading.markPercent : Math.max(markPercent, reading.markPercent)
         }
       }
-      return { tokens, percent, markPercent }
+      return { tokens, percent, markPercent, ...(lastKnown ? { lastKnown: true as const } : {}) }
     })
   )
 }

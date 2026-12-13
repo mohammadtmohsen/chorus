@@ -573,6 +573,10 @@ export const ChorusEventPayload = z.discriminatedUnion('type', [
         'nearCompaction',
         'projectToolsUnavailable',
         'projectToolsUnconfirmed',
+        'contextOverflow',
+        'compactionFailed',
+        'compactionUnconfirmed',
+        'contextUsageUnavailable',
       ])
       .optional(),
     detail: z.string().nullable(),

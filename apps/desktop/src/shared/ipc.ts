@@ -597,6 +597,7 @@ export type TranscriptAssignment = z.infer<typeof TranscriptAssignmentShape>
 const TranscriptStateShape = z.object({
   replies: z.array(TranscriptEvent).optional(),
   live: LiveStateShape.optional(),
+  overflows: z.array(z.object({ agentId: AgentIdSchema, noticeId: z.string() })).optional(),
   task: TaskBundleShape.nullable().optional(),
   assignment: TranscriptAssignmentShape.optional(),
   approvals: z.array(
@@ -793,6 +794,39 @@ export const ConversationNoteShape = z
   .strict()
 export type ConversationNoteShape = z.infer<typeof ConversationNoteShape>
 
+const contextActionErrors = [
+  z
+    .object({
+      status: z.literal('refused'),
+      reason: z.enum([
+        'unsupported',
+        'unavailable',
+        'notOpen',
+        'closing',
+        'notParticipant',
+        'busy',
+        'pendingDecision',
+        'recovering',
+        'notOverflowed',
+        'stale',
+      ]),
+    })
+    .strict(),
+  z.object({ status: z.literal('failed'), message: z.string() }).strict(),
+] as const
+
+export const ContextActionResultShape = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('accepted') }).strict(),
+  ...contextActionErrors,
+])
+
+const CompactionResultShape = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('compacted'), percent: z.number().min(0).max(100).nullable() }),
+  z.object({ status: z.literal('interrupted') }),
+  z.object({ status: z.literal('unconfirmed') }),
+  ...contextActionErrors,
+])
+
 export const IPC_CONTRACT = {
   'app:getInfo': { request: z.void(), response: AppInfo },
   /**
@@ -906,6 +940,20 @@ export const IPC_CONTRACT = {
   'conversation:interrupt': {
     request: z.object({ conversationId: z.string() }),
     response: z.object({ ok: z.literal(true) }),
+  },
+  'conversation:compactAgent': {
+    request: z.object({ conversationId: z.string().min(1), agentId: AgentIdSchema }).strict(),
+    response: CompactionResultShape,
+  },
+  'conversation:recoverAgent': {
+    request: z
+      .object({
+        conversationId: z.string().min(1),
+        agentId: AgentIdSchema,
+        noticeId: z.string().min(1),
+      })
+      .strict(),
+    response: ContextActionResultShape,
   },
   'conversation:getNote': {
     request: z.object({ conversationId: z.string().min(1) }).strict(),
@@ -2382,15 +2430,27 @@ export type LimitsPush = z.infer<typeof LimitsPush>
 
 export const CONTEXT_PUSH_CHANNEL = 'agents:context'
 
-export const ContextUsagePush = z.object({
-  conversationId: z.string(),
-  agentId: AgentIdSchema,
-  usedTokens: z.number().int(),
-  maxTokens: z.number().int(),
-  percentUsed: z.number(),
-  autoCompactPercent: z.number().nullable(),
-  autoCompactEnabled: z.boolean(),
-})
+export const ContextUsagePush = z.union([
+  z.object({
+    conversationId: z.string(),
+    agentId: AgentIdSchema,
+    usedTokens: z.number().int(),
+    maxTokens: z.number().int(),
+    percentUsed: z.number(),
+    autoCompactPercent: z.number().nullable(),
+    autoCompactEnabled: z.boolean(),
+  }),
+  z.object({
+    conversationId: z.string(),
+    agentId: AgentIdSchema,
+    retired: z.literal(true),
+  }),
+  z.object({
+    conversationId: z.string(),
+    agentId: AgentIdSchema,
+    unavailable: z.literal(true),
+  }),
+])
 export type ContextUsagePush = z.infer<typeof ContextUsagePush>
 
 /**
@@ -2404,6 +2464,15 @@ export type ContextUsagePush = z.infer<typeof ContextUsagePush>
  * The list replaces whatever came before, including when it is empty. An empty
  * push is the only thing that can say the last task finished.
  */
+export const OVERFLOW_PUSH_CHANNEL = 'agents:overflow'
+
+export const OverflowPush = z.object({
+  conversationId: z.string(),
+  agentId: AgentIdSchema,
+  noticeId: z.string().nullable(),
+})
+export type OverflowPush = z.infer<typeof OverflowPush>
+
 export const TASKS_PUSH_CHANNEL = 'agents:tasks'
 
 export const TasksPush = z.object({
@@ -2688,6 +2757,12 @@ export interface ChorusApi
   ) => Promise<IpcResponse<'conversation:revealPassage'>>
   readonly onPassagesChanged: (listener: (push: PassagesChanged) => void) => () => void
   readonly interrupt: (request: IpcRequest<'conversation:interrupt'>) => Promise<{ ok: true }>
+  readonly compactAgent: (
+    request: IpcRequest<'conversation:compactAgent'>
+  ) => Promise<IpcResponse<'conversation:compactAgent'>>
+  readonly recoverAgent: (
+    request: IpcRequest<'conversation:recoverAgent'>
+  ) => Promise<IpcResponse<'conversation:recoverAgent'>>
   readonly closeProject: (request: IpcRequest<'project:close'>) => Promise<{ ok: true }>
   readonly reopenProject: (
     request: IpcRequest<'project:reopen'>
@@ -2818,6 +2893,7 @@ export interface ChorusApi
   readonly onLimits: (listener: (limits: LimitsPush) => void) => () => void
   readonly onContextUsage: (listener: (usage: ContextUsagePush) => void) => () => void
   readonly onTasks: (listener: (tasks: TasksPush) => void) => () => void
+  readonly onOverflow: (listener: (push: OverflowPush) => void) => () => void
   readonly onConversationNote: (listener: (push: ConversationNotePush) => void) => () => void
   readonly onConversationNoteJournal: (
     listener: (push: ConversationNoteJournalPush) => void

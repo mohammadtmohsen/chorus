@@ -55,6 +55,7 @@ import {
   forwardEventsToRenderer,
   forwardLimitsToRenderer,
   forwardContextUsageToRenderer,
+  forwardOverflowToRenderer,
   forwardTasksToRenderer,
   forwardConversationNotesToRenderer,
   forwardPassagesToRenderer,
@@ -268,6 +269,7 @@ export async function serveEngine(
   ]
   forwardLimitsToRenderer(runtime, host)
   forwardContextUsageToRenderer(runtime, host)
+  forwardOverflowToRenderer(runtime, host)
   forwardTasksToRenderer(runtime, host)
   forwardActivityToRenderer(runtime, host)
   forwardAttentionToRenderer(runtime, {

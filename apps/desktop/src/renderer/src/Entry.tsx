@@ -555,8 +555,23 @@ function foldedOmitted(
   return (folded ?? []).reduce((total, line) => total + (line.detailOmittedBytes ?? 0), 0)
 }
 
+export type RecoveryPhase =
+  | { readonly phase: 'idle' }
+  | { readonly phase: 'pending' }
+  | { readonly phase: 'done' }
+  | { readonly phase: 'refused'; readonly reason: string }
+  | { readonly phase: 'failed'; readonly message: string }
+
+export interface RecoveryControl {
+  readonly agent: string
+  readonly actionable: boolean
+  readonly state: RecoveryPhase
+  readonly onRecover: () => void
+}
+
 export const Entry = memo(function Entry({
   message,
+  recovery,
   cwd = '',
   onOpenFile,
   onExplain,
@@ -571,6 +586,7 @@ export const Entry = memo(function Entry({
   live = false,
 }: {
   message: TranscriptMessage
+  recovery?: RecoveryControl | undefined
   /**
    * This message's speaker has not finished its turn.
    *
@@ -940,6 +956,30 @@ export const Entry = memo(function Entry({
                     ? t(`notice.code.${message.noticeCode}`, { defaultValue: message.text })
                     : message.text}
             </span>
+            {recovery !== undefined && (
+              <span className="notice-recovery" aria-live="polite">
+                {recovery.state.phase === 'done' ? (
+                  <span>{t('contextAction.recovered', { agent: recovery.agent })}</span>
+                ) : (recovery.actionable || recovery.state.phase === 'pending') && (
+                  <button
+                    type="button"
+                    className="entry-action"
+                    disabled={recovery.state.phase === 'pending'}
+                    onClick={recovery.onRecover}
+                  >
+                    {recovery.state.phase === 'pending'
+                      ? t('contextAction.recovering', { agent: recovery.agent })
+                      : t('contextAction.recover', { agent: recovery.agent })}
+                  </button>
+                )}
+                {recovery.state.phase === 'refused' && (
+                  <span>{t(`contextAction.refusal.${recovery.state.reason}`)}</span>
+                )}
+                {recovery.state.phase === 'failed' && (
+                  <span>{t('contextAction.failed', { message: recovery.state.message })}</span>
+                )}
+              </span>
+            )}
             {message.folded !== undefined && (
               /*
                * The count is the row; the lines are behind it.

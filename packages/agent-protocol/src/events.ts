@@ -283,6 +283,10 @@ export interface Notice extends AgentEventBase {
     | 'staleEditPreview'
     | 'projectToolsUnavailable'
     | 'projectToolsUnconfirmed'
+    | 'contextOverflow'
+    | 'compactionFailed'
+    | 'compactionUnconfirmed'
+    | 'contextUsageUnavailable'
   readonly detail?: string
   /**
    * How much of `detail` was dropped, when it was too big to keep whole.

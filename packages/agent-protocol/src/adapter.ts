@@ -235,7 +235,31 @@ export interface AgentInput {
   readonly recoveryBeforeSeq?: number
   readonly prepare?: (session: AgentSession) => string
   readonly attachments?: readonly { readonly path: string }[]
+  readonly deliberate?: boolean
 }
+
+export type ContextActionRefusal =
+  | 'unsupported'
+  | 'unavailable'
+  | 'notOpen'
+  | 'closing'
+  | 'notParticipant'
+  | 'busy'
+  | 'pendingDecision'
+  | 'recovering'
+  | 'notOverflowed'
+  | 'stale'
+
+export type ContextActionResult =
+  | { readonly status: 'accepted' }
+  | { readonly status: 'refused'; readonly reason: ContextActionRefusal }
+  | { readonly status: 'failed'; readonly message: string }
+
+export type CompactionResult =
+  | Exclude<ContextActionResult, { status: 'accepted' }>
+  | { readonly status: 'compacted'; readonly percent: number | null }
+  | { readonly status: 'unconfirmed' }
+  | { readonly status: 'interrupted' }
 
 export type HealthStatus =
   | { readonly state: 'ready'; readonly version: string }
@@ -312,6 +336,7 @@ export interface AgentSession {
    * beside it usually still is.
    */
   stopTask?(taskId: string): Promise<void>
+  compact?(): Promise<CompactionResult>
   /**
    * How hard the model should think, for providers that expose the control.
    *

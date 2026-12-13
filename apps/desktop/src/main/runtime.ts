@@ -20,6 +20,9 @@ import type {
   BrowserConsoleAccess,
   BrowserConsoleRead,
   BrowserConsoleRun,
+  CompactionResult,
+  ContextActionRefusal,
+  ContextActionResult,
   HealthStatus,
   McpServerHealth,
   ModelChoice,
@@ -142,6 +145,7 @@ import {
   type AttentionEvent,
   type ContextUsagePush,
   type ConversationNotePush,
+  type OverflowPush,
   type TasksPush,
   type TrafficSourceShape,
 } from '../shared/ipc.js'
@@ -340,6 +344,7 @@ interface Participant {
    */
   seedContext?: string
   continuationPending?: boolean
+  overflowNoticeId?: string | undefined
   /**
    * A larger catch-up allowance, used once.
    *
@@ -1180,6 +1185,7 @@ export class ChorusRuntime {
   private readonly limits = new Map<AgentId, readonly UsageWindow[]>()
   private onLimits: ((push: { agentId: AgentId; windows: UsageWindow[] }) => void) | undefined
   private onContextUsage: ((push: ContextUsagePush) => void) | undefined
+  private onOverflow: ((push: OverflowPush) => void) | undefined
   private readonly contextWindows = new Map<
     string,
     { readonly sessionRef: string; readonly usage: ContextWindow }
@@ -1285,6 +1291,7 @@ export class ChorusRuntime {
     this.liveReplies = new LiveReplies(this.store)
     this.store.subscribe((events) => {
       this.followHandoffs(events)
+      this.trackOverflows(events)
     })
     this.traffic = new ProjectTrafficRegistry({
       config: (projectId, repo) => this.projectTrafficConfig(projectId, repo),
@@ -1778,6 +1785,10 @@ export class ChorusRuntime {
    */
   onContextUsageReported(listener: (push: ContextUsagePush) => void): void {
     this.onContextUsage = listener
+  }
+
+  onOverflowReported(listener: (push: OverflowPush) => void): void {
+    this.onOverflow = listener
   }
 
   /**
@@ -3039,6 +3050,7 @@ export class ChorusRuntime {
             await p.service.deliver(recoveryText, recoveryText, {
               recoveryBeforeSeq: stored.seq,
               prepare: () => this.contextualMessage(conversation, p, delivered, stored.seq),
+              deliberate: true,
             })
           } catch (error) {
             p.deferredMessages?.seqs.delete(stored.seq)
@@ -5359,6 +5371,97 @@ export class ChorusRuntime {
     await participant?.session.stopTask(taskId)
   }
 
+  compactAgent(conversationId: string, agentId: AgentId): Promise<CompactionResult> {
+    const target = this.contextActionTarget(conversationId, agentId, 'compact')
+    if ('refused' in target) {
+      return Promise.resolve({ status: 'refused', reason: target.refused })
+    }
+    return target.participant.session.compact()
+  }
+
+  recoverAgent(
+    conversationId: string,
+    agentId: AgentId,
+    noticeId: string
+  ): Promise<ContextActionResult> {
+    const target = this.contextActionTarget(conversationId, agentId, 'recover')
+    if ('refused' in target) {
+      return Promise.resolve({ status: 'refused', reason: target.refused })
+    }
+    const { participant } = target
+    if (participant.overflowNoticeId !== noticeId) {
+      return Promise.resolve({
+        status: 'refused',
+        reason: participant.overflowNoticeId === undefined ? 'notOverflowed' : 'stale',
+      })
+    }
+    const result = participant.session.recoverFresh(() => this.store.lastSeq())
+    if (!participant.session.overflowing) this.setOverflow(conversationId, participant, undefined)
+    return result
+  }
+
+  private trackOverflows(events: readonly StoredEvent[]): void {
+    for (const event of events) {
+      const { payload } = event
+      if (payload.type === 'session.ended') {
+        const ended = this.active.get(event.conversationId)?.participants.get(payload.agentId)
+        if (ended !== undefined) this.setOverflow(event.conversationId, ended, undefined)
+        continue
+      }
+      const raised = payload.type === 'notice.raised' && payload.code === 'contextOverflow'
+      if (!raised && payload.type !== 'turn.completed') continue
+      if (!isAgentId(event.actor)) continue
+      const participant = this.active.get(event.conversationId)?.participants.get(event.actor)
+      if (participant === undefined) continue
+      const noticeId = raised ? event.id : participant.overflowNoticeId
+      this.setOverflow(
+        event.conversationId,
+        participant,
+        participant.session.overflowing ? noticeId : undefined
+      )
+    }
+  }
+
+  private setOverflow(
+    conversationId: string,
+    participant: Participant,
+    noticeId: string | undefined
+  ): void {
+    if (participant.overflowNoticeId === noticeId) return
+    participant.overflowNoticeId = noticeId
+    this.onOverflow?.({ conversationId, agentId: participant.agentId, noticeId: noticeId ?? null })
+  }
+
+  private contextActionTarget(
+    conversationId: string,
+    agentId: AgentId,
+    action: 'compact' | 'recover'
+  ): { readonly participant: Participant } | { readonly refused: ContextActionRefusal } {
+    const conversation = this.active.get(conversationId)
+    if (conversation === undefined || this.asides.has(conversationId)) {
+      return { refused: 'notOpen' }
+    }
+    if (
+      this.closing ||
+      this.closingConversations.has(conversationId) ||
+      this.closingProjects.has(this.conversationProjects.get(conversationId) ?? '')
+    ) {
+      return { refused: 'closing' }
+    }
+    if (agentId !== 'claude' && !(action === 'compact' && agentId === 'codex')) {
+      return { refused: 'unsupported' }
+    }
+    const participant = conversation.participants.get(agentId)
+    if (participant === undefined) return { refused: 'notParticipant' }
+    if (
+      participant.service.pendingApprovals().length > 0 ||
+      participant.service.pendingQuestions().length > 0
+    ) {
+      return { refused: 'pendingDecision' }
+    }
+    return { participant }
+  }
+
   /** What the settings sheet offers, from whichever session last answered. */
   /**
    * One row per adapter, whether or not it has ever been asked.
@@ -6911,11 +7014,18 @@ export class ChorusRuntime {
     replies: readonly StoredEvent[]
     task: TaskBundle | null
     live: LiveState
+    overflows: readonly { readonly agentId: AgentId; readonly noticeId: string }[]
   } {
     const replies = this.liveReplies.pendingReplies(conversationId)
+    const participants = this.active.get(conversationId)?.participants.values() ?? []
     return {
       ...this.store.transcriptState(conversationId),
       replies,
+      overflows: [...participants].flatMap((participant) =>
+        participant.overflowNoticeId === undefined
+          ? []
+          : [{ agentId: participant.agentId, noticeId: participant.overflowNoticeId }]
+      ),
       task: this.taskState(conversationId),
       live: this.store.liveState(conversationId, {
         chatRequests: replies.flatMap((event) =>
@@ -7705,6 +7815,7 @@ export class ChorusRuntime {
         if (stopped() || this.closing) throw new Error(STARTUP_CANCELLED)
         const conversation = this.active.get(conversationId)
         this.contextWindows.delete(`${conversationId}:${agentId}`)
+        this.onContextUsage?.({ conversationId, agentId, retired: true })
         return {
           opts: owned(
             conversation === undefined
@@ -7938,6 +8049,9 @@ export class ChorusRuntime {
           usage,
         })
         this.onContextUsage?.({ conversationId, agentId, ...usage })
+      },
+      onContextUsageUnavailable: () => {
+        this.onContextUsage?.({ conversationId, agentId, unavailable: true })
       },
       /*
        * Live processes, not history — pushed to the pane like the context

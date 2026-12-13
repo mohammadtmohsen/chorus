@@ -64,6 +64,8 @@ import {
   SETTINGS_PUSH_CHANNEL,
   TASKS_PUSH_CHANNEL,
   TasksPush,
+  OVERFLOW_PUSH_CHANNEL,
+  OverflowPush,
   TERMINAL_PUSH_CHANNEL,
   TerminalPush,
   type ChorusApi,
@@ -302,6 +304,8 @@ export function createChorusApi(transport: ShellTransport): ChorusApi {
         if (parsed.success) listener(parsed.data)
       }),
     interrupt: invoke('conversation:interrupt'),
+    compactAgent: invoke('conversation:compactAgent'),
+    recoverAgent: invoke('conversation:recoverAgent'),
     closeProject: invoke('project:close'),
     reopenProject: invoke('project:reopen'),
     closeConversation: invoke('conversation:close'),
@@ -532,6 +536,13 @@ export function createChorusApi(transport: ShellTransport): ChorusApi {
         if (parsed.success) listener(parsed.data)
       }
       return transport.on(TASKS_PUSH_CHANNEL, wrapped)
+    },
+    onOverflow: (listener) => {
+      const wrapped = (payload: unknown): void => {
+        const parsed = OverflowPush.safeParse(payload)
+        if (parsed.success) listener(parsed.data)
+      }
+      return transport.on(OVERFLOW_PUSH_CHANNEL, wrapped)
     },
     onConversationNoteJournal: (listener) =>
       transport.on(CONVERSATION_NOTE_JOURNAL_PUSH_CHANNEL, (raw) => {

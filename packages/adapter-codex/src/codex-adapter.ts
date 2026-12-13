@@ -1,5 +1,6 @@
 import { ProcessCleanupError } from '@chorus/shared/process-tree'
 import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import type {
   AgentAdapter,
@@ -9,6 +10,7 @@ import type {
   AgentSession,
   ApprovalDecision,
   BrowserConsoleAccess,
+  CompactionResult,
   DriveAccess,
   ForkOpts,
   HealthStatus,
@@ -63,7 +65,7 @@ import {
   runProjectTool,
   runTranscriptTool,
 } from '@chorus/agent-protocol'
-import { newApprovalId } from '@chorus/shared'
+import { newApprovalId, redactText } from '@chorus/shared'
 import type { AgentId, ApprovalId, UserInputId } from '@chorus/shared'
 import type { DynamicToolCallResponse } from './generated/v2/DynamicToolCallResponse.js'
 import type { ConfigReadResponse } from './generated/v2/ConfigReadResponse.js'
@@ -72,6 +74,7 @@ import {
   ELICITATION_CANCEL,
   ELICITATION_METHOD,
   mapApprovalRequest,
+  mapContextUsage,
   mapElicitationApproval,
   mapNotification,
   mapUserInputRequest,
@@ -81,6 +84,7 @@ import {
   toCodexUserInputResponse,
   toElicitationResponse,
   usageBlockOf,
+  type MapContext,
   type RememberedItem,
   type ThreadItem,
 } from './mapping.js'
@@ -361,6 +365,14 @@ export interface CodexAdapterOptions {
   readonly now?: () => number
 }
 
+interface PendingCompaction {
+  turnId: string | null
+  confirmed: boolean
+  percent: number | null
+  failure: string | null
+  readonly finish: (result: CompactionResult) => void
+}
+
 export class CodexSession implements AgentSession {
   private readonly queue: AgentEvent[] = []
   private waiter: (() => void) | null = null
@@ -369,6 +381,9 @@ export class CodexSession implements AgentSession {
   private currentTurnId: string | null = null
   private inputQueue: Promise<void> = Promise.resolve()
   private inputEpoch = 0
+  private pendingSends = 0
+  private compaction: PendingCompaction | null = null
+  private compactionSignals: { turnId: string; items: Set<string>; legacy: number } | null = null
   private turnRevision = 0
   private interruptedTurnId: string | null = null
   private turnOpen = false
@@ -419,6 +434,7 @@ export class CodexSession implements AgentSession {
     // A dead app-server must end this stream, or the supervisor never learns the
     // session died and silently stops working.
     this.rpc.onClose((reason) => {
+      this.finishCompaction({ status: 'failed', message: redactText(reason.message).text })
       if (reason.message === 'Owned provider processes could not be stopped.') {
         this.emit({
           agentId: 'codex',
@@ -434,7 +450,11 @@ export class CodexSession implements AgentSession {
   }
 
   send(input: AgentInput): Promise<void> {
+    if (this.compaction !== null) {
+      return Promise.reject(new Error('context-action-busy'))
+    }
     const epoch = this.inputEpoch
+    this.pendingSends += 1
     const sent = this.inputQueue.then(async () => {
       if (epoch !== this.inputEpoch) return
       try {
@@ -445,8 +465,63 @@ export class CodexSession implements AgentSession {
       }
       if (epoch !== this.inputEpoch) await this.interruptCurrentTurn()
     })
-    this.inputQueue = sent.catch(() => undefined)
-    return sent
+    const admitted = sent.finally(() => {
+      this.pendingSends -= 1
+    })
+    this.inputQueue = admitted.catch(() => undefined)
+    return admitted
+  }
+
+  compact(): Promise<CompactionResult> {
+    if (this.ended) return Promise.resolve({ status: 'refused', reason: 'unavailable' })
+    if (this.openApprovals.size > 0 || this.openUserInputs.size > 0) {
+      return Promise.resolve({ status: 'refused', reason: 'pendingDecision' })
+    }
+    if (
+      this.turnOpen ||
+      this.currentTurnId !== null ||
+      this.pendingSends > 0 ||
+      this.compaction !== null
+    ) {
+      return Promise.resolve({ status: 'refused', reason: 'busy' })
+    }
+    return new Promise<CompactionResult>((finish, reject) => {
+      const attempt: PendingCompaction = {
+        turnId: null,
+        confirmed: false,
+        percent: null,
+        failure: null,
+        finish,
+      }
+      this.compaction = attempt
+      void this.rpc
+        .request('thread/compact/start', { threadId: this.sessionRef })
+        .catch((error: unknown) => {
+          if (this.compaction !== attempt || this.turnOpen) return
+          if (!(error instanceof RpcError)) {
+            this.compaction = null
+            reject(error)
+            return
+          }
+          if (error.code === -32601) {
+            this.finishCompaction({ status: 'refused', reason: 'unsupported' })
+            return
+          }
+          const turnRef = attempt.turnId ?? randomUUID()
+          const base = { agentId: 'codex' as const, seq: this.seq + 1, at: this.now() }
+          const message = redactText(error.message).text
+          this.emit({ ...base, type: 'turn.started', turnRef })
+          this.emit({ ...base, type: 'error', message, recoverable: true })
+          this.emit({ ...base, type: 'turn.completed', turnRef, status: 'failed' })
+          this.finishCompaction({ status: 'failed', message })
+        })
+    })
+  }
+
+  private finishCompaction(result: CompactionResult): void {
+    const attempt = this.compaction
+    this.compaction = null
+    attempt?.finish(result)
   }
 
   private async admit(input: AgentInput, retries = 1, epoch = this.inputEpoch): Promise<void> {
@@ -663,6 +738,7 @@ export class CodexSession implements AgentSession {
   }
 
   close(): Promise<void> {
+    this.finishCompaction({ status: 'interrupted' })
     // Settle open questions before the transport goes, so the server request is
     // answered rather than dropped on a closing socket.
     for (const [, resolve] of this.openUserInputs) resolve({ outcome: 'cancel' })
@@ -688,10 +764,9 @@ export class CodexSession implements AgentSession {
       this.rateLimits = mergeRateLimits(this.rateLimits, update as Record<string, unknown>)
       payload = { rateLimits: this.rateLimits }
     }
-    const event = mapNotification(
-      { method, params: payload },
-      { seq: this.seq + 1, now: this.now(), approvalTtlMs: this.approvalTtlMs }
-    )
+    const ctx = { seq: this.seq + 1, now: this.now(), approvalTtlMs: this.approvalTtlMs }
+    const mapped = mapNotification({ method, params: payload }, ctx)
+    const event = this.contextEvent(method, params, mapped, ctx)
     if (event === null) return
     if (event.type === 'turn.started') {
       this.turnRevision += 1
@@ -733,6 +808,92 @@ export class CodexSession implements AgentSession {
     if (event.type === 'turn.completed') block()
     this.emit(event)
     if (event.type !== 'turn.completed') block()
+  }
+
+  private contextEvent(
+    method: string,
+    params: unknown,
+    event: AgentEvent | null,
+    ctx: MapContext
+  ): AgentEvent | null {
+    const frame = params as {
+      threadId?: unknown
+      turnId?: unknown
+      item?: { id?: string }
+      turn?: { error?: { message?: unknown } | null }
+    } | null
+    if (frame?.threadId !== this.sessionRef) return event
+    const lifecycle = event?.type === 'turn.started' || event?.type === 'turn.completed'
+    const turnId = lifecycle ? event.turnRef : frame.turnId
+    if (typeof turnId !== 'string' || turnId === '') return event
+
+    const attempt = this.compaction
+    if (
+      attempt !== null &&
+      attempt.turnId === null &&
+      turnId !== this.lastCompletedTurnId &&
+      (lifecycle || event?.type === 'context.compacted' || method === 'error')
+    ) {
+      attempt.turnId = turnId
+    }
+    const manual = attempt !== null && attempt.turnId === turnId
+    if (attempt !== null && lifecycle && !manual) return null
+
+    if (method === 'thread/tokenUsage/updated') {
+      const live = this.currentTurnId ?? this.lastCompletedTurnId
+      if (manual || live === null || live === turnId) {
+        const usage = mapContextUsage(params, ctx)
+        if (manual) attempt.percent = usage?.percentUsed ?? null
+        if (usage !== null) this.emit(usage)
+      }
+    }
+    if (event?.type === 'context.compacted') {
+      if (manual) attempt.confirmed = true
+      const itemId = method === 'item/completed' ? (frame.item?.id ?? '') : null
+      return this.newCompactionSignal(turnId, itemId) ? event : null
+    }
+    if (!manual) return event
+    if (method === 'error' && event?.type === 'error' && !event.recoverable) {
+      attempt.failure = redactText(event.message).text
+      return { ...event, recoverable: true }
+    }
+    if (event?.type !== 'turn.completed') return event
+    if (event.status === 'interrupted') {
+      this.finishCompaction({ status: 'interrupted' })
+    } else if (event.status === 'failed' || attempt.failure !== null) {
+      const error = frame.turn?.error?.message
+      const message = typeof error === 'string' ? redactText(error).text : (attempt.failure ?? '')
+      this.finishCompaction({ status: 'failed', message })
+    } else if (!attempt.confirmed) {
+      this.finishCompaction({ status: 'unconfirmed' })
+    } else {
+      const { percent } = attempt
+      if (percent === null) {
+        this.emit({
+          agentId: 'codex',
+          seq: this.seq + 1,
+          at: this.now(),
+          type: 'notice',
+          level: 'warn',
+          source: 'system',
+          text: '',
+          code: 'contextUsageUnavailable',
+        })
+      }
+      this.finishCompaction({ status: 'compacted', percent })
+    }
+    return event
+  }
+
+  private newCompactionSignal(turnId: string, itemId: string | null): boolean {
+    if (this.compactionSignals?.turnId !== turnId) {
+      this.compactionSignals = { turnId, items: new Set(), legacy: 0 }
+    }
+    const signals = this.compactionSignals
+    const reported = Math.max(signals.items.size, signals.legacy)
+    if (itemId === null) signals.legacy += 1
+    else signals.items.add(itemId)
+    return Math.max(signals.items.size, signals.legacy) > reported
   }
 
   announce(code: ProjectToolsNotice): void {

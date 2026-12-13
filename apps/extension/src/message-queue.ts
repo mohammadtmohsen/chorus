@@ -3,6 +3,7 @@ import type { ShellHostMessage } from './shared/webview-protocol.js'
 const LATEST = new Set([
   'agents:limits',
   'agents:context',
+  'agents:overflow',
   'agents:tasks',
   'ide:context',
   'conversation:note',

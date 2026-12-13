@@ -23,6 +23,7 @@ import {
   REVEAL_PUSH_CHANNEL,
   SETTINGS_PUSH_CHANNEL,
   TASKS_PUSH_CHANNEL,
+  OVERFLOW_PUSH_CHANNEL,
   TERMINAL_PUSH_CHANNEL,
   type IpcChannel,
   type IpcRequest,
@@ -301,6 +302,12 @@ export function buildHandlers(runtime: ChorusRuntime, ports: IpcHost): IpcHandle
       await runtime.interrupt(request.conversationId)
       return OK
     },
+
+    'conversation:compactAgent': (request: IpcRequest<'conversation:compactAgent'>) =>
+      runtime.compactAgent(request.conversationId, request.agentId),
+
+    'conversation:recoverAgent': (request: IpcRequest<'conversation:recoverAgent'>) =>
+      runtime.recoverAgent(request.conversationId, request.agentId, request.noticeId),
 
     'conversation:restore': () => runtime.restoreOpenConversations(),
 
@@ -1068,6 +1075,7 @@ function toTranscriptState(
     replies?: readonly StoredEvent[]
     task?: TaskBundle | null
     live?: LiveState
+    overflows?: readonly { readonly agentId: AgentId; readonly noticeId: string }[]
   }
 ): {
   approvals: TranscriptState['approvals'][number][]
@@ -1077,6 +1085,7 @@ function toTranscriptState(
   replies: TranscriptEvent[]
   task?: TaskBundle | null
   live?: LiveStateWire
+  overflows?: { agentId: AgentId; noticeId: string }[]
   assignment?: TranscriptAssignment
   usageByActor: Record<
     string,
@@ -1091,6 +1100,9 @@ function toTranscriptState(
     replies: (state.replies ?? []).map(toTranscript),
     ...(state.task === undefined ? {} : { task: state.task }),
     ...(state.live === undefined ? {} : { live: toLiveState(state.live) }),
+    ...(state.overflows === undefined
+      ? {}
+      : { overflows: state.overflows.map((entry) => ({ ...entry })) }),
     ...(state.assignment === undefined
       ? {}
       : {
@@ -1206,6 +1218,14 @@ export function forwardContextUsageToRenderer(runtime: ChorusRuntime, ports: She
   runtime.onContextUsageReported((push) => {
     for (const window of ports.clients()) {
       if (!window.isGone()) window.send(CONTEXT_PUSH_CHANNEL, push)
+    }
+  })
+}
+
+export function forwardOverflowToRenderer(runtime: ChorusRuntime, ports: ShellDelivery): void {
+  runtime.onOverflowReported((push) => {
+    for (const window of ports.clients()) {
+      if (!window.isGone()) window.send(OVERFLOW_PUSH_CHANNEL, push)
     }
   })
 }

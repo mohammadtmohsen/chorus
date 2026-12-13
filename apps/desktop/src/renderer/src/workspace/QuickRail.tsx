@@ -445,7 +445,11 @@ function RailProject(props: {
             <TokensIcon />
             {weight.tokens === 0 ? '—' : compactTokens(weight.tokens)}
           </span>
-          <span className="rail-box-row">
+          <span
+            className="rail-box-row"
+            data-stale={weight.lastKnown}
+            title={weight.lastKnown === true ? t('contextMeter.projectLastKnown') : undefined}
+          >
             <ContextIcon />
             {weight.percent === null ? '—' : `${String(weight.percent)}%`}
           </span>

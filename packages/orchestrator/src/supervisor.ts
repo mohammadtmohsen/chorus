@@ -9,6 +9,9 @@ import type {
   AgentInput,
   AgentSession,
   ApprovalDecision,
+  CompactionResult,
+  ContextActionRefusal,
+  ContextActionResult,
   ForkOpts,
   SessionOpts,
   TranscriptToolState,
@@ -85,8 +88,17 @@ export class SupervisedSession implements AgentSession {
   private readonly onRecovery: SupervisedSessionDeps['onRecovery']
   private readonly restartTimes: number[] = []
   private readonly pendingInputs: AgentInput[] = []
-  private restarting: Promise<void> | null = null
+  private restarting: Promise<unknown> | null = null
   private freshRecoveryAttempted = false
+  private readonly retired = new WeakSet<AgentSession>()
+  private manualRecovery = false
+  private awaitingDeliberate = false
+  private lastManualRecoverySeq: number | undefined
+  private compactPending = false
+  private awaitingCompactResult = false
+  private sendsInFlight = 0
+  private overflowed = false
+  private overflowInTurn = false
   private turnRef: string | null = null
   private recoveryContext:
     string | ((input: string, session: AgentSession, beforeSeq?: number) => string) | undefined
@@ -222,7 +234,96 @@ export class SupervisedSession implements AgentSession {
     return { restarts: this.restartTimes.length, givenUp: this.givenUp }
   }
 
+  get overflowing(): boolean {
+    return this.overflowed && !this.unavailable()
+  }
+
   async send(input: AgentInput): Promise<void> {
+    if (this.manualRecovery) {
+      throw new Error(
+        `${this.adapter.id} is restarting with fresh context; send again once it is ready`
+      )
+    }
+    if (this.compactPending || this.awaitingCompactResult) {
+      throw new Error(`${this.adapter.id} is compacting its context; send again once it finishes`)
+    }
+    if (
+      this.lastManualRecoverySeq !== undefined &&
+      input.recoveryBeforeSeq !== undefined &&
+      input.recoveryBeforeSeq <= this.lastManualRecoverySeq
+    ) {
+      throw new Error('This message predates recovery. Send a new message to continue.')
+    }
+    if (
+      this.awaitingDeliberate &&
+      (input.deliberate !== true || input.recoveryBeforeSeq === undefined)
+    ) {
+      throw new Error(
+        `${this.adapter.id} restarted with fresh context and waits for the user's next message`
+      )
+    }
+    this.sendsInFlight += 1
+    try {
+      await this.sendNow(input)
+    } finally {
+      this.sendsInFlight -= 1
+    }
+  }
+
+  async compact(): Promise<CompactionResult> {
+    const refusal = this.contextActionRefusal()
+    if (refusal !== null) return { status: 'refused', reason: refusal }
+    const session = this.current
+    if (session.compact === undefined) {
+      return { status: 'refused', reason: 'unsupported' }
+    }
+    this.compactPending = true
+    this.awaitingCompactResult = true
+    try {
+      const result = await session.compact()
+      if (result.status === 'refused' && this.current === session) this.compactPending = false
+      return result
+    } catch (error) {
+      if (this.current === session) this.compactPending = false
+      throw error
+    } finally {
+      this.awaitingCompactResult = false
+    }
+  }
+
+  recoverFresh(latestRecordedSeq: () => number): Promise<ContextActionResult> {
+    const refusal = this.contextActionRefusal()
+    if (refusal !== null) return Promise.resolve({ status: 'refused', reason: refusal })
+    if (this.recover === undefined) {
+      return Promise.resolve({ status: 'refused', reason: 'unsupported' })
+    }
+    if (!this.overflowed) return Promise.resolve({ status: 'refused', reason: 'notOverflowed' })
+    const previous = this.current
+    this.retired.add(previous)
+    this.overflowed = false
+    this.overflowInTurn = false
+    this.manualRecovery = true
+    return this.replace(() => this.startFresh(previous, latestRecordedSeq)).finally(() => {
+      this.manualRecovery = false
+    })
+  }
+
+  private contextActionRefusal(): ContextActionRefusal | null {
+    if (this.unavailable()) return 'unavailable'
+    if (this.restarting !== null) return 'recovering'
+    if (
+      this.turnRef !== null ||
+      this.compactPending ||
+      this.awaitingCompactResult ||
+      this.sendsInFlight > 0 ||
+      this.pendingInputs.length > 0
+    ) {
+      return 'busy'
+    }
+    return null
+  }
+
+  private async sendNow(input: AgentInput): Promise<void> {
     const previous = this.current
     await this.restarting
     if (this.unavailable()) {
@@ -241,6 +342,7 @@ export class SupervisedSession implements AgentSession {
           : this.recoveredInput(input, recoveryContext)
       this.recoveryContext = undefined
       await target.send(delivered)
+      if (input.deliberate === true && target === this.current) this.awaitingDeliberate = false
     } catch (error) {
       if (
         target === this.current &&
@@ -351,6 +453,7 @@ export class SupervisedSession implements AgentSession {
    */
   private async consume(session: AgentSession): Promise<void> {
     for await (const event of session.events) {
+      if (this.retired.has(session)) continue
       if (
         event.type === 'error' &&
         !event.recoverable &&
@@ -362,10 +465,19 @@ export class SupervisedSession implements AgentSession {
         await this.replace(() => this.recoverMissingSession(session))
         return
       }
+      if (event.type === 'notice' && event.code === 'contextOverflow') {
+        this.overflowed = true
+        this.overflowInTurn = true
+      }
       if (event.type === 'turn.started') this.turnRef = event.turnRef
       if (event.type === 'turn.completed') {
         this.turnRef = null
         this.pendingInputs.length = 0
+        if (event.status === 'completed' && !this.overflowInTurn && !this.compactPending) {
+          this.overflowed = false
+        }
+        this.compactPending = false
+        this.overflowInTurn = false
         if (event.status === 'completed') this.freshRecoveryAttempted = false
       }
       /*
@@ -377,7 +489,8 @@ export class SupervisedSession implements AgentSession {
       if (event.type === 'error' && !event.recoverable) this.fatal = event.message
       this.queue.push({ ...event, seq: ++this.seq })
     }
-    if (this.closing || this.givenUp) return
+    if (this.closing || this.givenUp || this.retired.has(session)) return
+    if (this.compactPending) this.settleInterruptedCompaction()
 
     if (this.fatal !== null) {
       this.givenUp = true
@@ -388,11 +501,11 @@ export class SupervisedSession implements AgentSession {
     await this.replace(() => this.handleCrash())
   }
 
-  private async replace(work: () => Promise<void>): Promise<void> {
+  private async replace<T>(work: () => Promise<T>): Promise<T> {
     const restarting = work()
     this.restarting = restarting
     try {
-      await restarting
+      return await restarting
     } finally {
       if (this.restarting === restarting) this.restarting = null
     }
@@ -458,6 +571,62 @@ export class SupervisedSession implements AgentSession {
     }
   }
 
+  private async startFresh(
+    previous: AgentSession,
+    latestRecordedSeq: () => number
+  ): Promise<ContextActionResult> {
+    const recover = this.recover
+    if (recover === undefined) return { status: 'refused', reason: 'unsupported' }
+    let fresh: AgentSession | undefined
+    try {
+      this.onRecovery?.('starting')
+      await previous.close()
+      if (this.isClosing()) return { status: 'refused', reason: 'closing' }
+      const restored = recover()
+      fresh = await this.adapter.start(restored.opts)
+      if (this.isClosing()) {
+        await fresh.close()
+        return { status: 'refused', reason: 'closing' }
+      }
+      this.current = fresh
+      this.recoveryContext = restored.context
+      this.turnRef = null
+      this.compactPending = false
+      await this.applyPreferences(fresh)
+      if (this.isClosing()) return { status: 'refused', reason: 'closing' }
+      this.fatal = null
+      this.lastManualRecoverySeq = latestRecordedSeq()
+      this.awaitingDeliberate = true
+      this.pump = this.consume(fresh)
+      this.onRecovery?.('ready')
+      return { status: 'accepted' }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.givenUp = true
+      this.fatal = message
+      await fresh?.close().catch(() => undefined)
+      this.finishFailedTurn()
+      this.emitError(message, false)
+      this.queue.close()
+      return { status: 'failed', message }
+    }
+  }
+
+  private settleInterruptedCompaction(): void {
+    this.queue.push({
+      agentId: this.adapter.id,
+      seq: ++this.seq,
+      at: this.scheduler.now(),
+      type: 'notice',
+      level: 'error',
+      source: 'system',
+      text: '',
+      code: 'compactionFailed',
+    })
+    this.finishFailedTurn()
+    this.overflowInTurn = false
+  }
+
   private recoveredInput(
     input: AgentInput,
     context: string | ((input: string, session: AgentSession, beforeSeq?: number) => string)
@@ -485,6 +654,7 @@ export class SupervisedSession implements AgentSession {
   }
 
   private finishFailedTurn(): void {
+    this.compactPending = false
     if (this.turnRef === null) return
     this.queue.push({
       agentId: this.adapter.id,

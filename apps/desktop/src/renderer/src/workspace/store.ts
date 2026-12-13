@@ -107,6 +107,7 @@ export interface SessionPulse {
    * different from zero, which would claim an empty context.
    */
   readonly contextByActor: Readonly<Record<string, ContextReading>>
+  readonly contextUnavailableByActor?: Readonly<Record<string, true>>
   /**
    * What each agent has left running, as last pushed.
    *
@@ -176,6 +177,7 @@ const EMPTY_PULSE: SessionPulse = {
   tokens: 0,
   costUsd: null,
   contextByActor: {},
+  contextUnavailableByActor: {},
   tasksByActor: {},
   activityByActor: {},
   failed: false,
@@ -717,6 +719,7 @@ export function reducePulse(
     // Carried through untouched: no event reports it, so folding the log must
     // not be able to erase what the context channel pushed.
     contextByActor: pulse.contextByActor,
+    contextUnavailableByActor: pulse.contextUnavailableByActor ?? {},
     tasksByActor: pulse.tasksByActor,
     failed,
   }
@@ -1602,28 +1605,41 @@ export const useWorkspaceStore = create<WorkspaceStore>()(
         set((state) => {
           const current = state.pulses[usage.conversationId]
           if (current === undefined) return state
+          const update = (
+            fields: Partial<Pick<SessionPulse, 'contextByActor' | 'contextUnavailableByActor'>>
+          ): Pick<WorkspaceStore, 'pulses'> => ({
+            pulses: { ...state.pulses, [usage.conversationId]: { ...current, ...fields } },
+          })
+          const unavailable = current.contextUnavailableByActor ?? {}
+          const wasUnavailable = unavailable[usage.agentId] === true
           const previous = current.contextByActor[usage.agentId]
+          if ('unavailable' in usage) {
+            if (wasUnavailable) return state
+            return update({ contextUnavailableByActor: { ...unavailable, [usage.agentId]: true } })
+          }
+          const available = wasUnavailable ? without(unavailable, usage.agentId) : unavailable
+          if ('retired' in usage) {
+            if (previous === undefined && !wasUnavailable) return state
+            return update({
+              contextByActor: without(current.contextByActor, usage.agentId),
+              contextUnavailableByActor: available,
+            })
+          }
           if (
+            !wasUnavailable &&
             previous?.percent === usage.percentUsed &&
             previous.markPercent === usage.autoCompactPercent
-          ) {
-            return state
-          }
-          return {
-            pulses: {
-              ...state.pulses,
-              [usage.conversationId]: {
-                ...current,
-                contextByActor: {
-                  ...current.contextByActor,
-                  [usage.agentId]: {
-                    percent: usage.percentUsed,
-                    markPercent: usage.autoCompactPercent,
-                  },
-                },
+          ) return state
+          return update({
+            contextByActor: {
+              ...current.contextByActor,
+              [usage.agentId]: {
+                percent: usage.percentUsed,
+                markPercent: usage.autoCompactPercent,
               },
             },
-          }
+            contextUnavailableByActor: available,
+          })
         })
       },
     }

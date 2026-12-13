@@ -12,6 +12,7 @@ import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { isAgentId } from '@chorus/shared'
 import type { IdeContextPush } from '../../shared/ipc.js'
+import { ContextMeter, type AgentContextState } from './ContextMeter.js'
 import { quotePath } from './attach.js'
 import {
   collaborationPair,
@@ -98,6 +99,7 @@ export interface ComposerState {
 
 export interface ComposerProps {
   readonly conversationId: string
+  readonly contextAgents?: readonly AgentContextState[]
   readonly participants: readonly string[]
   readonly starting: boolean
   readonly restarting?: boolean
@@ -304,13 +306,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(
      * screen at once.
      */
     const [menu, setMenu] = useState<{
-      kind: 'add'
+      kind: 'add' | 'context'
       anchor: DOMRect
       trigger: HTMLElement | null
     } | null>(null)
 
-    const openMenuFrom = (kind: 'add', event: React.MouseEvent<HTMLElement>): void => {
-      const trigger = event.currentTarget
+    const openMenuFrom = (kind: 'add' | 'context', trigger: HTMLElement): void => {
       setMenu({ kind, anchor: trigger.getBoundingClientRect(), trigger })
     }
     /**
@@ -1306,7 +1307,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(
             </ul>,
             document.body
           )}
-        {menu !== null && (
+        {menu?.kind === 'add' && (
           <ComposerMenu
             anchor={menu.anchor}
             trigger={menu.trigger}
@@ -1552,6 +1553,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(
                 </button>
               ))}
             </div>
+            {props.contextAgents !== undefined && props.contextAgents.length > 0 && (
+              <ContextMeter
+                key={conversationId}
+                conversationId={conversationId}
+                agents={props.contextAgents}
+                preparing={preparing}
+                menu={menu?.kind === 'context' ? menu : null}
+                onOpen={(trigger) => openMenuFrom('context', trigger)}
+                onClose={() => setMenu(null)}
+              />
+            )}
             {/*
             Everything about the session sits in the composer's own row.
 
@@ -1645,7 +1657,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(
                 title={t('conversation.addContext')}
                 disabled={restarting}
                 onClick={(event) => {
-                  openMenuFrom('add', event)
+                  openMenuFrom('add', event.currentTarget)
                 }}
               >
                 <svg viewBox="0 0 24 24" aria-hidden="true">

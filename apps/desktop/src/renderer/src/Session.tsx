@@ -12,7 +12,7 @@ import { Composer, type ComposerHandle, type ComposerState } from './Composer.js
 import { ConversationNote } from './ConversationNote.js'
 import { useConversationNote } from './useConversationNote.js'
 import { isLiveReply } from '../../shared/live-message.js'
-import { Entry, ToolPatch } from './Entry.js'
+import { Entry, ToolPatch, type RecoveryPhase } from './Entry.js'
 import { ErrorNotice } from './ErrorNotice.js'
 import { focusedNow, fullyVisible, mayTakeCaret } from './focus.js'
 import { profileHas, profileMark, profileMarkAfterPaint } from './profile-marks.js'
@@ -46,6 +46,7 @@ import { usePassages } from './usePassages.js'
 
 import { askableQuestion, questionText } from '../../shared/question-text.js'
 import { useBackgroundAgents, useSessionActivity, useIdeContext } from './workspace/hooks.js'
+import { useWorkspaceStore } from './workspace/store.js'
 import {
   answersThinking,
   groupedWith,
@@ -552,7 +553,21 @@ export function Session(props: {
     composer.current?.focus()
   }, [])
 
+  const [overflowNotice, setOverflowNotice] = useState<string | null>(null)
+  const overflowPushed = useRef(false)
+
+  useEffect(
+    () =>
+      window.chorus.onOverflow((push) => {
+        if (push.conversationId !== conversationId || push.agentId !== 'claude') return
+        overflowPushed.current = true
+        setOverflowNotice(push.noticeId)
+      }),
+    [conversationId]
+  )
+
   useEffect(() => {
+    overflowPushed.current = false
     window.chorus
       .transcript(
         view.lastSeq > 0
@@ -564,6 +579,11 @@ export function Session(props: {
       )
       .then(({ events, throughSeq, state }) => {
         profileMark('transcriptReceived')
+        if (!overflowPushed.current && state !== undefined) {
+          setOverflowNotice(
+            state.overflows?.find((entry) => entry.agentId === 'claude')?.noticeId ?? null
+          )
+        }
         /*
          * The buffered pushes are applied in the same update as the read, and
          * after it. Draining them separately would let React commit the read
@@ -1428,6 +1448,69 @@ export function Session(props: {
     [conversationId, markFollowing]
   )
 
+  const [recovery, setRecovery] = useState<{
+    readonly key: string
+    readonly state: RecoveryPhase
+  } | null>(null)
+
+  const liveOverflowKey = useMemo(
+    () =>
+      overflowNotice === null
+        ? null
+        : (view.messages.find(
+            (message) => message.actor === 'claude' && message.eventId === overflowNotice
+          )?.key ?? null),
+    [overflowNotice, view.messages]
+  )
+  const overflowKey = liveOverflowKey ?? recovery?.key ?? null
+
+  const readings = useWorkspaceStore((state) => state.pulses[conversationId]?.contextByActor)
+  const unavailable = useWorkspaceStore(
+    (state) => state.pulses[conversationId]?.contextUnavailableByActor
+  )
+  const contextAgents = participants
+    .filter((id): id is 'claude' | 'codex' => id === 'claude' || id === 'codex')
+    .map((id) => ({
+      id,
+      reading: readings?.[id],
+      unavailable: unavailable?.[id] === true,
+      working: workingAgents.includes(id),
+      pendingDecision:
+        view.approvals.some((approval) => approval.agentId === id) ||
+        view.questions.some((question) => question.agentId === id),
+    }))
+
+  const recover = useCallback(
+    (message: TranscriptMessage) => {
+      if (message.actor !== 'claude') return
+      const key = message.key
+      setRecovery({ key, state: { phase: 'pending' } })
+      window.chorus
+        .recoverAgent({ conversationId, agentId: message.actor, noticeId: message.eventId })
+        .then((result) => {
+          setRecovery({
+            key,
+            state:
+              result.status === 'accepted'
+                ? { phase: 'done' }
+                : result.status === 'refused'
+                  ? { phase: 'refused', reason: result.reason }
+                  : { phase: 'failed', message: result.message },
+          })
+        })
+        .catch((error: unknown) => {
+          setRecovery({
+            key,
+            state: {
+              phase: 'failed',
+              message: error instanceof Error ? error.message : String(error),
+            },
+          })
+        })
+    },
+    [conversationId]
+  )
+
   /**
    * Closes the aside a card was showing. The other half of `openCard`.
    *
@@ -1988,6 +2071,18 @@ export function Session(props: {
     <Entry
       key={message.key}
       message={message}
+      recovery={
+        message.key === overflowKey
+          ? {
+              agent: t('actor.claude'),
+              actionable: message.key === liveOverflowKey,
+              state: recovery?.key === message.key ? recovery.state : { phase: 'idle' },
+              onRecover: () => {
+                recover(message)
+              },
+            }
+          : undefined
+      }
       /* Its speaker has not finished, whatever this message's own status says. */
       live={liveKeys.has(message.key)}
       /* So a `Changes` card can print `src/rate.ts` rather than the whole
@@ -2835,6 +2930,7 @@ export function Session(props: {
           passageIds={passEnabled ? pendingPassages.ids : undefined}
           onPassagesStale={pendingPassages.refresh}
           conversationId={conversationId}
+          contextAgents={contextAgents}
           /*
            * The cast, not the live map, and the two differ only when a start
            * failed. An agent whose CLI is missing or whose key is not saved yet

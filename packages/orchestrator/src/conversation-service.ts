@@ -65,6 +65,7 @@ export interface ConversationServiceOptions {
   readonly onLimits?: (windows: readonly UsageWindow[]) => void
   /** Told how full the agent's context window is. Not persisted, for the same reason. */
   readonly onContextUsage?: (usage: ContextWindow) => void
+  readonly onContextUsageUnavailable?: () => void
   /** Told what the agent has left running. Not persisted, for the same reason. */
   readonly onTasks?: (tasks: readonly BackgroundTask[]) => void
   /**
@@ -125,6 +126,7 @@ export class ConversationService {
   private readonly queue: ApprovalQueue
   private readonly onLimits: ((windows: readonly UsageWindow[]) => void) | undefined
   private readonly onContextUsage: ((usage: ContextWindow) => void) | undefined
+  private readonly onContextUsageUnavailable: (() => void) | undefined
   private readonly onTasks: ((tasks: readonly BackgroundTask[]) => void) | undefined
   private readonly onActivity: ((activity: AgentActivity | null) => void) | undefined
   private readonly onPlanExited: (() => void) | undefined
@@ -182,6 +184,7 @@ export class ConversationService {
     this.grants = options.grants ?? new SessionGrants()
     this.onLimits = options.onLimits
     this.onContextUsage = options.onContextUsage
+    this.onContextUsageUnavailable = options.onContextUsageUnavailable
     this.onTasks = options.onTasks
     this.onActivity = options.onActivity
     this.onPlanExited = options.onPlanExited
@@ -281,7 +284,7 @@ export class ConversationService {
   async deliver(
     text: string,
     recoveryText?: string,
-    delivery: Pick<AgentInput, 'prepare' | 'recoveryBeforeSeq'> = {}
+    delivery: Pick<AgentInput, 'prepare' | 'recoveryBeforeSeq' | 'deliberate'> = {}
   ): Promise<void> {
     await this.session?.send({
       text,
@@ -1093,6 +1096,7 @@ export class ConversationService {
         return
 
       case 'notice':
+        if (event.code === 'contextUsageUnavailable') this.onContextUsageUnavailable?.()
         this.lifecycle({
           type: 'notice.raised',
           level: event.level,

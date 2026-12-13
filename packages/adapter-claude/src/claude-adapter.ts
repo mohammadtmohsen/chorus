@@ -34,6 +34,7 @@ import type {
   AgentInput,
   AgentSession,
   ApprovalDecision,
+  CompactionResult,
   EditorEditCapability,
   ForkOpts,
   HealthStatus,
@@ -51,6 +52,9 @@ import {
   type UserInputId,
 } from '@chorus/shared'
 import {
+  codedNotice,
+  compactionSignal,
+  mapCompactionOutcome,
   mapContextUsage,
   mapPlanUsage,
   mapSdkMessage,
@@ -58,6 +62,7 @@ import {
   mapUserInputRequest,
   opensTurn,
   proposedText,
+  reportsPromptOverflow,
   toClaudeUserInputResult,
   trackBashTools,
   trackStreamMessage,
@@ -73,6 +78,13 @@ interface VersionProbeEntry {
   readonly key: string
   readonly result: Promise<VersionProbe>
   doneAt: number | null
+}
+
+interface CompactionAttempt {
+  compacted: boolean
+  failure: string | null
+  reported: boolean
+  readonly finish: (result: CompactionResult) => void
 }
 
 /**
@@ -362,6 +374,10 @@ export class ClaudeSession implements AgentSession {
    * and must not open a second one, which is what the flag is for.
    */
   private turnOpen = false
+  private compaction: CompactionAttempt | null = null
+  private settledCompaction: CompactionAttempt | null = null
+  private overflowInTurn = false
+  private contextReads = 0
 
   constructor(
     sessionRef: string,
@@ -405,6 +421,7 @@ export class ClaudeSession implements AgentSession {
     if (this.closed || this.streamEnded) {
       return Promise.reject(new Error('Cannot send to an ended agent session'))
     }
+    this.settledCompaction = null
     /*
      * The turn starts here, and only if one is not already open — see
      * `turnOpen`. Emitted before the push so the transcript says an agent is
@@ -427,6 +444,33 @@ export class ClaudeSession implements AgentSession {
       session_id: this.resolvedSessionRef,
     })
     return Promise.resolve()
+  }
+
+  compact(): Promise<CompactionResult> {
+    if (this.agentId !== 'claude') {
+      return Promise.resolve({ status: 'refused', reason: 'unsupported' })
+    }
+    if (this.closed || this.streamEnded) {
+      return Promise.resolve({ status: 'refused', reason: 'unavailable' })
+    }
+    if (this.turnOpen || this.compaction !== null) {
+      return Promise.resolve({ status: 'refused', reason: 'busy' })
+    }
+    if (this.pendingApprovals.size > 0 || this.pendingUserInputs.size > 0) {
+      return Promise.resolve({ status: 'refused', reason: 'pendingDecision' })
+    }
+    this.contextReads += 1
+    this.settledCompaction = null
+    return new Promise((finish) => {
+      this.compaction = { compacted: false, failure: null, reported: false, finish }
+      this.openTurn()
+      this.inbox.push({
+        type: 'user',
+        message: { role: 'user', content: '/compact' },
+        parent_tool_use_id: null,
+        session_id: this.resolvedSessionRef,
+      })
+    })
   }
 
   private openTurn(): void {
@@ -699,6 +743,8 @@ export class ClaudeSession implements AgentSession {
     if (this.cleaned) return Promise.resolve()
     if (this.closing !== null) return this.closing
     this.closed = true
+    this.compaction?.finish({ status: 'interrupted' })
+    this.settledCompaction?.finish({ status: 'interrupted' })
     const closing = this.finishClose().then(
       () => {
         this.cleaned = true
@@ -855,13 +901,28 @@ export class ClaudeSession implements AgentSession {
         this.bashToolIds = trackBashTools(message as never, this.bashToolIds)
 
         const { type: kind, subtype } = message as { type?: string; subtype?: string }
+        if (this.agentId === 'claude' && reportsPromptOverflow(message as never)) {
+          this.overflowInTurn = true
+        }
+        const signal = this.compaction === null ? null : compactionSignal(message as never)
+        if (this.compaction !== null && signal !== null) {
+          if (signal === 'compacted') this.compaction.compacted = true
+          else this.compaction.failure = signal.failed
+        }
+        const attempt = kind === 'result' ? this.compaction : null
+        const overflowed = kind === 'result' && this.overflowInTurn
+        if (kind === 'result') {
+          if (attempt !== null) this.settledCompaction = attempt
+          this.compaction = null
+          this.overflowInTurn = false
+        }
         // Both moments the plan windows are worth re-reading: when a session
         // opens, and when a turn has just spent something.
         if ((kind === 'system' && subtype === 'init') || kind === 'result')
           void this.readPlanUsage()
         // Only at the end of a turn: the window cannot have moved until the
         // agent has actually said something.
-        if (kind === 'result') void this.readContextUsage()
+        if (kind === 'result' && attempt?.compacted !== true) void this.readContextUsage()
         // The other half of `turnOpen`. `result` is what the mapping turns into
         // `turn.completed`, so this is the same moment, read from the same
         // message rather than inferred from the event it becomes.
@@ -883,10 +944,43 @@ export class ClaudeSession implements AgentSession {
           bashToolIds: this.bashToolIds,
         })
         if (events.length > 0 && opensTurn(message as never)) this.openTurn()
+        const base = { agentId: this.agentId, at: this.now(), seq: this.seq + 1 }
+        const closing: AgentEvent[] = []
+        if (overflowed) closing.push(codedNotice(base, 'contextOverflow', 'error'))
+        if (attempt?.compacted === true && !attempt.reported) {
+          attempt.reported = true
+          closing.push({ ...base, type: 'context.compacted' })
+        }
+        if (attempt !== null) {
+          if (attempt.compacted) {
+            void this.readContextUsage(true).then((percent) => {
+              attempt.finish({ status: 'compacted', percent })
+            })
+          } else if (this.interruptRequested) {
+            attempt.finish({ status: 'interrupted' })
+          } else {
+            const notice = mapCompactionOutcome(attempt.failure, message as never, base)
+            closing.push(notice)
+            attempt.finish(
+              notice.code === 'compactionFailed'
+                ? { status: 'failed', message: notice.detail ?? '' }
+                : { status: 'unconfirmed' }
+            )
+          }
+        }
         for (const event of events) {
           if (narrowed?.onlyDiagnostics === true && event.type === 'error') continue
-          this.emit(this.correctInterrupt(event))
+          if (attempt !== null && event.type === 'error') continue
+          if (event.type === 'turn.completed') {
+            for (const extra of closing.splice(0)) this.emit(extra)
+          }
+          this.emit(
+            this.correctInterrupt(
+              overflowed && event.type === 'error' ? { ...event, recoverable: true } : event
+            )
+          )
         }
+        for (const extra of closing) this.emit(extra)
       }
     } catch (error) {
       this.emit({
@@ -897,9 +991,11 @@ export class ClaudeSession implements AgentSession {
         message: [error instanceof Error ? error.message : String(error), this.processStderr?.()]
           .filter(Boolean)
           .join('\n'),
-        recoverable: false,
+        recoverable: this.compaction !== null,
       })
     }
+    this.compaction?.finish({ status: 'failed', message: '' })
+    this.settledCompaction?.finish({ status: 'interrupted' })
     if (!this.closed) {
       try {
         await this.processTree?.()?.stop(() => {
@@ -912,7 +1008,7 @@ export class ClaudeSession implements AgentSession {
           at: this.now(),
           type: 'error',
           message: error instanceof Error ? error.message : String(error),
-          recoverable: false,
+          recoverable: this.compaction !== null,
         })
       }
     }
@@ -1030,22 +1126,55 @@ export class ClaudeSession implements AgentSession {
    * Defensive in the same way as `readPlanUsage`: a method the installed CLI is
    * too old to have is a quieter panel, not an error.
    */
-  private async readContextUsage(): Promise<void> {
+  private async readContextUsage(afterCompaction = false): Promise<number | null> {
+    const read = ++this.contextReads
     const ask = (this.q as unknown as { getContextUsage?: () => Promise<unknown> }).getContextUsage
-    if (typeof ask !== 'function') return
+    if (typeof ask !== 'function') {
+      if (afterCompaction) this.noteUsageUnavailable()
+      return null
+    }
 
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      const usage = await ask.call(this.q)
-      for (const event of mapContextUsage(usage, {
+      const request = ask.call(this.q)
+      const usage = afterCompaction
+        ? await Promise.race([
+            request,
+            new Promise<undefined>((resolve) => {
+              timer = setTimeout(() => resolve(undefined), 10_000)
+            }),
+          ])
+        : await request
+      if (read !== this.contextReads || this.closed || this.streamEnded) return null
+      const events = mapContextUsage(usage, {
         agentId: this.agentId,
         seq: this.seq + 1,
         at: this.now(),
-      })) {
+      })
+      if (events.length === 0 && afterCompaction) this.noteUsageUnavailable()
+      for (const event of events) {
         this.emit(event)
       }
+      return events[0]?.percentUsed ?? null
     } catch {
       // Answered only while the query is open, so a close mid-flight lands here.
+      if (afterCompaction && read === this.contextReads && !this.closed) {
+        this.noteUsageUnavailable()
+      }
+      return null
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
     }
+  }
+
+  private noteUsageUnavailable(): void {
+    this.emit(
+      codedNotice(
+        { agentId: this.agentId, at: this.now(), seq: this.seq + 1 },
+        'contextUsageUnavailable',
+        'warn'
+      )
+    )
   }
 
   /**
@@ -1115,13 +1244,24 @@ export class ClaudeSession implements AgentSession {
   }
 
   /** Called from the PostCompact hook, which fires outside the message stream. */
-  noteCompacted(): void {
-    this.emit({
-      agentId: this.agentId,
-      seq: ++this.seq,
-      at: this.now(),
-      type: 'context.compacted',
-    })
+  noteCompacted(trigger?: string): void {
+    const attempt = trigger === 'manual' ? (this.compaction ?? this.settledCompaction) : null
+    if (trigger === 'manual' && this.compaction === null && attempt?.reported === true) return
+    if (attempt?.reported !== true) {
+      this.emit({
+        agentId: this.agentId,
+        seq: ++this.seq,
+        at: this.now(),
+        type: 'context.compacted',
+      })
+    }
+    if (trigger !== 'manual') return
+    const late = this.compaction === null
+    if (attempt !== null) {
+      attempt.compacted = true
+      attempt.reported = true
+    }
+    void this.readContextUsage(late)
   }
 
   private emit(event: AgentEvent): void {
@@ -1670,8 +1810,10 @@ export class ClaudeAdapter implements AgentAdapter {
         PostCompact: [
           {
             hooks: [
-              () => {
-                holder.session?.noteCompacted()
+              (input: HookInput) => {
+                holder.session?.noteCompacted(
+                  input.hook_event_name === 'PostCompact' ? input.trigger : undefined
+                )
                 return Promise.resolve({ continue: true })
               },
             ],

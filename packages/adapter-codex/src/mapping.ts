@@ -3,6 +3,7 @@ import {
   toEpochMs,
   type AgentEvent,
   type ApprovalRequest,
+  type ContextUsage,
   type McpToolCallApproval,
   type UsageWindow,
   type UserInputRequest,
@@ -23,6 +24,7 @@ import type { PatchChangeKind } from './generated/v2/PatchChangeKind.js'
  */
 
 const AGENT: AgentId = 'codex'
+const CONTEXT_BASELINE_TOKENS = 12_000
 
 export interface MapContext {
   readonly seq: number
@@ -253,6 +255,38 @@ export function opensTurn(method: string): boolean {
   return TURN_WORK.has(method)
 }
 
+export function mapContextUsage(params: unknown, ctx: MapContext): ContextUsage | null {
+  const usage = record(record(params)['tokenUsage'])
+  const used = record(usage['last'])['totalTokens']
+  const window = usage['modelContextWindow']
+  if (
+    typeof used !== 'number' ||
+    !Number.isSafeInteger(used) ||
+    used < 0 ||
+    typeof window !== 'number' ||
+    !Number.isSafeInteger(window) ||
+    window <= 0
+  ) {
+    return null
+  }
+
+  const effective = window - CONTEXT_BASELINE_TOKENS
+  const remaining = Math.max(0, effective - Math.max(0, used - CONTEXT_BASELINE_TOKENS))
+  const percentUsed = effective <= 0 ? 100 : 100 - Math.round((remaining / effective) * 100)
+  return {
+    agentId: AGENT,
+    seq: ctx.seq,
+    at: ctx.now,
+    type: 'context.usage',
+    usedTokens: used,
+    maxTokens: window,
+    percentUsed,
+    autoCompactThreshold: null,
+    autoCompactPercent: null,
+    autoCompactEnabled: false,
+  }
+}
+
 function mapItem(
   p: Record<string, unknown>,
   base: { agentId: AgentId; seq: number; at: number; raw: unknown },
@@ -262,6 +296,9 @@ function mapItem(
   if (item === undefined) return null
 
   switch (item.type) {
+    case 'contextCompaction':
+      return phase === 'completed' ? { ...base, type: 'context.compacted' } : null
+
     case 'agentMessage':
       return phase === 'completed'
         ? { ...base, type: 'message.completed', itemRef: item.id, text: item.text ?? '' }
